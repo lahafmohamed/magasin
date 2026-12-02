@@ -3,22 +3,25 @@
 # Une sauvegarde non testée n'est pas une sauvegarde.
 #
 # Usage :
-#   ./deploy/test-restore.sh <slug>
+#   bash deploy/test-restore.sh <slug> [fichier.dump]
 #
-# Restaure ~/backups/<slug>/<dernier>.dump dans restore_test_<slug>,
+# Restaure ~/backups/<slug>/<dernier>.dump (ou le fichier donné, par exemple
+# une copie hors serveur sortie par recuperer-sauvegarde.sh) dans restore_test_<slug>,
 # vérifie quelques comptages de tables clés, puis supprime la base jetable.
 # À lancer chaque semaine (cron) ou avant toute opération risquée :
 #   0 5 * * 1 /chemin/deploy/test-restore.sh hitek >> ~/backups/restore-test.log 2>&1
 set -euo pipefail
 
 SLUG="${1:-}"
-if [ -z "$SLUG" ]; then echo "Usage: $0 <slug>"; exit 1; fi
+if [ -z "$SLUG" ]; then echo "Usage: $0 <slug> [fichier.dump]"; exit 1; fi
 
 BACKUP_DIR="$HOME/backups/$SLUG"
-TEST_DB="restore_test_$SLUG"
+TEST_DB="restore_test_${SLUG//-/_}"
 
-LATEST="$(ls -1t "$BACKUP_DIR"/*.dump 2>/dev/null | head -1 || true)"
-if [ -z "$LATEST" ]; then echo "ERREUR: aucun dump dans $BACKUP_DIR"; exit 1; fi
+# Fichier donné (copie hors serveur récupérée par recuperer-sauvegarde.sh),
+# sinon le dernier dump local.
+LATEST="${2:-$(ls -1t "$BACKUP_DIR"/*.dump 2>/dev/null | head -1 || true)}"
+if [ -z "$LATEST" ] || [ ! -f "$LATEST" ]; then echo "ERREUR: aucun dump (${LATEST:-$BACKUP_DIR})"; exit 1; fi
 
 echo "=== Test de restauration '$SLUG' — $(basename "$LATEST") ==="
 

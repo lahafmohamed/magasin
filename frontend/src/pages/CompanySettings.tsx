@@ -18,6 +18,8 @@ import { RequiredMark } from '@/components/ui/required-mark';
 import { useConfirm } from '@/components/ui/confirm-dialog';
 import { MODULES, CATEGORIES_MODULES } from '@/config/modules';
 import { useModules } from '@/lib/ModulesContext';
+import { useOptionalAuth } from '@/lib/AuthContext';
+import { SauvegardeStatus } from '@/components/SauvegardeStatus';
 import { PROFILS_ACTIVITE, differeDuProfil, modulesDuProfil, profilActivite } from '@/config/profilsActivite';
 
 type TextKey = 'nom' | 'telephone' | 'email' | 'site_web' | 'nif' | 'rc' | 'ai' | 'cb';
@@ -48,6 +50,8 @@ const TICKET_MESSAGE_MAX = 300;
 
 export default function CompanySettingsPage() {
   const { rafraichir: rafraichirModules } = useModules();
+  // L'état des sauvegardes est réservé à l'admin (l'API le refuse au gérant).
+  const estAdmin = useOptionalAuth()?.hasRole('admin') ?? false;
   const confirm = useConfirm();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
@@ -215,6 +219,7 @@ export default function CompanySettingsPage() {
       description="Identité imprimée sur vos documents, activité et modules affichés dans le menu"
       width="narrow"
     >
+      {estAdmin && <SauvegardeStatus />}
       <QueryState
         loading={loading}
         error={error}

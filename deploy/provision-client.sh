@@ -21,7 +21,7 @@
 #   6. Démarre l'API sous pm2 (<slug>-api) + pm2 save + health check
 #   7. Génère le vhost nginx et la page "suspendu.html", affiche les
 #      commandes sudo restantes (lien nginx + certbot)
-#   8. Installe le cron de sauvegarde quotidienne s'il n'existe pas déjà
+#   8. Pose ou remplace le cron de sauvegarde horaire (cron-sauvegarde.sh)
 #
 # Prérequis VPS : node (nvm), pm2, nginx, certbot, postgres avec droits
 # CREATE ROLE/DATABASE pour l'utilisateur courant (socket).
@@ -86,7 +86,7 @@ DB_NAME=$DB_NAME_C
 JWT_SECRET=$JWT_SECRET
 JWT_EXPIRATION=7d
 FRONTEND_URL=https://$DOMAIN
-BACKUP_RETENTION_DAYS=14
+BACKUP_STATUS_FILE=$HOME/backups/$SLUG/derniere-sauvegarde.json
 EOF
 chmod 600 "$APP/backend/.env"
 
@@ -153,13 +153,10 @@ else
 fi
 
 # --- 8. Cron sauvegarde -----------------------------------------------------
-echo "[8/8] Cron de sauvegarde quotidienne ..."
-CRON_LINE="0 2 * * * $SCRIPT_DIR/backup-all-clients.sh >> $HOME/backups/backup.log 2>&1"
-if ! crontab -l 2>/dev/null | grep -Fq "backup-all-clients.sh"; then
-  (crontab -l 2>/dev/null; echo "$CRON_LINE") | crontab -
-  echo "      Cron installé : $CRON_LINE"
-else
-  echo "      Cron déjà présent."
+echo "[8/8] Cron de sauvegarde horaire ..."
+bash "$SCRIPT_DIR/cron-sauvegarde.sh" | sed 's/^/      /'
+if [ ! -f "${SAUVEGARDE_CONF:-$HOME/.config/nolyx/sauvegarde.env}" ]; then
+  echo "      ATTENTION: aucune copie hors serveur réglée — voir deploy/README.md, « Sauvegardes »."
 fi
 
 # --- Résumé -----------------------------------------------------------------

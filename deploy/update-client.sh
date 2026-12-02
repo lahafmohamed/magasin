@@ -22,12 +22,15 @@ update_one() {
 
   echo "=== Mise à jour '$SLUG' ==="
 
-  # Sauvegarde avant migration — indispensable
+  # Sauvegarde avant migration — indispensable. Locale seulement (--local) :
+  # la copie hors serveur suit au passage horaire suivant ; une copie distante
+  # en panne ne doit pas bloquer une mise à jour (ancienne version du script :
+  # l'option est ignorée).
   (
     set -a; . "$APP/backend/.env"; set +a
     export PGPASSWORD="${DB_PASSWORD:-}"
     cd "$APP/backend"
-    ./scripts/backup-db.sh "$HOME/backups/$SLUG"
+    bash ./scripts/backup-db.sh "$HOME/backups/$SLUG" --local
   )
 
   # Refus si modifications locales : un hotfix appliqué sur le VPS ne doit

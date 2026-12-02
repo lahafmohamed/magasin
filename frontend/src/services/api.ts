@@ -1980,6 +1980,23 @@ let settingsCacheTimestamp = 0;
 let settingsInflight: Promise<CompanySettings> | null = null;
 const SETTINGS_CACHE_TTL = 60_000;
 
+/** Lot 28-A : `GET /health/sauvegarde` (admin). `inconnu` = aucun état lisible sur le serveur. */
+export interface EtatSauvegarde {
+  etat: 'ok' | 'echec' | 'inconnu';
+  derniere_tentative: string | null;
+  derniere_sauvegarde: string | null;
+  derniere_copie_hors_serveur: string | null;
+  etape_en_echec: string | null;
+  en_retard: boolean;
+}
+
+export const sauvegardeService = {
+  getEtat: async (): Promise<EtatSauvegarde> => {
+    const { data } = await api.get('/health/sauvegarde');
+    return data;
+  },
+};
+
 export const companySettingsService = {
   get: async (force = false): Promise<CompanySettings> => {
     const now = Date.now();
