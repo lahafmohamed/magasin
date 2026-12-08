@@ -4,3 +4,8 @@
 *.mjs text eol=lf
 # Consommé par sed sur le VPS (provision-client.sh)
 *.template text eol=lf
+# Lot 28-E : l'empreinte du schéma compare le corps des fonctions ; un baseline
+# extrait en CRLF sous Windows donnerait d'autres empreintes que la CI.
+*.sql text eol=lf
+# Lot 28-J : l’empreinte CSP du script de thème est calculée sur la version LF.
+frontend/index.html text eol=lf

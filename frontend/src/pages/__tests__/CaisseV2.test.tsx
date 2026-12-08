@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import CaisseV2 from '../CaisseV2';
 import { formatDateTime } from '@/utils/format';
@@ -25,6 +25,9 @@ vi.mock('@/lib/AuthContext', () => ({
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } }));
 
 import { caisseService } from '@/services/api';
+import { toast } from 'sonner';
+import { APRES_COUPURE } from '@/utils/apresCoupure';
+import { reinitialiserReseauPourTests } from '@/hooks/useNetworkStatus';
 
 /** Session du jeu de démonstration : 666 000 FCFA d'espèces, 1 446 630 FCFA tous modes confondus. */
 const session = {
@@ -96,6 +99,8 @@ const textOf = (el: Element | null) => norm(el?.textContent ?? '');
 describe('CaisseV2', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    APRES_COUPURE.delaiMs = 0;
+    reinitialiserReseauPourTests(true);
     role = 'caissier';
     (caisseService.getMagasins as ReturnType<typeof vi.fn>).mockResolvedValue([
       { id: 1, code: 'MAG-PLT', nom: 'Hitek Plateau' },
@@ -359,5 +364,80 @@ describe('CaisseV2', () => {
     const table = screen.getByRole('table', { name: 'Mouvements de la session' });
     const entree = within(table).getAllByText('Entrée')[0];
     expect(entree.className).not.toMatch(/success|danger/);
+  });
+  const ouvrirAvecFonds = async () => {
+    renderPage();
+    await screen.findByText(/Caisse fermée/);
+    fireEvent.click(screen.getAllByRole('button', { name: /Ouvrir la caisse/ })[0]);
+    const dialog = await screen.findByRole('dialog', { name: 'Ouvrir la caisse' });
+    fireEvent.change(within(dialog).getByLabelText(/Fonds de caisse initial/), { target: { value: '50000' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Ouvrir la caisse' }));
+    return dialog;
+  };
+
+  it('lot 29-B : ouverture coupée, la session existe au serveur → « Caisse bien ouverte »', async () => {
+    const getSession = caisseService.getSessionActive as ReturnType<typeof vi.fn>;
+    getSession.mockResolvedValueOnce(null).mockResolvedValue({ ...session, ouverte_par_user_id: 3, fond_initial: 50000 });
+    (caisseService.ouvrir as ReturnType<typeof vi.fn>).mockRejectedValueOnce({ code: 'ERR_NETWORK', message: 'Network Error' });
+    await ouvrirAvecFonds();
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Caisse bien ouverte malgré la coupure.'));
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(caisseService.ouvrir).toHaveBeenCalledTimes(1);
+  });
+
+  it('lot 29-B : passerelle en 502, la caisse ouverte est celle d’un collègue → dit « déjà ouverte », pas « bien ouverte »', async () => {
+    const getSession = caisseService.getSessionActive as ReturnType<typeof vi.fn>;
+    getSession.mockResolvedValueOnce(null).mockResolvedValue({ ...session, ouverte_par_user_id: 8, fond_initial: 20000 });
+    (caisseService.ouvrir as ReturnType<typeof vi.fn>).mockRejectedValueOnce({ response: { status: 502 } });
+    await ouvrirAvecFonds();
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith('Une caisse est déjà ouverte pour ce magasin : elle vient d’être rechargée.')
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('lot 29-B : ouverture coupée avant l’écriture → « pas ouverte », la saisie reste', async () => {
+    (caisseService.getSessionActive as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (caisseService.ouvrir as ReturnType<typeof vi.fn>).mockRejectedValueOnce({ code: 'ERR_NETWORK', message: 'Network Error' });
+    const dialog = await ouvrirAvecFonds();
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/^Caisse pas ouverte/)));
+    const fonds = within(dialog).getByLabelText(/Fonds de caisse initial/) as HTMLInputElement;
+    expect(fonds.value.replace(/\D/g, '')).toBe('50000');
+  });
+
+  it('lot 29-B : hors ligne, « Ouvrir la caisse » est grisé avec la raison', async () => {
+    (caisseService.getSessionActive as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    renderPage();
+    await screen.findByText(/Caisse fermée/);
+    fireEvent.click(screen.getAllByRole('button', { name: /Ouvrir la caisse/ })[0]);
+    const dialog = await screen.findByRole('dialog', { name: 'Ouvrir la caisse' });
+    act(() => reinitialiserReseauPourTests(false));
+    expect(within(dialog).getByRole('button', { name: 'Ouvrir la caisse' })).toBeDisabled();
+    expect(within(dialog).getByText(/^Hors ligne : rien ne peut être enregistré/)).toBeInTheDocument();
+  });
+  it('lot 29-B : clôture refusée (409) alors que la session reste ouverte → le refus du serveur, pas « coupure »', async () => {
+    (caisseService.getCloturePreview as ReturnType<typeof vi.fn>).mockImplementation(async (_id: number, compte?: number) => ({
+      session_id: 3,
+      fond_initial: 50000,
+      expected_cash: 666000,
+      fond_final_compte: compte ?? null,
+      ecart: compte === undefined ? null : compte - 666000,
+      par_methode: session.par_methode,
+      orphan_mouvements: [],
+      can_close: true,
+    }));
+    (caisseService.cloturer as ReturnType<typeof vi.fn>).mockRejectedValueOnce({
+      response: { status: 409, data: { success: false, error: 'Session ouverte depuis plus de 24 heures : un gérant doit la clôturer.' } },
+    });
+    renderPage('/caisse?magasin=1&cloture=1');
+    const dialog = await screen.findByRole('dialog', { name: 'Clôturer la caisse' });
+    fireEvent.change(within(dialog).getByLabelText(/Espèces comptées/), { target: { value: '666000' } });
+    const bouton = within(dialog).getByRole('button', { name: 'Clôturer la caisse' });
+    await waitFor(() => expect(bouton).toBeEnabled());
+    fireEvent.click(bouton);
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith('Session ouverte depuis plus de 24 heures : un gérant doit la clôturer.')
+    );
+    expect(toast.error).not.toHaveBeenCalledWith(expect.stringMatching(/coupé/));
   });
 });

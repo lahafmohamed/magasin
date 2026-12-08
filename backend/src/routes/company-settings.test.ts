@@ -1,8 +1,10 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import app from '../server';
 
 let token: string;
+/** Nom et devise d'avant : remis à la fin (les tests des PDF lisent « FCFA » dans la même base). */
+let avant: { nom: string; devise: string } | null = null;
 
 describe('Company Settings Routes', () => {
   beforeAll(async () => {
@@ -10,6 +12,14 @@ describe('Company Settings Routes', () => {
       .post('/api/auth/login')
       .send({ username: 'admin', password: 'admin123' });
     token = res.body?.data?.token || res.body?.token || '';
+    const lu = await request(app).get('/api/company-settings').set('Authorization', `Bearer ${token}`);
+    avant = { nom: lu.body.data.nom, devise: lu.body.data.devise };
+  });
+
+  afterAll(async () => {
+    if (avant) {
+      await request(app).put('/api/company-settings').set('Authorization', `Bearer ${token}`).send(avant);
+    }
   });
 
   it('GET /api/company-settings should return 200', async () => {

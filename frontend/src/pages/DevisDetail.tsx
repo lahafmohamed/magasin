@@ -2,9 +2,12 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Download, FileCheck, FilePlus, FileText, Printer, Truck } from 'lucide-react';
-import { devisService } from '@/services/api';
-import { formatDate, formatNumber, toNumber } from '@/utils/format';
-import { getErrorMessage } from '@/utils/errors';
+import { devisService, type PrixChangeDevis, type ResultatStatutDevis } from '@/services/api';
+import { formatDate, formatNumber, formatPercent, toNumber } from '@/utils/format';
+import { arrondiFranc, lineGross } from '@/utils/salesPrice';
+import { getErrorCode, getErrorMessage } from '@/utils/errors';
+import { annoncerConfirmation, prixChangesDeLErreur, prixChangesDesLignes } from '@/utils/devisConfirmation';
+import { ProlongerDevisDialog } from '@/components/ProlongerDevisDialog';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import StatusBadge from '@/components/StatusBadge';
@@ -34,14 +37,33 @@ interface DevisLigne {
   description?: string | null;
   quantite: number | string;
   prix_unitaire: number | string;
+  /** Lot 01-A : prix du catalogue aujourd'hui (le devis garde le sien). */
+  prix_catalogue?: number | string | null;
   total_ligne?: number | string | null;
+  remise_pct?: number | string | null;
+  remise_montant?: number | string | null;
   is_depot_only_history?: boolean;
+  /** Lot 02-A : sur des bons vivants (à livrer compris), sorti (bons livrés ou facturés), reste. */
+  deja_livre?: number | string | null;
+  livre?: number | string | null;
+  reste?: number | string | null;
+}
+
+/** Lot 02-A : état de livraison dérivé des bons (`GET /devis/:id`). */
+interface LivraisonDevis {
+  etat: 'aucune' | 'a_livrer' | 'partielle' | 'complete';
+  quantite: number;
+  sur_bons: number;
+  livre: number;
+  reste: number;
 }
 
 interface DevisDetailData {
   id: number;
   numero_devis?: string | null;
   statut: string;
+  /** Lot 01-A : validité dépassée d'un brouillon ou d'un envoyé (calculé par l'API). */
+  expire?: boolean;
   tiers_id?: number | null;
   client_nom?: string | null;
   client_prenom?: string | null;
@@ -49,6 +71,8 @@ interface DevisDetailData {
   date_validite?: string | null;
   location_nom?: string | null;
   notes?: string | null;
+  sous_total?: number | string | null;
+  remise_globale?: number | string | null;
   total?: number | string | null;
   cree_par_nom?: string | null;
   bl_id?: number | null;
@@ -58,6 +82,7 @@ interface DevisDetailData {
   avoir_id?: number | null;
   numero_avoir?: string | null;
   lignes?: DevisLigne[];
+  livraison?: LivraisonDevis | null;
 }
 
 /** Séparateur de la ligne d'en-tête : l'insécable garde « · » avec ce qui le précède, la ligne ne coupe qu'après. */
@@ -70,7 +95,24 @@ const isEditable = (statut: string) => statut === 'brouillon' || statut === 'env
 const isDeletable = (statut: string) => ['brouillon', 'envoye', 'refuse', 'annule'].includes(statut);
 
 const quantiteOf = (l: DevisLigne) => toNumber(l.quantite) ?? 0;
+const livreOf = (l: DevisLigne) => toNumber(l.livre) ?? 0;
+/** Unités sur un bon pas encore livré. */
+const prevuOf = (l: DevisLigne) => Math.max(0, (toNumber(l.deja_livre) ?? 0) - livreOf(l));
+const resteOf = (l: DevisLigne) => toNumber(l.reste) ?? 0;
+/** Chemin de « Livrer » : le formulaire du bon, devis choisi. */
+const LIVRER_PATH = '/bons-livraison/nouveau';
 const totalLigne = (l: DevisLigne) => toNumber(l.total_ligne) ?? quantiteOf(l) * (toNumber(l.prix_unitaire) ?? 0);
+
+/**
+ * Lot 03-A (01-D, étape 1) : remise d'une ligne = quantité × prix (au franc)
+ * − total de la ligne, quand une remise y est enregistrée.
+ */
+function remiseDeLigne(l: DevisLigne): number {
+  const pct = toNumber(l.remise_pct) ?? 0;
+  const montant = toNumber(l.remise_montant) ?? 0;
+  if (pct <= 0 && montant <= 0) return 0;
+  return Math.max(0, lineGross({ quantite: quantiteOf(l), prix_unitaire: toNumber(l.prix_unitaire) ?? 0 }) - totalLigne(l));
+}
 
 export default function DevisDetail() {
   const { id } = useParams();
@@ -86,6 +128,8 @@ export default function DevisDetail() {
   const [actionLoading, setActionLoading] = useState(false);
   const [showPrint, setShowPrint] = useState(false);
   const [printFormat, setPrintFormat] = usePrintFormat();
+  // Lot 01-A : fenêtre « Prolonger » d'un devis expiré, avec les prix changés.
+  const [prolongation, setProlongation] = useState<{ prixChanges: PrixChangeDevis[] } | null>(null);
 
   const fetchDevis = useCallback(async (): Promise<DevisDetailData | null> => {
     const data = (await devisService.getById(Number(id))) as DevisDetailData | { data?: DevisDetailData } | null;
@@ -111,17 +155,30 @@ export default function DevisDetail() {
     void load();
   }, [load]);
 
-  const changeStatut = async (statut: 'accepte' | 'refuse' | 'annule', success: (d: DevisDetailData | null) => void) => {
+  const recharger = async () => {
+    const refreshed = await fetchDevis().catch(() => null);
+    if (refreshed) setDevis(refreshed);
+    else await load();
+  };
+
+  const changeStatut = async (
+    statut: 'accepte' | 'refuse' | 'annule',
+    success: (resultat: ResultatStatutDevis) => void
+  ) => {
     if (!devis) return;
     setActionLoading(true);
     try {
-      await devisService.updateStatut(devis.id, statut);
-      const refreshed = await fetchDevis().catch(() => null);
-      if (refreshed) setDevis(refreshed);
-      else await load();
-      success(refreshed);
+      const resultat = await devisService.updateStatut(devis.id, statut);
+      await recharger();
+      success(resultat);
     } catch (err) {
-      toast.error(getErrorMessage(err, 'Impossible de mettre à jour le devis. Réessayez.'));
+      if (statut === 'accepte' && getErrorCode(err) === 'DEVIS_EXPIRE') {
+        // Expiré depuis l'ouverture de la fiche (minuit passé) : on propose de le prolonger.
+        setProlongation({ prixChanges: prixChangesDeLErreur(err) ?? prixChangesDesLignes(devis.lignes) });
+        void recharger();
+      } else {
+        toast.error(getErrorMessage(err, 'Impossible de mettre à jour le devis. Réessayez.'));
+      }
     } finally {
       setActionLoading(false);
     }
@@ -130,25 +187,27 @@ export default function DevisDetail() {
   const numero = devis?.numero_devis || (devis ? `n° ${devis.id}` : '');
   const clientNom = devis ? `${devis.client_nom ?? ''} ${devis.client_prenom ?? ''}`.trim() || '—' : '—';
 
+  /** « Livrer » dans le message de confirmation, quand le rôle peut ouvrir le bon. */
+  const livrerVers = (devisId: number) =>
+    canOpen(LIVRER_PATH) ? () => navigate(`${LIVRER_PATH}?devis=${devisId}`) : undefined;
+
   const handleConfirm = async () => {
     if (!devis) return;
+    // Lot 01-A : un devis expiré se confirme en le prolongeant.
+    if (devis.expire) {
+      setProlongation({ prixChanges: prixChangesDesLignes(devis.lignes) });
+      return;
+    }
     const ok = await confirm({
       title: `Confirmer le devis ${numero} ?`,
-      description: `Un bon de livraison sera créé pour ${clientNom} et le devis ne pourra plus être modifié.`,
+      description: `Le devis ne pourra plus être modifié. Vous livrerez ${clientNom} ensuite par « Livrer », en une ou plusieurs fois.`,
       confirmLabel: 'Confirmer le devis',
     });
     if (!ok) return;
-    await changeStatut('accepte', (refreshed) => {
-      const blId = refreshed?.bl_id;
-      toast.success(
-        refreshed?.bl_numero
-          ? `Devis ${numero} confirmé : bon de livraison ${refreshed.bl_numero} créé`
-          : `Devis ${numero} confirmé : bon de livraison créé`,
-        blId
-          ? { action: { label: 'Ouvrir le bon de livraison', onClick: () => navigate(`/bons-livraison/${blId}`) } }
-          : undefined
-      );
-    });
+    const devisId = devis.id;
+    // Lot 02-A : la confirmation ne crée plus de bon ; « Livrer » devient l'action de la fiche.
+    // Lot 01-A : un avertissement de crédit remplace « Livrer » (le bon serait refusé).
+    await changeStatut('accepte', (resultat) => annoncerConfirmation(numero, resultat, livrerVers(devisId)));
   };
 
   const handleRefuse = async () => {
@@ -234,8 +293,27 @@ export default function DevisDetail() {
   }
 
   const lignes = Array.isArray(devis.lignes) ? devis.lignes : [];
-  const total = lignes.length > 0 ? lignes.reduce((sum, l) => sum + totalLigne(l), 0) : toNumber(devis.total) ?? 0;
+  // Lot 03-A (01-D, étape 1) : le total est celui du devis — remise sur le
+  // total comprise —, celui que le bon de livraison et la facture reprennent.
+  // Avant : la somme des lignes, sans la remise sur le total.
+  const sousTotal = lignes.reduce((sum, l) => sum + totalLigne(l), 0);
+  const total = toNumber(devis.total) ?? sousTotal;
+  const remisesLignes = lignes.map(remiseDeLigne);
+  const totalRemisesLignes = remisesLignes.reduce((sum, r) => sum + r, 0);
+  const aDesRemises = totalRemisesLignes > 0;
+  const remiseSurTotal = Math.max(0, arrondiFranc(sousTotal) - arrondiFranc(total));
+  const totalRows = [
+    ...(aDesRemises || remiseSurTotal > 0
+      ? [{ label: 'Sous-total', value: arrondiFranc(sousTotal) + totalRemisesLignes }]
+      : []),
+    ...(aDesRemises ? [{ label: 'Remises', value: -totalRemisesLignes }] : []),
+    ...(remiseSurTotal > 0 ? [{ label: 'Remise sur le total', value: -remiseSurTotal }] : []),
+  ];
   const editable = isEditable(devis.statut);
+  // Lot 02-A : livré et reste par ligne dès que le devis est confirmé.
+  const livraison = devis.livraison ?? null;
+  const suiviLivraison = ['accepte', 'converti'].includes(devis.statut) && lignes.some((l) => l.reste != null);
+  const resteALivrer = devis.statut === 'accepte' && (livraison?.reste ?? 0) > 0;
 
   // Client, date, validité et emplacement tiennent sur la ligne d'en-tête :
   // plus de carte « Informations » qui la répétait.
@@ -266,8 +344,9 @@ export default function DevisDetail() {
     </>
   );
 
-  // Une seule action principale : confirmer tant que c'est possible, puis
-  // ouvrir le document suivant de la chaîne (U-25).
+  // Une seule action principale : confirmer tant que c'est possible, livrer
+  // tant qu'il reste à livrer (lot 02-A), puis ouvrir le document suivant de
+  // la chaîne (U-25).
   let primaryAction: ReactNode = undefined;
   if (editable) {
     primaryAction = (
@@ -275,6 +354,13 @@ export default function DevisDetail() {
         <FileCheck className="h-4 w-4" aria-hidden="true" />
         Confirmer le devis
       </Button>
+    );
+  } else if (resteALivrer && canOpen(LIVRER_PATH)) {
+    primaryAction = (
+      <Link to={`${LIVRER_PATH}?devis=${devis.id}`} className={buttonVariants({ size: 'touch', className: 'gap-2' })}>
+        <Truck className="h-4 w-4" aria-hidden="true" />
+        Livrer
+      </Link>
     );
   } else if (devis.facture_id && canOpen(`/factures/${devis.facture_id}`)) {
     // Devis facturé : plus rien à faire ici, le lien vers la facture n'est pas
@@ -325,8 +411,15 @@ export default function DevisDetail() {
         <TableRow>
           <TableHead>Produit</TableHead>
           <TableHead numeric>Quantité</TableHead>
+          {suiviLivraison && (
+            <>
+              <TableHead numeric>Livré</TableHead>
+              <TableHead numeric>Reste</TableHead>
+            </>
+          )}
           <TableHead numeric>Prix unitaire</TableHead>
-          <TableHead numeric>Total</TableHead>
+          {aDesRemises && <TableHead numeric>Remise</TableHead>}
+          <TableHead numeric>{aDesRemises ? 'Net' : 'Total'}</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -346,9 +439,44 @@ export default function DevisDetail() {
               )}
             </TableCell>
             <TableCell numeric>{formatNumber(quantiteOf(ligne))}</TableCell>
+            {suiviLivraison && (
+              <>
+                <TableCell numeric>
+                  {formatNumber(livreOf(ligne))}
+                  {prevuOf(ligne) > 0 && (
+                    <span className="block text-xs text-muted-foreground">
+                      + {formatNumber(prevuOf(ligne))} sur un bon à livrer
+                    </span>
+                  )}
+                </TableCell>
+                <TableCell numeric>
+                  {resteOf(ligne) < 0 ? (
+                    <span className="text-warning-700">{formatNumber(-resteOf(ligne))} livrés en trop</span>
+                  ) : (
+                    formatNumber(resteOf(ligne))
+                  )}
+                </TableCell>
+              </>
+            )}
             <TableCell numeric>
               <Money value={ligne.prix_unitaire} />
             </TableCell>
+            {aDesRemises && (
+              <TableCell numeric>
+                {remisesLignes[idx] > 0 ? (
+                  <>
+                    <Money value={-remisesLignes[idx]} />
+                    {(toNumber(ligne.remise_pct) ?? 0) > 0 && (
+                      <span className="block text-xs text-muted-foreground">
+                        {formatPercent(toNumber(ligne.remise_pct) ?? 0, 2)}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">—</span>
+                )}
+              </TableCell>
+            )}
             <TableCell numeric className="font-medium">
               <Money value={totalLigne(ligne)} />
             </TableCell>
@@ -369,8 +497,47 @@ export default function DevisDetail() {
         <DataCardRow label="Référence" value={<DocumentCode>{ligne.produit_reference}</DocumentCode>} />
       )}
       <DataCardRow label="Quantité" value={formatNumber(quantiteOf(ligne))} numeric />
+      {suiviLivraison && (
+        <>
+          <DataCardRow
+            label="Livré"
+            value={
+              prevuOf(ligne) > 0
+                ? `${formatNumber(livreOf(ligne))} (+ ${formatNumber(prevuOf(ligne))} sur un bon à livrer)`
+                : formatNumber(livreOf(ligne))
+            }
+            numeric
+          />
+          <DataCardRow
+            label="Reste"
+            value={
+              resteOf(ligne) < 0 ? (
+                <span className="text-warning-700">{formatNumber(-resteOf(ligne))} livrés en trop</span>
+              ) : (
+                formatNumber(resteOf(ligne))
+              )
+            }
+            numeric
+          />
+        </>
+      )}
       <DataCardRow label="Prix unitaire" value={<Money value={ligne.prix_unitaire} />} numeric />
-      <DataCardRow label="Total" value={<Money value={totalLigne(ligne)} className="font-medium" />} numeric />
+      {remisesLignes[idx] > 0 && (
+        <DataCardRow
+          label={
+            (toNumber(ligne.remise_pct) ?? 0) > 0
+              ? `Remise (${formatPercent(toNumber(ligne.remise_pct) ?? 0, 2)})`
+              : 'Remise'
+          }
+          value={<Money value={-remisesLignes[idx]} />}
+          numeric
+        />
+      )}
+      <DataCardRow
+        label={aDesRemises ? 'Net' : 'Total'}
+        value={<Money value={totalLigne(ligne)} className="font-medium" />}
+        numeric
+      />
     </DataCard>
   ));
 
@@ -379,7 +546,14 @@ export default function DevisDetail() {
       title={`Devis ${numero}`}
       backTo="/devis"
       width="wide"
-      meta={<StatusBadge type="devis" statut={devis.statut} size="md" />}
+      meta={
+        <>
+          <StatusBadge type="devis" statut={devis.expire ? 'expire' : devis.statut} size="md" />
+          {livraison && livraison.etat !== 'aucune' && (
+            <StatusBadge type="livraison_devis" statut={livraison.etat} size="md" />
+          )}
+        </>
+      }
       description={headerLine}
       actions={
         <Button variant="outline" size="touch" onClick={() => setShowPrint(true)} className="gap-2">
@@ -424,7 +598,7 @@ export default function DevisDetail() {
           ) : (
             <ResponsiveTable table={table} cards={cards} />
           )}
-          <DocumentTotals aria-label="Total du devis" total={{ label: 'Total', value: total }} />
+          <DocumentTotals aria-label="Total du devis" rows={totalRows} total={{ label: 'Total', value: total }} />
         </CardContent>
       </Card>
 
@@ -437,6 +611,19 @@ export default function DevisDetail() {
             <p className="whitespace-pre-wrap text-sm text-muted-foreground">{devis.notes}</p>
           </CardContent>
         </Card>
+      )}
+
+      {prolongation && (
+        <ProlongerDevisDialog
+          devis={{ id: devis.id, numero, date_validite: devis.date_validite }}
+          prixChanges={prolongation.prixChanges}
+          onClose={() => setProlongation(null)}
+          onDone={(resultat) => {
+            setProlongation(null);
+            void recharger();
+            annoncerConfirmation(numero, resultat, livrerVers(devis.id));
+          }}
+        />
       )}
 
       <PrintPreview open={showPrint} onOpenChange={setShowPrint} format={printFormat} onFormatChange={setPrintFormat}>
@@ -455,7 +642,12 @@ export default function DevisDetail() {
             description: l.description ?? undefined,
             quantite: l.quantite,
             prix_unitaire: l.prix_unitaire,
+            total_ligne: l.total_ligne,
+            remise_pct: l.remise_pct,
           }))}
+          total={devis.total}
+          remiseGlobale={devis.remise_globale}
+          annule={devis.statut === 'annule'}
         />
       </PrintPreview>
     </PageShell>

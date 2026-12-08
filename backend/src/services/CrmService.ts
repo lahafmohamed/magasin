@@ -1,4 +1,15 @@
 import pool from '../db/connection';
+import { businessError } from '../utils/errors';
+
+/**
+ * Lot 19-A (D14) : une note ou une tâche sur un contact inconnu répondait 500
+ * (clé étrangère) ; elle répond 404. Un contact archivé garde ses notes.
+ */
+async function exigerContact(tiersId: number | null | undefined): Promise<void> {
+  if (tiersId == null) return;
+  const { rows } = await pool.query('SELECT 1 FROM tiers WHERE id = $1 AND deleted_at IS NULL', [tiersId]);
+  if (rows.length === 0) throw businessError(404, 'Contact introuvable');
+}
 
 interface CreateInteractionInput {
   tiers_id: number;
@@ -94,6 +105,7 @@ export class CrmService {
   }
 
   async createInteraction(input: CreateInteractionInput): Promise<any> {
+    await exigerContact(input.tiers_id);
     const { rows } = await pool.query(
       `INSERT INTO crm_interactions (tiers_id, type, sujet, description, date_interaction, date_rappel, priorite, cree_par)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
@@ -187,6 +199,7 @@ export class CrmService {
   }
 
   async createTache(input: CreateTacheInput): Promise<any> {
+    await exigerContact(input.tiers_id || null);
     const { rows } = await pool.query(
       `INSERT INTO crm_taches (tiers_id, titre, description, priorite, date_echeance, assigne_a, cree_par)
        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,

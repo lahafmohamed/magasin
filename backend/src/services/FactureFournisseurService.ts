@@ -1,6 +1,6 @@
 import pool from '../db/connection';
 import { BaseService } from './BaseService';
-import { logAudit } from '../middleware/audit';
+import { AuditService } from './AuditService';
 import { logger } from '../utils/logger';
 import { checkPeriodIsOpen } from './PeriodService';
 import { businessError } from '../utils/errors';
@@ -153,6 +153,8 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
     client?: any
   ): Promise<{
     commande_id: number;
+    /** Lot 16-A : factures saisies (non annulées) rattachées à la commande. */
+    nb_factures: number;
     coherent: boolean;
     within_tolerance: boolean;
     config: { qte_tolerance_pct: number; prix_tolerance_pct: number; bloquer: boolean };
@@ -160,6 +162,14 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
     violations: any[];
   }> {
     const q = client || pool;
+
+    // Lot 16-A : une commande ne crée plus de facture ; seules comptent celles
+    // que l'on a saisies (les automatiques d'avant sont annulées par la 141).
+    const { rows: nbRows } = await q.query(
+      `SELECT COUNT(*)::int AS n FROM factures_fournisseur WHERE commande_id = $1 AND statut <> 'annulee'`,
+      [commandeId]
+    );
+    const nbFactures = Number(nbRows[0]?.n ?? 0);
 
     const { rows: cfgRows } = await q.query(
       `SELECT qte_tolerance_pct, prix_tolerance_pct, bloquer FROM three_way_match_config WHERE id = 1`
@@ -245,6 +255,7 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
 
     return {
       commande_id: commandeId,
+      nb_factures: nbFactures,
       coherent: lignes.every((l) => l.coherent) && violations.length === 0,
       within_tolerance: violations.length === 0,
       config,
@@ -371,13 +382,13 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
 
       await client.query('COMMIT');
 
-      await logAudit({
-        utilisateur_id: cree_par || (req?.user?.id),
+      await AuditService.noter({
+        userId: cree_par || (req?.user?.id),
         action: 'create',
-        table_name: 'factures_fournisseur',
-        record_id: invoiceId,
+        table: 'factures_fournisseur',
+        recordId: invoiceId,
         req,
-        new_values: { numero_facture_interne: numeroFactureInterne, tiers_id: tiers_id_fourn, total },
+        apres: { numero_facture_interne: numeroFactureInterne, tiers_id: tiers_id_fourn, total },
       });
 
       logger.info({ invoiceId, numeroFactureInterne, tiers_id: tiers_id_fourn }, 'Supplier invoice created');
@@ -459,13 +470,13 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
 
       await client.query('COMMIT');
 
-      await logAudit({
-        utilisateur_id: effectuePar || (req?.user?.id),
+      await AuditService.noter({
+        userId: effectuePar || (req?.user?.id),
         action: 'create',
-        table_name: 'paiements_fournisseur',
-        record_id: factureId,
+        table: 'paiements_fournisseur',
+        recordId: factureId,
         req,
-        new_values: { montant, methode_paiement: methodePaiement },
+        apres: { montant, methode_paiement: methodePaiement },
       });
 
       logger.info({ factureId, montant }, 'Supplier payment recorded');

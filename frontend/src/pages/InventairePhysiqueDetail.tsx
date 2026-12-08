@@ -6,6 +6,7 @@ import {
   inventaireService,
   type Inventaire,
   type InventaireFiltreLignes,
+  type InventaireApercu,
   type InventaireLigne,
 } from '@/services/api';
 import { useAuth } from '@/lib/AuthContext';
@@ -25,6 +26,7 @@ import { CardSkeleton, TableSkeleton } from '@/components/ui/skeleton';
 import { StatsBar, type StatTile } from '@/components/ui/stats-bar';
 import { ChoiceGroup, ToggleChip } from '@/components/ui/choice-chips';
 import { DocumentCode } from '@/components/ui/document-code';
+import { KeyValue, KeyValueList } from '@/components/ui/key-value';
 import { DataCard, DataCardRow, ResponsiveTable } from '@/components/ui/responsive-table';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import {
@@ -36,11 +38,16 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import StatusBadge from '@/components/StatusBadge';
-import { getErrorMessage } from '@/utils/errors';
+import { getErrorCode, getErrorMessage, HORS_LIGNE_ECRITURE, issueIncertaine } from '@/utils/errors';
+import { useNetworkStatus } from '@/hooks/useNetworkStatus';
 import { downloadCsv } from '@/utils/csv';
-import { MINUS, formatDate, formatDateTime, formatNumber, formatSignedCurrency } from '@/utils/format';
+import { MINUS, formatCurrency, formatDate, formatDateTime, formatNumber, formatSignedCurrency } from '@/utils/format';
 
 const LIMIT = 50;
+/** Lot 12-C : relecture de la feuille pendant un comptage à plusieurs. */
+const RELECTURE_MS = 10_000;
+/** Relecture de l'en-tête après une rafale de comptages. */
+const ENTETE_APRES_MS = 800;
 const FILTRES: ReadonlyArray<{ value: InventaireFiltreLignes; label: string; ecarts?: boolean }> = [
   { value: 'tous', label: 'Tous' },
   { value: 'a_compter', label: 'À compter' },
@@ -92,11 +99,14 @@ function QuantiteComptee({
   onCompter: (ligne: InventaireLigne, quantite: number) => Promise<boolean>;
   onEffacer: (ligne: InventaireLigne) => Promise<boolean>;
 }) {
-  const saved = ligne.quantite_comptee === null ? '' : String(ligne.quantite_comptee);
+  // Lot 12-C : la case porte la part de l'utilisateur, pas le total — sinon le
+  // vendeur qui tape 5 au rayon écraserait les 3 que le gérant a comptés en réserve.
+  const mien = ligne.mon_comptage !== undefined ? ligne.mon_comptage : ligne.quantite_comptee;
+  const saved = mien === null ? '' : String(mien);
   const [text, setText] = useState(saved);
   const [saving, setSaving] = useState(false);
 
-  // La ligne a changé côté serveur (scan, autre poste) : on reprend sa valeur.
+  // Ma part a changé côté serveur (scan, autre poste du même compte) : on reprend sa valeur.
   useEffect(() => {
     setText(saved);
   }, [saved]);
@@ -115,35 +125,117 @@ function QuantiteComptee({
     if (!ok) setText(saved);
   };
 
+  const detail = detailCompteurs(ligne, mien);
+
   return (
-    <Input
-      data-count-input
-      type="text"
-      inputMode="numeric"
-      autoComplete="off"
-      value={text}
-      disabled={saving}
-      onChange={(e) => setText(e.target.value)}
-      onFocus={(e) => e.currentTarget.select()}
-      onBlur={() => void commit()}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          focusNextCountInput(e.currentTarget);
-        }
-        if (e.key === 'Escape') setText(saved);
-      }}
-      aria-label={`Quantité comptée de ${ligne.produit_nom}`}
-      placeholder="—"
-      className="ms-auto h-11 w-24 text-right tabular-nums sm:h-9"
-    />
+    <div className="ms-auto flex flex-col items-end gap-1">
+      <Input
+        data-count-input
+        type="text"
+        inputMode="numeric"
+        autoComplete="off"
+        value={text}
+        disabled={saving}
+        onChange={(e) => setText(e.target.value)}
+        onFocus={(e) => e.currentTarget.select()}
+        onBlur={() => void commit()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            focusNextCountInput(e.currentTarget);
+          }
+          if (e.key === 'Escape') setText(saved);
+        }}
+        aria-label={`Votre comptage de ${ligne.produit_nom}`}
+        aria-describedby={detail ? `compteurs-${ligne.id}` : undefined}
+        placeholder="—"
+        className="h-11 w-24 text-right tabular-nums sm:h-9"
+      />
+      {detail && (
+        <p id={`compteurs-${ligne.id}`} className="max-w-56 text-xs text-muted-foreground">
+          {detail}
+        </p>
+      )}
+    </div>
   );
+}
+
+/**
+ * Lot 12-C : ce que la ligne compte en plus de ma part. Le gérant voit qui a
+ * compté quoi (« Total 8 · Salif 5 · Awa 3 ») ; les autres, le total seul.
+ * Rien quand je suis seul à avoir compté : la case dit déjà tout.
+ */
+function detailCompteurs(ligne: InventaireLigne, mien: number | null): string | null {
+  const total = ligne.quantite_comptee;
+  const compteurs = ligne.compteurs ?? [];
+  if (total === null) return null;
+  if (compteurs.length > 0) {
+    if (compteurs.length === 1 && total === mien) return null;
+    return [`Total ${formatNumber(total)}`, ...compteurs.map((c) => `${c.nom} ${formatNumber(c.quantite)}`)].join(' · ');
+  }
+  if (total === (mien ?? 0) && mien !== null) return null;
+  return `Total ${formatNumber(total)} avec les autres compteurs`;
 }
 
 // ---------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------
 
+/** Au-delà, un comptage est jugé ancien (le stock a pu bouger depuis). */
+const ANCIEN_COMPTAGE_JOURS = 7;
+/** Produits à recompter montrés dans la fenêtre ; le reste est compté. */
+const RECOMPTER_MAX = 20;
+
+type ProduitARecompter = InventaireApercu['a_recompter'][number];
+
+function joursDepuis(iso: string | null): number | null {
+  if (!iso) return null;
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return null;
+  return Math.floor((Date.now() - t) / 86_400_000);
+}
+
+/** Lot 12-B : la liste complète des produits à recompter jointe au refus 409. */
+function produitsDuRefus(err: unknown): ProduitARecompter[] | null {
+  const liste = (err as { response?: { data?: { a_recompter?: unknown } } } | null)?.response?.data?.a_recompter;
+  return Array.isArray(liste) ? (liste as ProduitARecompter[]) : null;
+}
+
+function ProduitsARecompter({ produits, alerte }: { produits: ProduitARecompter[]; alerte: boolean }) {
+  return (
+    <div
+      role={alerte ? 'alert' : undefined}
+      className="space-y-1 rounded-md border border-warning-200 bg-warning-50 px-3 py-2 text-warning-700"
+    >
+      <p>
+        {plural(produits.length, 'produit à recompter', 'produits à recompter')} : leur stock a baissé depuis
+        le comptage, l’écart ne tient plus. Recomptez-les, puis validez.
+      </p>
+      <details>
+        <summary className="cursor-pointer font-medium underline underline-offset-4">
+          Voir les produits à recompter
+        </summary>
+        <ul className="mt-1 space-y-0.5">
+          {produits.slice(0, RECOMPTER_MAX).map((p) => (
+            <li key={p.produit_id} className="break-words">
+              <DocumentCode>{p.reference}</DocumentCode> {p.nom}
+            </li>
+          ))}
+          {produits.length > RECOMPTER_MAX && (
+            <li>et {plural(produits.length - RECOMPTER_MAX, 'autre', 'autres')}</li>
+          )}
+        </ul>
+      </details>
+    </div>
+  );
+}
+
+/**
+ * Lot 12-B : la fenêtre montre ce que la validation fera, calculé par le
+ * serveur avec le même code que la validation (rien n'est écrit) — en unités
+ * et en francs, pour le choix coché. Avant, elle gardait la valeur des seules
+ * lignes comptées : « −517 900 » affiché, 25 366 684 sortis.
+ */
 function ValiderDialog({
   inventaire,
   open,
@@ -157,16 +249,59 @@ function ValiderDialog({
 }) {
   const [nonComptes, setNonComptes] = useState<'ignorer' | 'zero'>('ignorer');
   const [submitting, setSubmitting] = useState(false);
+  const [apercu, setApercu] = useState<InventaireApercu | null>(null);
+  const [apercuError, setApercuError] = useState<unknown>(null);
+  const [apercuLoading, setApercuLoading] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [refusRecompter, setRefusRecompter] = useState<ProduitARecompter[] | null>(null);
 
   useEffect(() => {
-    if (open) setNonComptes('ignorer');
+    if (open) {
+      setNonComptes('ignorer');
+      setRefusRecompter(null);
+    }
   }, [open]);
 
   const restants = inventaire.nb_lignes - inventaire.nb_comptees;
   const rienAValider = inventaire.nb_comptees === 0 && (restants === 0 || nonComptes === 'ignorer');
 
+  useEffect(() => {
+    if (!open || rienAValider) {
+      setApercu(null);
+      setApercuLoading(false);
+      return;
+    }
+    let ignore = false;
+    setApercu(null);
+    setApercuError(null);
+    setApercuLoading(true);
+    inventaireService
+      .apercu(inventaire.id, nonComptes)
+      .then((result) => {
+        if (!ignore) setApercu(result);
+      })
+      .catch((err) => {
+        if (!ignore) setApercuError(err);
+      })
+      .finally(() => {
+        if (!ignore) setApercuLoading(false);
+      });
+    return () => {
+      ignore = true;
+    };
+  }, [open, rienAValider, inventaire.id, nonComptes, reloadKey]);
+
+  const aRecompter = refusRecompter ?? apercu?.a_recompter ?? [];
+  const ancien = joursDepuis(apercu?.plus_ancien_comptage ?? null);
+  const sortie = apercu?.sortie_non_comptes;
+  const libelleValider =
+    nonComptes === 'zero' && sortie && sortie.unites > 0
+      ? `Valider et sortir ${plural(sortie.unites, 'article', 'articles')} (${formatCurrency(sortie.valeur)})`
+      : 'Valider et ajuster le stock';
+
   const submit = async () => {
     setSubmitting(true);
+    setRefusRecompter(null);
     try {
       const result = await inventaireService.valider(inventaire.id, nonComptes);
       toast.success(
@@ -177,7 +312,13 @@ function ValiderDialog({
       onOpenChange(false);
       onValidated();
     } catch (err) {
-      toast.error(getErrorMessage(err, 'Impossible de valider l’inventaire. Réessayez.'));
+      const liste = getErrorCode(err) === 'RECOMPTAGE_REQUIS' ? produitsDuRefus(err) : null;
+      if (liste && liste.length > 0) {
+        setRefusRecompter(liste);
+        setReloadKey((k) => k + 1);
+      } else {
+        toast.error(getErrorMessage(err, 'Impossible de valider l’inventaire. Réessayez.'));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -198,15 +339,6 @@ function ValiderDialog({
           <p>
             {plural(inventaire.nb_comptees, 'produit compté', 'produits comptés')} sur{' '}
             {formatNumber(inventaire.nb_lignes)}
-            {inventaire.nb_ecarts !== undefined && (
-              <>
-                , {plural(inventaire.nb_ecarts, 'écart', 'écarts')} ({signed(inventaire.unites_en_plus ?? 0)} /{' '}
-                {signed(-(inventaire.unites_en_moins ?? 0))} unités)
-              </>
-            )}
-            {inventaire.valeur_ecart !== undefined && inventaire.nb_comptees > 0 && (
-              <> — valeur de l’écart : {formatSignedCurrency(inventaire.valeur_ecart)}</>
-            )}
           </p>
 
           {restants > 0 && (
@@ -223,11 +355,58 @@ function ValiderDialog({
               />
               <p id="non-comptes-aide" className="text-xs text-muted-foreground">
                 {nonComptes === 'zero'
-                  ? 'Un produit non compté est tenu pour absent : tout son stock est sorti. À choisir seulement si tout l’emplacement a vraiment été compté.'
+                  ? sortie
+                    ? `Un produit non compté est tenu pour absent : ${plural(sortie.unites, 'article sorti', 'articles sortis')} du stock, valeur ${formatCurrency(sortie.valeur)}. À choisir seulement si tout l’emplacement a vraiment été compté.`
+                    : 'Un produit non compté est tenu pour absent : tout son stock est sorti. À choisir seulement si tout l’emplacement a vraiment été compté.'
                   : 'Un produit non compté n’est pas ajusté : son stock reste tel quel.'}
               </p>
             </div>
           )}
+
+          {!rienAValider && (
+            <section aria-labelledby="apercu-validation-titre" className="space-y-2">
+              <h3 id="apercu-validation-titre" className="text-sm font-medium">
+                Ce que la validation va faire
+              </h3>
+              {apercuError ? (
+                <QueryErrorState
+                  error={apercuError}
+                  title="Impossible de calculer la validation"
+                  onRetry={() => setReloadKey((k) => k + 1)}
+                  className="py-4"
+                />
+              ) : apercuLoading || !apercu ? (
+                <CardSkeleton />
+              ) : (
+                <div role="status" aria-live="polite">
+                  <KeyValueList>
+                    <KeyValue label="Produits ajustés" numeric>
+                      {formatNumber(apercu.lignes_ajustees)} ({signed(apercu.unites_en_plus)} /{' '}
+                      {signed(-apercu.unites_en_moins)} unités)
+                    </KeyValue>
+                    <KeyValue label="Écart net" numeric>
+                      {formatSignedCurrency(apercu.valeur_ecart)}
+                    </KeyValue>
+                    <KeyValue label="Manquants" numeric>
+                      {formatSignedCurrency(apercu.valeur_manquants)}
+                    </KeyValue>
+                    <KeyValue label="Surplus" numeric>
+                      {formatSignedCurrency(apercu.valeur_surplus)}
+                    </KeyValue>
+                  </KeyValueList>
+                </div>
+              )}
+            </section>
+          )}
+
+          {ancien !== null && ancien > ANCIEN_COMPTAGE_JOURS && apercu?.plus_ancien_comptage && (
+            <p className="text-warning-700">
+              Le plus ancien comptage date du {formatDate(apercu.plus_ancien_comptage)} ({formatNumber(ancien)}{' '}
+              jours) : le stock a pu bouger depuis. Recomptez les produits anciens avant de valider.
+            </p>
+          )}
+
+          {aRecompter.length > 0 && <ProduitsARecompter produits={aRecompter} alerte={refusRecompter !== null} />}
 
           {rienAValider && (
             <p className="text-warning-700">Aucun produit n’est compté : il n’y a rien à valider.</p>
@@ -242,11 +421,11 @@ function ValiderDialog({
             type="button"
             size="touch"
             className="gap-2"
-            disabled={submitting || rienAValider}
+            disabled={submitting || rienAValider || apercuLoading || !apercu || aRecompter.length > 0}
             onClick={() => void submit()}
           >
             {submitting && <Spinner />}
-            Valider et ajuster le stock
+            {libelleValider}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -259,6 +438,20 @@ function ValiderDialog({
 // ---------------------------------------------------------------------------
 
 type ScanFeedback = { kind: 'ok' | 'erreur'; text: string } | null;
+
+/** Lot 29-B : un scan parti sans réponse, renvoyé avec la même clé au retour du réseau. */
+interface ScanEnAttente {
+  code: string;
+  cle: string;
+}
+
+function nouvelleCleScan(): string {
+  const random =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+  return `scan-${random}`;
+}
 
 export default function InventairePhysiqueDetail() {
   const { id: idParam } = useParams();
@@ -288,6 +481,9 @@ export default function InventairePhysiqueDetail() {
   const [scanning, setScanning] = useState(false);
   const [feedback, setFeedback] = useState<ScanFeedback>(null);
   const scanRef = useRef<HTMLInputElement>(null);
+  const [enAttente, setEnAttente] = useState<ScanEnAttente[]>([]);
+  const renvoiEnCours = useRef(false);
+  const { online } = useNetworkStatus();
 
   // Filtre, recherche et page vivent dans l'adresse.
   const filtreParam = searchParams.get('filtre');
@@ -326,28 +522,71 @@ export default function InventairePhysiqueDetail() {
 
   // Une réponse lente ne remplace jamais celle d'une requête plus récente.
   const lignesSeq = useRef(0);
+  // Lot 12-C : un comptage répondu pendant une relecture rend sa photo
+  // douteuse (prise avant ou après ?) : la relecture recommence.
+  const ecritures = useRef(0);
+  // Un chargement visible (squelette) remplacé par un plus récent, même
+  // silencieux, laisse à ce dernier le soin d'éteindre le squelette ou
+  // d'afficher l'erreur.
+  const chargementVisible = useRef(false);
+  const derniereLecture = useRef(0);
+  const signatureLignes = useRef('');
+  /** Recharge la page de la feuille ; `true` si un chiffre a changé. */
   const loadLignes = useCallback(
-    async (silent = false) => {
+    async (silent = false): Promise<boolean> => {
       const seq = ++lignesSeq.current;
       if (!silent) {
+        chargementVisible.current = true;
         setLignesLoading(true);
         setLignesError(null);
       }
-      try {
-        const res = await inventaireService.getLignes(id, { search: query, filtre, page, limit: LIMIT });
-        if (seq !== lignesSeq.current) return;
-        setLignes(res.data ?? []);
-        setTotal(res.pagination?.total ?? 0);
-        setTotalPages(res.pagination?.totalPages ?? 0);
-        setLignesError(null);
-      } catch (err) {
-        if (seq !== lignesSeq.current) return;
-        if (!silent) setLignesError(err);
-      } finally {
-        if (seq === lignesSeq.current && !silent) setLignesLoading(false);
+      let change = false;
+      for (let essai = 0; ; essai++) {
+        const ecrituresAvant = ecritures.current;
+        try {
+          const res = await inventaireService.getLignes(id, { search: query, filtre, page, limit: LIMIT });
+          if (seq !== lignesSeq.current) return false;
+          if (ecrituresAvant !== ecritures.current && essai < 2) continue;
+          const rows = res.data ?? [];
+          const signature = JSON.stringify([
+            res.pagination?.total,
+            rows.map((l) => [l.id, l.quantite_comptee, l.mon_comptage, l.ecart]),
+          ]);
+          change = signature !== signatureLignes.current;
+          signatureLignes.current = signature;
+          derniereLecture.current = Date.now();
+          setLignes(rows);
+          setTotal(res.pagination?.total ?? 0);
+          setTotalPages(res.pagination?.totalPages ?? 0);
+          setLignesError(null);
+        } catch (err) {
+          if (seq !== lignesSeq.current) return false;
+          if (chargementVisible.current) setLignesError(err);
+        }
+        break;
       }
+      chargementVisible.current = false;
+      setLignesLoading(false);
+      return change;
     },
     [id, query, filtre, page]
+  );
+
+  // L'en-tête (comptés, écarts) suit les comptages sans une requête par scan :
+  // une seule relecture après une rafale.
+  const enteteMinuteur = useRef<number | null>(null);
+  const rafraichirEntete = useCallback(() => {
+    if (enteteMinuteur.current !== null) window.clearTimeout(enteteMinuteur.current);
+    enteteMinuteur.current = window.setTimeout(() => {
+      enteteMinuteur.current = null;
+      void loadInventaire(true);
+    }, ENTETE_APRES_MS);
+  }, [loadInventaire]);
+  useEffect(
+    () => () => {
+      if (enteteMinuteur.current !== null) window.clearTimeout(enteteMinuteur.current);
+    },
+    []
   );
 
   useEffect(() => {
@@ -359,6 +598,27 @@ export default function InventairePhysiqueDetail() {
   }, [loadLignes]);
 
   const enCours = inventaire?.statut === 'en_cours';
+
+  // Lot 12-C : à plusieurs, chacun voit les comptages des autres sans recharger —
+  // toutes les 10 s pendant que l'onglet est affiché, et dès qu'on y revient.
+  // Une seule requête par tour (la feuille) ; l'en-tête seulement si elle a
+  // changé, et aucun tour juste après une relecture (un scan vient d'en faire une).
+  useEffect(() => {
+    if (!enCours || !online) return;
+    const relire = async () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - derniereLecture.current < RELECTURE_MS / 2) return;
+      if (await loadLignes(true)) void loadInventaire(true);
+    };
+    const tour = () => void relire();
+    const minuteur = window.setInterval(tour, RELECTURE_MS);
+    document.addEventListener('visibilitychange', tour);
+    return () => {
+      window.clearInterval(minuteur);
+      document.removeEventListener('visibilitychange', tour);
+    };
+  }, [enCours, online, loadLignes, loadInventaire]);
+
   const voitEcarts = inventaire?.voit_ecarts === true;
   const voitValeurs = inventaire?.voit_valeurs === true;
 
@@ -367,13 +627,31 @@ export default function InventairePhysiqueDetail() {
   const applyLigne = (updated: InventaireLigne) =>
     setLignes((rows) => rows.map((l) => (l.id === updated.id ? { ...l, ...updated } : l)));
 
+  const lignesAffichees = useRef(lignes);
+  lignesAffichees.current = lignes;
+
+  /**
+   * Après un comptage : la réponse fait foi pour sa ligne (une relecture en
+   * cours recommencera) ; la feuille n'est relue que si la ligne n'est pas
+   * sur la page (produit ajouté à la feuille, autre page).
+   */
+  const apresComptage = (ligne: InventaireLigne) => {
+    ecritures.current += 1;
+    if (lignesAffichees.current.some((l) => l.id === ligne.id)) applyLigne(ligne);
+    else void loadLignes(true);
+    rafraichirEntete();
+  };
+
   const compter = async (ligne: InventaireLigne, quantite: number): Promise<boolean> => {
     try {
-      applyLigne(await inventaireService.compter(id, { produit_id: ligne.produit_id, quantite, mode: 'fixer' }));
-      void loadInventaire(true);
+      apresComptage(await inventaireService.compter(id, { produit_id: ligne.produit_id, quantite, mode: 'fixer' }));
       return true;
     } catch (err) {
-      toast.error(getErrorMessage(err, 'Le comptage n’a pas été enregistré. Réessayez.'));
+      toast.error(
+        issueIncertaine(err)
+          ? 'La connexion a coupé : ce comptage n’est peut-être pas enregistré. Ressaisissez-le au retour du réseau (une saisie remplace la précédente).'
+          : getErrorMessage(err, 'Le comptage n’a pas été enregistré. Réessayez.')
+      );
       return false;
     }
   };
@@ -381,8 +659,11 @@ export default function InventairePhysiqueDetail() {
   const effacer = async (ligne: InventaireLigne): Promise<boolean> => {
     try {
       await inventaireService.effacerComptage(id, ligne.id);
-      applyLigne({ ...ligne, quantite_comptee: null, ecart: null, valeur_ecart: null, compte_le: null });
-      void loadInventaire(true);
+      // Seule ma part s'efface : le total des autres compteurs reste, on le relit.
+      ecritures.current += 1;
+      applyLigne({ ...ligne, mon_comptage: null });
+      void loadLignes(true);
+      rafraichirEntete();
       return true;
     } catch (err) {
       toast.error(getErrorMessage(err, 'Le comptage n’a pas été effacé. Réessayez.'));
@@ -390,30 +671,73 @@ export default function InventairePhysiqueDetail() {
     }
   };
 
+  const texteScan = (ligne: InventaireLigne, apresCoupure = false) =>
+    `${ligne.produit_nom} : ${plural(ligne.quantite_comptee ?? 0, 'compté', 'comptés')}${
+      ligne.ajoutee_a_la_feuille ? ' — ajouté à la feuille' : ''
+    }${apresCoupure ? ' (scan confirmé après la coupure)' : ''}`;
+
   const scanner = async (e: React.FormEvent) => {
     e.preventDefault();
     const value = code.trim();
-    if (!value || scanning) return;
+    if (!value || scanning || !online) return;
     setScanning(true);
+    // Lot 29-B / 12-C : une clé par passage du lecteur. Renvoyé avec la même
+    // clé (coupure, renvoi du navigateur), le scan n'est compté qu'une fois.
+    const cle = nouvelleCleScan();
     try {
-      const ligne = await inventaireService.compter(id, { code: value, quantite: 1, mode: 'ajouter' });
-      setFeedback({
-        kind: 'ok',
-        text: `${ligne.produit_nom} : ${plural(ligne.quantite_comptee ?? 0, 'compté', 'comptés')}${
-          ligne.ajoutee_a_la_feuille ? ' — ajouté à la feuille' : ''
-        }`,
-      });
+      const ligne = await inventaireService.compter(id, { code: value, quantite: 1, mode: 'ajouter', cle_client: cle });
+      setFeedback({ kind: 'ok', text: texteScan(ligne) });
       setCode('');
-      void loadInventaire(true);
-      void loadLignes(true);
+      apresComptage(ligne);
     } catch (err) {
-      setFeedback({ kind: 'erreur', text: getErrorMessage(err, 'Le comptage n’a pas été enregistré. Réessayez.') });
-      scanRef.current?.select();
+      if (issueIncertaine(err)) {
+        // Pas de réponse : le scan est peut-être compté. Il part en attente et
+        // sera renvoyé avec sa clé au retour du réseau — jamais compté deux fois.
+        setEnAttente((list) => [...list, { code: value, cle }]);
+        setFeedback(null);
+        setCode('');
+      } else {
+        setFeedback({ kind: 'erreur', text: getErrorMessage(err, 'Le comptage n’a pas été enregistré. Réessayez.') });
+        scanRef.current?.select();
+      }
     } finally {
       setScanning(false);
       scanRef.current?.focus();
     }
   };
+
+  // Réseau revenu : les scans en attente repartent, dans l'ordre, avec leur clé.
+  useEffect(() => {
+    if (!online || enAttente.length === 0 || renvoiEnCours.current) return;
+    renvoiEnCours.current = true;
+    const [premier] = enAttente;
+    void (async () => {
+      try {
+        const ligne = await inventaireService.compter(id, {
+          code: premier.code,
+          quantite: 1,
+          mode: 'ajouter',
+          cle_client: premier.cle,
+        });
+        setFeedback({ kind: 'ok', text: texteScan(ligne, true) });
+        setEnAttente((list) => list.filter((s) => s.cle !== premier.cle));
+        apresComptage(ligne);
+      } catch (err) {
+        if (!issueIncertaine(err)) {
+          // Refus du serveur (code inconnu, inventaire clos) : le scan est perdu, on le dit.
+          setFeedback({
+            kind: 'erreur',
+            text: `Scan « ${premier.code} » non compté : ${getErrorMessage(err, 'le serveur l’a refusé.')}`,
+          });
+          setEnAttente((list) => list.filter((s) => s.cle !== premier.cle));
+        }
+      } finally {
+        renvoiEnCours.current = false;
+      }
+    })();
+    // texteScan, apresComptage : stables pour cet inventaire.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [online, enAttente, id]);
 
   // ---- Actions d'en-tête ---------------------------------------------------
 
@@ -527,10 +851,19 @@ export default function InventairePhysiqueDetail() {
     });
   }
   if (voitValeurs) {
+    // Lot 12-F : les manquants et les surplus séparés — « −466 145 » net cachait
+    // 480 145 de manquants et 14 000 de surplus. Validé : la valeur des
+    // mouvements écrits, celle du rapport « Pertes et écarts ».
+    const manquants = inventaire.valeur_manquants ?? 0;
+    const surplus = inventaire.valeur_surplus ?? 0;
     tiles.push({
       label: 'Valeur de l’écart',
       value: inventaire.nb_comptees > 0 ? formatSignedCurrency(inventaire.valeur_ecart) : '—',
       tone: (inventaire.valeur_ecart ?? 0) < 0 ? 'text-danger-700' : undefined,
+      hint:
+        inventaire.nb_comptees > 0 && (manquants !== 0 || surplus !== 0)
+          ? `${formatSignedCurrency(manquants)} manquants · ${formatSignedCurrency(surplus)} en trop`
+          : undefined,
     });
   }
 
@@ -635,16 +968,30 @@ export default function InventairePhysiqueDetail() {
                     className="h-11 ps-9 font-mono sm:h-10"
                   />
                 </div>
-                <Button type="submit" variant="outline" size="touch" disabled={scanning || !code.trim()} className="gap-2">
+                <Button
+                  type="submit"
+                  variant="outline"
+                  size="touch"
+                  disabled={scanning || !code.trim() || !online}
+                  className="gap-2"
+                >
                   {scanning && <Spinner />}
                   Compter 1
                 </Button>
               </div>
               <p id="inventaire-scan-aide" className="text-xs text-muted-foreground">
                 Chaque passage du lecteur ajoute une unité. Pour saisir une quantité entière, utilisez la colonne
-                « Compté » de la feuille
+                « Compté » de la feuille. À plusieurs, chacun saisit ce qu’il a compté et la feuille additionne ;
+                vider votre case n’efface que votre comptage
                 {inventaire.comptage_aveugle && !voitEcarts && ' — comptage à l’aveugle : le stock attendu est masqué'}
               </p>
+              {!online && <p className="text-sm text-warning-700">{HORS_LIGNE_ECRITURE}</p>}
+              {enAttente.length > 0 && (
+                <p role="status" className="text-sm text-warning-700">
+                  {plural(enAttente.length, 'scan non confirmé', 'scans non confirmés')} après une coupure :{' '}
+                  {online ? 'renvoi en cours' : 'renvoi au retour du réseau'}, sans double comptage
+                </p>
+              )}
               {feedback?.kind === 'ok' && (
                 <p role="status" className="text-sm text-success-700">
                   {feedback.text}

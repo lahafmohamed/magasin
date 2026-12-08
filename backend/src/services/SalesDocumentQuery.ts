@@ -42,6 +42,11 @@ export interface SalesDocumentListOptions {
   limit?: number;
   sort?: string;
   order?: string;
+  /**
+   * Fixed SQL predicate chosen by the service (e.g. « devis with something
+   * left to deliver »). Never built from caller input.
+   */
+  filtre?: string;
 }
 
 export interface SalesDocumentPage {
@@ -69,6 +74,9 @@ function buildFilters(
   if (options.client_id) {
     clause += ` AND ${cfg.alias}.tiers_id = $${params.length + 1}`;
     params.push(options.client_id);
+  }
+  if (options.filtre) {
+    clause += ` AND (${options.filtre})`;
   }
 
   return { clause, params };

@@ -435,7 +435,7 @@ describe('StatusBadge — source unique des mots de statut', () => {
     expect(container.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
     expect(getStatusLabel('devis', 'accepte')).toBe('Confirmé');
     expect(getStatusLabel('bl', 'valide')).toBe('À livrer');
-    expect(getStatusLabel('transfert', 'en_cours')).toBe('En cours de livraison');
+    expect(getStatusLabel('transfert', 'en_cours')).toBe('En route');
   });
 
   it('code inconnu → libellé lisible, jamais le code brut', () => {

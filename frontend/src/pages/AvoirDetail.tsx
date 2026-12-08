@@ -3,7 +3,13 @@ import { Link, useParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { AlertCircle, Banknote, Download, FileMinus, Link2, Lock, Printer } from 'lucide-react';
 import { caisseService, creditNoteService, factureService } from '../services/api';
-import { METHODES_PAIEMENT, type AvoirComplete, type AvoirLigne } from '../types';
+import {
+  METHODES_PAIEMENT,
+  type AvoirComplete,
+  type AvoirImputation,
+  type AvoirLigne,
+  type AvoirRemboursement,
+} from '../types';
 import type { CashTillState } from '@/components/PaymentModal';
 import type { PageHeaderMenuAction } from '@/components/ui/page-header';
 import { Button, buttonVariants } from '@/components/ui/button';
@@ -20,6 +26,8 @@ import {
 } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
+import { MoneyInput } from '@/components/ui/money-input';
+import { FieldError, fieldErrorProps } from '@/components/ui/field-error';
 import { Textarea } from '@/components/ui/textarea';
 import { ChoiceGroup } from '@/components/ui/choice-chips';
 import { DocumentPicker, type DocumentOption } from '@/components/DocumentPicker';
@@ -27,7 +35,7 @@ import StatusBadge from '@/components/StatusBadge';
 import { PageShell } from '@/components/ui/page-shell';
 import { QueryErrorState } from '@/components/ui/query-state';
 import { EmptyState } from '@/components/ui/empty-state';
-import { DocumentTotals } from '@/components/ui/document-totals';
+import { DocumentTotals, type DocumentTotalsLine } from '@/components/ui/document-totals';
 import { DocumentCode } from '@/components/ui/document-code';
 import { KeyValue, KeyValueList } from '@/components/ui/key-value';
 import { Money } from '@/components/ui/money';
@@ -46,23 +54,14 @@ import {
   type PaymentMethod,
 } from '@/utils/paymentMethod';
 
-/** Remboursement d'un avoir (E3), lu dans le journal d'audit par le serveur. */
-interface AvoirRemboursement {
-  date?: string | null;
-  montant?: number | string | null;
-  methode_paiement?: string | null;
-  reference?: string | null;
-  mouvement_caisse_id?: number | null;
-  rembourse_par_nom?: string | null;
-}
-
 type AvoirDetailData = AvoirComplete & {
   /** Colonne réelle (`factures_avoir.tiers_id`) ; `client_id` n'existe pas en base. */
   tiers_id?: number | null;
   location_id?: number | null;
   location_nom?: string | null;
+  /** Avant le lot 05-B : la facture sur laquelle l'avoir a été imputé. */
   facture_appliquee_id?: number | null;
-  /** Présent quand l'avoir a été remboursé au client (E3). */
+  /** Dernier remboursement (lu par les écrans d'avant le lot 05-B). */
   remboursement?: AvoirRemboursement | null;
 };
 
@@ -72,18 +71,22 @@ interface MagasinCaisse {
   location_id?: number | null;
 }
 
-/** Rôles que l'API laisse imputer et rembourser un avoir (`/avoirs/:id/…`). */
+/** Rôles que l'API laisse déduire et rembourser un avoir (`/avoirs/:id/…`). */
 const MANAGER_ROLES = ['admin', 'manager'];
 
 const METHOD_OPTIONS = PAYMENT_METHOD_OPTIONS.map((o) => ({ ...o, icon: METHODES_PAIEMENT[o.value].Icon }));
 
 const REFUND_ERROR = 'Le remboursement n’a pas pu être enregistré. Réessayez ; si le problème persiste, prévenez l’administrateur.';
+const APPLY_ERROR = 'L’avoir n’a pas pu être déduit. Réessayez ; si le problème persiste, prévenez l’administrateur.';
 
 /** Séparateur de la ligne d'en-tête : l'insécable garde « · » avec ce qui le précède, la ligne ne coupe qu'après. */
 const SEP = '\u00A0· ';
 /** Lien dans la ligne d'en-tête : souligné en permanence, le bleu seul se distingue mal du gris qui l'entoure (1,6:1). */
 const HEADER_LINK_CLASS =
   'rounded-sm text-primary underline decoration-primary/40 underline-offset-4 transition-colors hover:decoration-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
+const APPLY_MONTANT_ID = 'avoir-montant-deduit';
+const REFUND_MONTANT_ID = 'refund-montant';
 
 interface FactureCandidate {
   id: number;
@@ -100,6 +103,34 @@ interface FactureCandidate {
 
 const quantiteOf = (l: AvoirLigne) => toNumber(l.quantite) ?? 0;
 
+/** Montant saisi en francs entiers (`MoneyInput` ne garde que les chiffres). */
+const francsSaisis = (raw: string): number => (raw ? Number.parseInt(raw, 10) : Number.NaN);
+
+/**
+ * Lot 05-B : ce que l'avoir vaut, ce qui en a servi, ce qui reste et ce qui se
+ * rembourse — lus du serveur (`reste`, `remboursable`), recalculés seulement
+ * si une ancienne réponse ne les porte pas.
+ */
+function montantsDe(avoir: AvoirDetailData) {
+  const total = toNumber(avoir.total) ?? 0;
+  const impute = toNumber(avoir.montant_impute) ?? 0;
+  const rembourse = toNumber(avoir.montant_rembourse) ?? 0;
+  const reste = toNumber(avoir.reste) ?? Math.max(0, total - impute - rembourse);
+  const remboursable = toNumber(avoir.remboursable) ?? 0;
+  const argentRecu = toNumber(avoir.argent_recu_vente) ?? 0;
+  const dejaRendu = toNumber(avoir.deja_rembourse_vente) ?? 0;
+  return { total, impute, rembourse, reste, remboursable, argentRecu, dejaRendu };
+}
+
+const dateValue = (d?: string | null) => {
+  const t = d ? new Date(d).getTime() : Number.NaN;
+  return Number.isNaN(t) ? 0 : t;
+};
+
+type Evenement =
+  | { kind: 'deduction'; key: string; date: string | null; imputation: AvoirImputation }
+  | { kind: 'remboursement'; key: string; date: string | null; remboursement: AvoirRemboursement };
+
 export default function AvoirDetail() {
   const { id } = useParams<{ id: string }>();
   const canOpen = useRouteAccess();
@@ -110,13 +141,20 @@ export default function AvoirDetail() {
   const [error, setError] = useState<unknown>(null);
   const [showPrintLayout, setShowPrintLayout] = useState(false);
   const [printFormat, setPrintFormat] = usePrintFormat();
+
+  // « Déduire d’une facture » (lot 05-B : au montant choisi)
   const [applyOpen, setApplyOpen] = useState(false);
   const [targetFacture, setTargetFacture] = useState<DocumentOption | null>(null);
+  const [applyMontant, setApplyMontant] = useState('');
+  const [applyMontantError, setApplyMontantError] = useState<string | undefined>();
+  const [applyError, setApplyError] = useState<string | null>(null);
   const [applying, setApplying] = useState(false);
 
-  // « Rembourser l’avoir » (E3)
+  // « Rembourser l’avoir » (E3, partiel depuis le lot 05-B)
   const [refundOpen, setRefundOpen] = useState(false);
   const [refundMethode, setRefundMethode] = useState<PaymentMethod>('espece');
+  const [refundMontant, setRefundMontant] = useState('');
+  const [refundMontantError, setRefundMontantError] = useState<string | undefined>();
   const [refundReference, setRefundReference] = useState('');
   const [refundNotes, setRefundNotes] = useState('');
   const [refunding, setRefunding] = useState(false);
@@ -147,27 +185,26 @@ export default function AvoirDetail() {
   const clientId = avoir?.tiers_id ?? avoir?.client_id ?? null;
 
   /**
-   * Factures imputables : celles du client de l'avoir, hors factures annulées.
-   * Une facture déjà payée est acceptée : l'avoir passe alors au crédit du
-   * client. Le serveur revérifie le client et refuse une facture annulée — ce
-   * filtre évite surtout de proposer un choix qui sera rejeté.
+   * Factures proposées : celles du client de l'avoir qui doivent encore
+   * quelque chose (en attente ou payées en partie). Une facture soldée ne
+   * reçoit plus rien (409 `FACTURE_SOLDEE`) : l'avoir garde son reste.
    */
   const searchFacturesClient = useCallback(
     async (query: string): Promise<DocumentOption[]> => {
       const nomClient = `${avoir?.client_nom ?? ''} ${avoir?.client_prenom ?? ''}`.trim();
-      const res = (await factureService.getAll(query || nomClient, undefined, 1, 20)) as
+      const res = (await factureService.getAll(query || nomClient, 'en_attente,partielle', 1, 20)) as
         | { data?: FactureCandidate[] }
         | FactureCandidate[]
         | null;
       const rows: FactureCandidate[] = Array.isArray(res) ? res : res?.data ?? [];
       return rows
         .filter((f) => clientId !== null && Number(f.tiers_id ?? f.client_id) === Number(clientId))
-        .filter((f) => f.statut !== 'annulee')
+        .filter((f) => f.statut !== 'annulee' && (toNumber(f.remaining_due) ?? 0) > 0)
         .map((f) => ({
           id: f.id,
           numero: f.numero_facture,
           tiers_nom: `${f.client_nom ?? ''} ${f.client_prenom ?? ''}`.trim() || null,
-          montant: toNumber(f.remaining_due) ?? toNumber(f.total),
+          montant: toNumber(f.remaining_due),
           date: f.date_facture ?? null,
           statut: f.statut ?? null,
         }));
@@ -175,32 +212,75 @@ export default function AvoirDetail() {
     [avoir?.client_nom, avoir?.client_prenom, clientId]
   );
 
-  const submitApply = async () => {
-    if (!avoir || !targetFacture) return;
+  // ===== Déduction sur une facture (lot 05-B) =====
+  const openApply = () => {
+    setTargetFacture(null);
+    setApplyMontant('');
+    setApplyMontantError(undefined);
+    setApplyError(null);
+    setApplyOpen(true);
+  };
+
+  /** Au choix d'une facture, le montant proposé est tout ce qui peut s'en déduire. */
+  const chooseFacture = (facture: DocumentOption | null) => {
+    setTargetFacture(facture);
+    setApplyError(null);
+    setApplyMontantError(undefined);
+    if (!facture || !avoir) {
+      setApplyMontant('');
+      return;
+    }
+    const { reste } = montantsDe(avoir);
+    const resteDu = toNumber(facture.montant) ?? reste;
+    setApplyMontant(String(Math.max(0, Math.floor(Math.min(reste, resteDu)))));
+  };
+
+  const submitApply = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!avoir || !targetFacture || applying) return;
+    const { reste } = montantsDe(avoir);
+    const resteDu = toNumber(targetFacture.montant) ?? reste;
+    const maximum = Math.floor(Math.min(reste, resteDu));
+    const montant = francsSaisis(applyMontant);
+    if (!(montant > 0) || montant > maximum) {
+      setApplyMontantError(
+        maximum > 0 ? `Saisissez un montant entre 1 et ${formatCurrency(maximum)}.` : 'Rien ne se déduit de cette facture.'
+      );
+      requestAnimationFrame(() => document.getElementById(APPLY_MONTANT_ID)?.focus());
+      return;
+    }
+    setApplyMontantError(undefined);
+    setApplyError(null);
     setApplying(true);
     try {
-      const result = await creditNoteService.applyToFacture(avoir.id, targetFacture.id);
-      // E1 : l'avoir réduit la facture choisie ; la phrase du serveur la nomme
-      // et dit ce qui reste dû (ou ce qui passe au crédit du client).
-      toast.success(result?.message || `Avoir ${avoir.numero_avoir} imputé sur la facture ${targetFacture.numero}.`);
+      const result = await creditNoteService.applyToFacture(avoir.id, targetFacture.id, {
+        montant,
+        reste_lu: reste,
+      });
+      // La phrase du serveur nomme la facture, dit ce qui reste dû et ce que
+      // l'avoir garde.
+      toast.success(
+        result?.message ||
+          `Avoir ${avoir.numero_avoir} déduit de la facture ${targetFacture.numero} : ${formatCurrency(montant)}.`
+      );
       setApplyOpen(false);
       setTargetFacture(null);
       void loadAvoir();
     } catch (err) {
-      toast.error(
-        getErrorMessage(
-          err,
-          'L’avoir n’a pas pu être imputé. Réessayez ; si le problème persiste, prévenez l’administrateur.'
-        )
-      );
+      setApplyError(getErrorMessage(err, APPLY_ERROR));
+      // Une autre déduction ou un remboursement est passé entre-temps : le
+      // reste affiché se relit.
+      if (getErrorCode(err) === 'AVOIR_MODIFIE') void loadAvoir();
     } finally {
       setApplying(false);
     }
   };
 
-  // ===== Remboursement (E3) =====
+  // ===== Remboursement (E3, partiel depuis le lot 05-B) =====
   const openRefund = () => {
     setRefundMethode('espece');
+    setRefundMontant(avoir ? String(Math.max(0, Math.floor(montantsDe(avoir).remboursable))) : '');
+    setRefundMontantError(undefined);
     setRefundReference('');
     setRefundNotes('');
     setRefundError(null);
@@ -237,17 +317,30 @@ export default function AvoirDetail() {
   const submitRefund = async (e: FormEvent) => {
     e.preventDefault();
     if (!avoir || refunding) return;
+    const { reste, remboursable } = montantsDe(avoir);
+    const maximum = Math.floor(remboursable);
+    const montant = francsSaisis(refundMontant);
+    if (!(montant > 0) || montant > maximum) {
+      setRefundMontantError(
+        maximum > 0 ? `Saisissez un montant entre 1 et ${formatCurrency(maximum)}.` : 'Cet avoir ne se rembourse pas.'
+      );
+      requestAnimationFrame(() => document.getElementById(REFUND_MONTANT_ID)?.focus());
+      return;
+    }
+    setRefundMontantError(undefined);
     setRefundError(null);
     setRefunding(true);
     try {
       const result = await creditNoteService.refund(avoir.id, {
         methode_paiement: refundMethode,
+        montant,
+        reste_lu: reste,
         reference: refundReference.trim() || undefined,
         notes: refundNotes.trim() || undefined,
       });
       toast.success(
         result?.message ||
-          `Avoir ${avoir.numero_avoir} remboursé : ${formatCurrency(avoir.total)} ${paymentMethodPhrase(refundMethode)}.`
+          `Avoir ${avoir.numero_avoir} remboursé : ${formatCurrency(montant)} ${paymentMethodPhrase(refundMethode)}.`
       );
       setRefundOpen(false);
       void loadAvoir();
@@ -261,6 +354,7 @@ export default function AvoirDetail() {
         requestAnimationFrame(() => refundTillNoteRef.current?.focus());
       } else {
         setRefundError(getErrorMessage(err, REFUND_ERROR));
+        if (getErrorCode(err) === 'AVOIR_MODIFIE') void loadAvoir();
       }
     } finally {
       setRefunding(false);
@@ -304,11 +398,33 @@ export default function AvoirDetail() {
     );
   }
 
-  const total = toNumber(avoir.total) ?? 0;
+  const { total, impute, rembourse, reste, remboursable, argentRecu, dejaRendu } = montantsDe(avoir);
   const lignes = avoir.lignes || [];
   const numero = avoir.numero_avoir || `n° ${avoir.id}`;
   const clientNom = `${avoir.client_nom ?? ''} ${avoir.client_prenom ?? ''}`.trim() || '—';
   const libelle = (l: AvoirLigne) => l.produit_nom || l.description || 'Produit';
+  const factureOrigine = avoir.facture_origine_numero ?? null;
+
+  const imputations = avoir.imputations ?? [];
+  const remboursements = avoir.remboursements ?? (avoir.remboursement ? [avoir.remboursement] : []);
+  const evenements: Evenement[] = [
+    ...imputations.map(
+      (imputation, i): Evenement => ({
+        kind: 'deduction',
+        key: `deduction-${imputation.paiement_id ?? i}-${imputation.facture_id}`,
+        date: imputation.date ?? null,
+        imputation,
+      })
+    ),
+    ...remboursements.map(
+      (remboursement, i): Evenement => ({
+        kind: 'remboursement',
+        key: `remboursement-${i}`,
+        date: remboursement.date ?? null,
+        remboursement,
+      })
+    ),
+  ].sort((a, b) => dateValue(a.date) - dateValue(b.date));
 
   // Référence sous le nom du produit, comme sur le devis et le bon de livraison.
   const table = (
@@ -364,22 +480,77 @@ export default function AvoirDetail() {
     }
   };
 
-  const usable = canManage && avoir.statut === 'valide';
-  const remboursement = avoir.remboursement ?? null;
+  // Lot 05-B : un avoir validé sert tant qu'il lui reste quelque chose ; il ne
+  // se rembourse que dans la limite de l'argent reçu pour sa vente.
+  const usable = canManage && avoir.statut === 'valide' && reste > 0;
+  const canRefund = usable && remboursable > 0;
+  const utilise = impute > 0 || rembourse > 0;
+  // Avant le lot 05-B, l'imputation passait par un acompte : sans déduction
+  // listée, l'ancienne facture d'imputation reste citée.
+  const ancienneImputation = imputations.length === 0 ? avoir.facture_appliquee_id ?? null : null;
   // Ce que ni l'en-tête (client, date) ni le cycle du document (facture
   // d'origine) ne disent déjà.
-  const hasDetails = !!(avoir.avoir_type || avoir.numero_retour || avoir.facture_appliquee_id || remboursement);
+  const hasDetails = !!(avoir.avoir_type || avoir.numero_retour || ancienneImputation);
   const refundTillClosed = refundTill === 'closed' || refundClosedByServer;
   const showRefundTillWarning = refundMethode === 'espece' && refundTillClosed;
   const caisseHref = canOpen('/caisse') ? '/caisse' : null;
-  const refundSubmitLabel = `Rembourser ${formatCurrency(total)} ${paymentMethodPhrase(refundMethode)}`;
 
-  // Une action principale (imputer), « Imprimer » à côté ; le remboursement,
-  // plus rare, rejoint le PDF dans « Plus d’actions » (quatre commandes dans
-  // l'en-tête avant). Même fenêtre de confirmation, mêmes rôles.
+  const factureLink = (factureId: number, numeroFacture: string) =>
+    canOpen(`/factures/${factureId}`) ? (
+      <Link to={`/factures/${factureId}`} className="text-primary underline-offset-4 hover:underline">
+        <DocumentCode>{numeroFacture}</DocumentCode>
+      </Link>
+    ) : (
+      <DocumentCode>{numeroFacture}</DocumentCode>
+    );
+
+  /** Ce qu'on peut encore faire du reste, et pourquoi il ne se rembourse pas (tout ou partie). */
+  const noteUtilisation = (() => {
+    if (!usable) return null;
+    const restants = `Les ${formatCurrency(reste)} restants`;
+    if (remboursable >= reste) return `${restants} se déduisent d’une facture du client ou se remboursent.`;
+    const recu = `la facture ${factureOrigine ?? ''} a reçu ${formatCurrency(argentRecu)}${
+      dejaRendu > 0 ? `, dont ${formatCurrency(dejaRendu)} déjà rendus` : ''
+    }`;
+    if (remboursable > 0) {
+      return `${restants} se déduisent d’une facture du client ; ${formatCurrency(remboursable)} au plus se remboursent : ${recu}.`;
+    }
+    if (!avoir.facture_origine_id) {
+      return `${restants} se déduisent d’une facture du client : sans facture d’origine, l’avoir ne se rembourse pas.`;
+    }
+    if (argentRecu <= 0) {
+      return `${restants} se déduisent d’une facture du client : la facture ${factureOrigine ?? ''} n’a reçu aucun paiement, l’avoir ne se rembourse pas.`;
+    }
+    return `${restants} se déduisent d’une facture du client : l’argent reçu pour la facture ${factureOrigine ?? ''} (${formatCurrency(argentRecu)}) a déjà été rendu.`;
+  })();
+
+  const totalsAfter: DocumentTotalsLine[] = [];
+  if (impute > 0) totalsAfter.push({ label: 'Déduit des factures', value: impute });
+  if (rembourse > 0) totalsAfter.push({ label: 'Remboursé au client', value: rembourse });
+  if (utilise && avoir.statut !== 'annule') totalsAfter.push({ label: 'Reste sur l’avoir', value: reste, emphasis: true });
+
+  // Fenêtre « Déduire » : ce que la facture choisie doit encore.
+  const resteDuCible = targetFacture ? toNumber(targetFacture.montant) : null;
+  const applyMontantSaisi = francsSaisis(applyMontant);
+  const applySubmitLabel =
+    applyMontantSaisi > 0 ? `Déduire ${formatCurrency(applyMontantSaisi)}` : 'Déduire de la facture';
+
+  // Fenêtre « Rembourser » : le libellé nomme le montant et le mode.
+  const refundMontantSaisi = francsSaisis(refundMontant);
+  const refundSubmitLabel = `Rembourser ${refundMontantSaisi > 0 ? `${formatCurrency(refundMontantSaisi)} ` : ''}${paymentMethodPhrase(refundMethode)}`;
+  const refundDescription =
+    remboursable < reste
+      ? `Au plus ${formatCurrency(remboursable)} : la facture ${factureOrigine ?? ''} a reçu ${formatCurrency(argentRecu)}${
+          dejaRendu > 0 ? `, dont ${formatCurrency(dejaRendu)} déjà rendus` : ''
+        }. Ce qui n’est pas remboursé reste sur l’avoir, à déduire d’une facture.`
+      : `${clientNom} peut récupérer jusqu’à ${formatCurrency(reste)}, en une ou plusieurs fois. Ce qui n’est pas remboursé reste sur l’avoir.`;
+
+  // Une action principale (déduire), « Imprimer » à côté ; le remboursement,
+  // plus rare, rejoint le PDF dans « Plus d’actions ». Il n'est proposé que
+  // si l'avoir se rembourse (l'API refuse sinon).
   const moreActions: Array<PageHeaderMenuAction | false> = [
     { label: 'Télécharger le PDF', icon: Download, onSelect: () => void downloadPdf() },
-    usable && { label: 'Rembourser l’avoir', icon: Banknote, onSelect: openRefund },
+    canRefund && { label: 'Rembourser l’avoir', icon: Banknote, onSelect: openRefund },
   ];
 
   return (
@@ -409,9 +580,9 @@ export default function AvoirDetail() {
       }
       primaryAction={
         usable ? (
-          <Button size="touch" onClick={() => setApplyOpen(true)} className="gap-2">
+          <Button size="touch" onClick={openApply} className="gap-2">
             <Link2 className="h-4 w-4" aria-hidden="true" />
-            Imputer sur une facture
+            Déduire d’une facture
           </Button>
         ) : undefined
       }
@@ -423,7 +594,7 @@ export default function AvoirDetail() {
           { label: 'Bon de livraison', numero: null },
           {
             label: 'Facture',
-            numero: avoir.facture_origine_numero ?? null,
+            numero: factureOrigine,
             to: avoir.facture_origine_id ? `/factures/${avoir.facture_origine_id}` : null,
           },
           { label: 'Avoir', numero, current: true },
@@ -442,30 +613,11 @@ export default function AvoirDetail() {
                   <DocumentCode>{avoir.numero_retour}</DocumentCode>
                 </KeyValue>
               )}
-              {avoir.facture_appliquee_id && (
+              {ancienneImputation && (
                 <KeyValue label="Imputé sur">
-                  <Link
-                    to={`/factures/${avoir.facture_appliquee_id}`}
-                    className="text-primary underline-offset-4 hover:underline"
-                  >
+                  <Link to={`/factures/${ancienneImputation}`} className="text-primary underline-offset-4 hover:underline">
                     Voir la facture
                   </Link>
-                </KeyValue>
-              )}
-              {remboursement && (
-                <KeyValue label="Remboursé au client">
-                  <span className="block">
-                    <Money value={remboursement.montant ?? total} /> {paymentMethodPhrase(remboursement.methode_paiement)}
-                  </span>
-                  <span className="block text-xs text-muted-foreground">
-                    {[
-                      remboursement.date ? `le ${formatDateTime(remboursement.date)}` : null,
-                      remboursement.rembourse_par_nom ? `par ${remboursement.rembourse_par_nom}` : null,
-                      remboursement.reference ? `réf. ${remboursement.reference}` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </span>
                 </KeyValue>
               )}
             </KeyValueList>
@@ -489,9 +641,63 @@ export default function AvoirDetail() {
           <DocumentTotals
             aria-label="Montant de l’avoir"
             total={{ label: 'Montant de l’avoir', value: total }}
+            after={totalsAfter}
           />
         </CardContent>
       </Card>
+
+      {/* Lot 05-B : chaque déduction et chaque remboursement, dans l'ordre. */}
+      {(evenements.length > 0 || noteUtilisation) && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Utilisation de l’avoir</CardTitle>
+          </CardHeader>
+          <CardContent>
+            {evenements.length > 0 && (
+              <ul aria-label={`Utilisation de l’avoir ${numero}`} className="divide-y">
+                {evenements.map((ev) => (
+                  <li
+                    key={ev.key}
+                    className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-2 first:pt-0 last:pb-0"
+                  >
+                    <span className="min-w-0">
+                      {ev.kind === 'deduction' ? (
+                        <span className="block">
+                          Déduit de la facture {factureLink(ev.imputation.facture_id, ev.imputation.numero_facture)}
+                        </span>
+                      ) : (
+                        <span className="block">Remboursé {paymentMethodPhrase(ev.remboursement.methode_paiement)}</span>
+                      )}
+                      <span className="block text-xs text-muted-foreground">
+                        {[
+                          ev.date ? formatDateTime(ev.date) : null,
+                          ev.kind === 'remboursement' && ev.remboursement.rembourse_par_nom
+                            ? `par ${ev.remboursement.rembourse_par_nom}`
+                            : null,
+                          ev.kind === 'remboursement' && ev.remboursement.reference
+                            ? `réf. ${ev.remboursement.reference}`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </span>
+                    </span>
+                    <Money
+                      value={ev.kind === 'deduction' ? ev.imputation.montant : ev.remboursement.montant}
+                      className="font-medium"
+                    />
+                  </li>
+                ))}
+              </ul>
+            )}
+            {noteUtilisation && (
+              <p className={evenements.length > 0 ? 'mt-3 border-t pt-3 text-sm text-muted-foreground' : 'text-sm text-muted-foreground'}>
+                {noteUtilisation}
+              </p>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       {avoir.notes && (
         <Card>
@@ -504,44 +710,92 @@ export default function AvoirDetail() {
         </Card>
       )}
 
-      {/* Imputation de l'avoir sur une facture du même client */}
+      {/* Déduction de l'avoir sur une facture du même client (lot 05-B) : le
+          formulaire et son bouton, qui nomme le montant, valent confirmation. */}
       <Dialog
         open={applyOpen}
         onOpenChange={(open) => {
           if (!applying) setApplyOpen(open);
         }}
       >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>
-              Imputer l’avoir <span className="whitespace-nowrap">{numero}</span>
-            </DialogTitle>
-            <DialogDescription>
-              {formatCurrency(total)} viendront en déduction du reste dû de la facture choisie. Ce qui dépasse ce reste dû
-              (tout le montant si la facture est déjà payée) passe au crédit du client. Seules les factures de{' '}
-              {clientNom} sont proposées.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-1.5">
-            <Label htmlFor="avoir-facture-cible">Facture</Label>
-            <DocumentPicker
-              inputId="avoir-facture-cible"
-              value={targetFacture}
-              onChange={setTargetFacture}
-              search={searchFacturesClient}
-              placeholder="Rechercher une facture (numéro ou client)…"
-              disabled={applying}
-            />
-          </div>
-          <DialogFooter className="gap-2 sm:gap-0">
-            <Button variant="outline" size="touch" onClick={() => setApplyOpen(false)} disabled={applying}>
-              Annuler
-            </Button>
-            <Button size="touch" onClick={() => void submitApply()} disabled={!targetFacture || applying} className="gap-2">
-              {applying && <Spinner />}
-              Imputer l’avoir
-            </Button>
-          </DialogFooter>
+        <DialogContent className="sm:max-w-lg">
+          <form onSubmit={submitApply} noValidate className="grid grid-cols-[minmax(0,1fr)] gap-4">
+            <DialogHeader>
+              <DialogTitle>
+                Déduire l’avoir <span className="whitespace-nowrap">{numero}</span>
+              </DialogTitle>
+              <DialogDescription>
+                Le montant choisi baisse ce que doit la facture. Ce qui n’est pas déduit reste sur l’avoir. Seules les
+                factures encore dues de {clientNom} sont proposées.
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="avoir-facture-cible">Facture</Label>
+              <DocumentPicker
+                inputId="avoir-facture-cible"
+                value={targetFacture}
+                onChange={chooseFacture}
+                search={searchFacturesClient}
+                placeholder="Rechercher une facture (numéro ou client)…"
+                disabled={applying}
+              />
+            </div>
+
+            <KeyValueList columns={2} className="rounded-md border bg-muted/40 p-3">
+              <KeyValue label="Reste sur l’avoir" numeric>
+                <Money value={reste} />
+              </KeyValue>
+              {targetFacture && (
+                <KeyValue label="Reste dû de la facture" numeric>
+                  <Money value={resteDuCible} />
+                </KeyValue>
+              )}
+            </KeyValueList>
+
+            {targetFacture && (
+              <div className="space-y-1.5">
+                <Label htmlFor={APPLY_MONTANT_ID}>Montant à déduire</Label>
+                <MoneyInput
+                  id={APPLY_MONTANT_ID}
+                  value={applyMontant}
+                  onChange={(v) => {
+                    setApplyMontant(v);
+                    setApplyMontantError(undefined);
+                  }}
+                  disabled={applying}
+                  {...fieldErrorProps(APPLY_MONTANT_ID, applyMontantError)}
+                />
+                <FieldError id={APPLY_MONTANT_ID}>{applyMontantError}</FieldError>
+              </div>
+            )}
+
+            {applyError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-md border border-danger-200 bg-danger-50 p-3 text-sm text-danger-800"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{applyError}</span>
+              </div>
+            )}
+
+            <DialogFooter className="gap-2 sm:gap-0">
+              <Button type="button" variant="outline" size="touch" onClick={() => setApplyOpen(false)} disabled={applying}>
+                Annuler
+              </Button>
+              <Button
+                type="submit"
+                size="touch"
+                disabled={!targetFacture || applying}
+                aria-busy={applying || undefined}
+                className="gap-2"
+              >
+                {applying && <Spinner />}
+                {applySubmitLabel}
+              </Button>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
 
@@ -559,17 +813,32 @@ export default function AvoirDetail() {
               <DialogTitle>
                 Rembourser l’avoir <span className="whitespace-nowrap">{numero}</span>
               </DialogTitle>
-              <DialogDescription>
-                {formatCurrency(total)} seront rendus à {clientNom}. L’avoir sera marqué utilisé : il ne pourra plus être
-                imputé sur une facture.
-              </DialogDescription>
+              <DialogDescription>{refundDescription}</DialogDescription>
             </DialogHeader>
 
-            <KeyValueList columns={1} className="rounded-md border bg-muted/40 p-3">
-              <KeyValue label="Montant à rembourser" numeric>
-                <Money value={total} emphasis />
+            <KeyValueList columns={2} className="rounded-md border bg-muted/40 p-3">
+              <KeyValue label="Reste sur l’avoir" numeric>
+                <Money value={reste} />
+              </KeyValue>
+              <KeyValue label="Remboursable" numeric>
+                <Money value={remboursable} emphasis />
               </KeyValue>
             </KeyValueList>
+
+            <div className="space-y-1.5">
+              <Label htmlFor={REFUND_MONTANT_ID}>Montant à rembourser</Label>
+              <MoneyInput
+                id={REFUND_MONTANT_ID}
+                value={refundMontant}
+                onChange={(v) => {
+                  setRefundMontant(v);
+                  setRefundMontantError(undefined);
+                }}
+                disabled={refunding}
+                {...fieldErrorProps(REFUND_MONTANT_ID, refundMontantError)}
+              />
+              <FieldError id={REFUND_MONTANT_ID}>{refundMontantError}</FieldError>
+            </div>
 
             <ChoiceGroup
               label="Mode de remboursement"
@@ -707,7 +976,10 @@ export default function AvoirDetail() {
             description: l.description ?? undefined,
             quantite: l.quantite,
             prix_unitaire: l.prix_unitaire,
+            total_ligne: l.total_ligne,
           }))}
+          total={avoir.total}
+          annule={avoir.statut === 'annule'}
         />
       </PrintPreview>
     </PageShell>

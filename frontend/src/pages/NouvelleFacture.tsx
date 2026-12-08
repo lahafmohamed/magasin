@@ -43,7 +43,6 @@ import {
   computeSalesTotals,
   getValidSalePrice,
   isBelowCost,
-  netUnitPrice,
   saleDisabledReason,
 } from '@/utils/salesPrice';
 import {
@@ -70,12 +69,20 @@ const ligneSchema = z.object({
   stock_dispo: z.number(),
 });
 
-const factureSchema = z.object({
-  client: z.custom<TiersPickerValue | null>((v) => v != null, { error: M.clientRequired }),
-  location_id: z.number().nullable(),
-  notes: z.string(),
-  lignes: z.array(ligneSchema).min(1, M.linesRequired),
-});
+const factureSchema = z
+  .object({
+    client: z.custom<TiersPickerValue | null>((v) => v != null, { error: M.clientRequired }),
+    location_id: z.number().nullable(),
+    notes: z.string(),
+    lignes: z.array(ligneSchema).min(1, M.linesRequired),
+    /** Lot 03-B : remise sur le total, en francs entiers, répartie sur les lignes par le serveur. */
+    remise_globale: z.number({ error: M.globalDiscount }).int(M.globalDiscount).min(0, M.globalDiscount),
+  })
+  .superRefine((data, ctx) => {
+    if (computeSalesTotals(data.lignes, { montant: data.remise_globale }).globalDiscountTooLarge) {
+      ctx.addIssue({ code: 'custom', path: ['remise_globale'], message: M.globalDiscountTooLarge });
+    }
+  });
 
 type FactureFormValues = z.infer<typeof factureSchema>;
 type LigneFacture = z.infer<typeof ligneSchema>;
@@ -91,6 +98,8 @@ const ID = {
   prix: (i: number) => `facture-ligne-${i}-prix`,
   remise: (i: number) => `facture-ligne-${i}-remise`,
   stock: (i: number) => `facture-ligne-${i}-stock`,
+  remiseGlobale: 'facture-remise-globale',
+  remiseGlobaleHint: 'facture-remise-globale-aide',
 };
 
 /** Colonnes des lignes : tableau quand la colonne du formulaire a la place, cartes sinon (`DocumentLines`). */
@@ -131,6 +140,7 @@ function firstErrorId(errors: FieldErrors<FactureFormValues>, lineCount: number)
     if (le?.prix_unitaire) return ID.prix(i);
     if (le?.remise_pct) return ID.remise(i);
   }
+  if (errors.remise_globale) return ID.remiseGlobale;
   if (errors.lignes?.message || errors.lignes?.root?.message) return ID.search;
   return null;
 }
@@ -171,7 +181,7 @@ export default function NouvelleFacture() {
     mode: 'onSubmit',
     reValidateMode: 'onChange',
     shouldFocusError: false,
-    defaultValues: { client: null, location_id: null, notes: '', lignes: [] },
+    defaultValues: { client: null, location_id: null, notes: '', lignes: [], remise_globale: 0 },
   });
 
   const { fields, append, remove } = useFieldArray({ control, name: 'lignes' });
@@ -205,6 +215,7 @@ export default function NouvelleFacture() {
   const client = useWatch({ control, name: 'client' });
   const selectedLocationId = useWatch({ control, name: 'location_id' });
   const watchedLignes = useWatch({ control, name: 'lignes' });
+  const remiseGlobale = useWatch({ control, name: 'remise_globale' });
   const lignes = useMemo(() => (watchedLignes ?? []) as LigneFacture[], [watchedLignes]);
 
   // --- Emplacement et stock -------------------------------------------------
@@ -318,7 +329,12 @@ export default function NouvelleFacture() {
   const setQuantity = (index: number, quantite: number) =>
     setValue(`lignes.${index}.quantite`, quantite, { shouldDirty: true, shouldValidate: isSubmitted });
 
-  const totals = useMemo(() => computeSalesTotals(lignes), [lignes]);
+  // Lot 03-B : même calcul que le serveur, en francs entiers — le total affiché
+  // est celui que la facture portera et que le client pourra payer.
+  const totals = useMemo(
+    () => computeSalesTotals(lignes, { montant: remiseGlobale }),
+    [lignes, remiseGlobale]
+  );
 
   // --- Envoi ---------------------------------------------------------------
   const onInvalid = (errs: FieldErrors<FactureFormValues>) => focusById(firstErrorId(errs, fields.length));
@@ -343,11 +359,15 @@ export default function NouvelleFacture() {
       const result = await factureService.create({
         tiers_id: data.client.id,
         location_id: data.location_id ?? undefined,
+        // Lot 03-B : le prix saisi et sa remise, plus jamais un prix net
+        // recalculé ici — la facture montre prix, remise et net.
         lignes: data.lignes.map((l) => ({
           produit_id: l.produit_id,
           quantite: l.quantite,
-          prix_unitaire: netUnitPrice(l.prix_unitaire, l.remise_pct),
+          prix_unitaire: l.prix_unitaire,
+          ...(l.remise_pct > 0 ? { remise_pct: l.remise_pct } : {}),
         })),
+        ...(data.remise_globale > 0 ? { remise_globale: data.remise_globale } : {}),
         notes: data.notes.trim() || undefined,
       });
       clear();
@@ -367,6 +387,7 @@ export default function NouvelleFacture() {
           location_id: draft.location_id ?? getValues('location_id'),
           notes: draft.notes ?? '',
           lignes: Array.isArray(draft.lignes) ? draft.lignes : [],
+          remise_globale: Number.isFinite(draft.remise_globale) ? draft.remise_globale : 0,
         },
         { keepDefaultValues: true }
       );
@@ -411,7 +432,10 @@ export default function NouvelleFacture() {
           totals.discount > 0
             ? [
                 { label: 'Sous-total', value: totals.gross },
-                { label: 'Remises', value: -totals.discount },
+                ...(totals.lineDiscount > 0 ? [{ label: 'Remises', value: -totals.lineDiscount }] : []),
+                ...(totals.globalDiscount > 0
+                  ? [{ label: 'Remise sur le total', value: -totals.globalDiscount }]
+                  : []),
               ]
             : []
         }
@@ -535,12 +559,14 @@ export default function NouvelleFacture() {
               rows={fields.map((field, i) => {
                 const l = (lignes[i] ?? field) as LigneFacture;
                 const lineErrors = errors.lignes?.[i];
-                const net = netUnitPrice(l.prix_unitaire, l.remise_pct);
                 const qty = Number.isFinite(l.quantite) ? l.quantite : 0;
-                const lineTotal = qty * net;
-                const marginAbs = qty * (net - l.prix_revient);
-                const marginPct = net > 0 ? ((net - l.prix_revient) / net) * 100 : null;
-                const belowCost = isBelowCost(l);
+                // Total de la ligne au franc, comme le serveur ; la marge compte
+                // aussi la part de remise sur le total que la ligne portera.
+                const lineTotal = totals.lineTotals[i] ?? 0;
+                const soldTotal = totals.netLineTotals[i] ?? lineTotal;
+                const marginAbs = soldTotal - qty * l.prix_revient;
+                const marginPct = soldTotal > 0 ? (marginAbs / soldTotal) * 100 : null;
+                const belowCost = isBelowCost(l, soldTotal);
                 const showStockHint = qty > l.stock_dispo && !lineErrors?.quantite;
                 const priceChanged = Number.isFinite(l.prix_unitaire) && l.prix_unitaire !== l.prix_unitaire_default;
                 const qtyDescribedBy =
@@ -712,6 +738,39 @@ export default function NouvelleFacture() {
                 };
               })}
             />
+          )}
+
+          {/* Lot 03-B : une remise ronde sur le total (155 000 → 150 000). Le
+              serveur la répartit sur les lignes : la facture montre, ligne par
+              ligne, prix, remise et net. */}
+          {fields.length > 0 && (
+            <div className="space-y-1.5 sm:ms-auto sm:w-64">
+              <Label htmlFor={ID.remiseGlobale}>Remise sur le total</Label>
+              <Controller
+                control={control}
+                name="remise_globale"
+                render={({ field: f }) => (
+                  <NumericField
+                    ref={f.ref}
+                    id={ID.remiseGlobale}
+                    mode="integer"
+                    suffix="FCFA"
+                    value={f.value}
+                    onValueChange={f.onChange}
+                    onBlur={f.onBlur}
+                    aria-invalid={errors.remise_globale ? true : undefined}
+                    aria-describedby={[ID.remiseGlobaleHint, errors.remise_globale ? `${ID.remiseGlobale}-error` : null]
+                      .filter(Boolean)
+                      .join(' ')}
+                    className="h-9 pr-14"
+                  />
+                )}
+              />
+              <p id={ID.remiseGlobaleHint} className="text-xs text-muted-foreground">
+                En francs, répartie sur les lignes
+              </p>
+              <FieldError id={ID.remiseGlobale}>{errors.remise_globale?.message}</FieldError>
+            </div>
           )}
         </CardContent>
       </Card>

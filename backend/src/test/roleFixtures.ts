@@ -62,14 +62,9 @@ export async function removeRoleFixtures(fixtures: RoleFixture[]): Promise<void>
   const userIds = fixtures.map((fixture) => fixture.id);
   if (userIds.length === 0) return;
 
-  await pool.query(
-    `DELETE FROM audit_log
-     WHERE user_id = ANY($1::int[])
-        OR (table_name = 'utilisateurs' AND record_id = ANY($1::int[]))`,
-    [userIds]
-  );
+  // Lot 26-B : le journal d'audit ne s'efface plus. Ses lignes restent et
+  // gardent le numéro du compte supprimé (plus de clé étrangère, 119).
   await pool.query('DELETE FROM user_location_roles WHERE utilisateur_id = ANY($1::int[])', [userIds]);
-  await pool.query('DELETE FROM utilisateur_locations WHERE utilisateur_id = ANY($1::int[])', [userIds]);
   await pool.query('DELETE FROM user_sessions WHERE utilisateur_id = ANY($1::int[])', [userIds]);
   await pool.query('DELETE FROM utilisateurs WHERE id = ANY($1::int[])', [userIds]);
 }

@@ -14,6 +14,7 @@ router.get('/:id', StockLocationController.getById);
 router.post('/', authorize(['admin', 'manager']), validateBody(createStockLocationSchema), StockLocationController.create);
 router.put('/:id', authorize(['admin', 'manager']), validateBody(updateStockLocationSchema), StockLocationController.update);
 router.delete('/:id', authorize(['admin', 'manager']), StockLocationController.deactivate);
+router.get('/:id/equipe', authorize(['admin', 'manager']), StockLocationController.getEquipe);
 router.get('/:id/stock', StockLocationController.getStockLevels);
 router.get('/:id/products-with-stock', StockLocationController.getProductsWithStock);
 

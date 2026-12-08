@@ -407,6 +407,12 @@ describe('Annulation de facture : contre-passation et remise en stock', () => {
       [`vendeur-annul-${suffix}`, `vendeur-annul-${suffix}@test.local`, roleRows[0].id]
     );
     vendeurId = userRows[0].id;
+    // Lot 13-D1 : un vendeur ne vend qu'à ses boutiques (sans affectation, il
+    // ne vend que s'il n'existe qu'un magasin actif — pas sur une base de test).
+    await pool.query(
+      'INSERT INTO user_location_roles (utilisateur_id, location_id, est_defaut) VALUES ($1, $2, true)',
+      [vendeurId, principal.id]
+    );
     const { rows: empRows } = await pool.query(
       `INSERT INTO employes (utilisateur_id, matricule, nom_complet, date_embauche, commission_taux, actif)
        VALUES ($1, $2, 'Vendeur Annulation', CURRENT_DATE, 5, true) RETURNING id`,

@@ -23,6 +23,10 @@ interface DatePickerProps {
    * libellé (`<RequiredMark />`).
    */
   required?: boolean
+  /** Premier jour choisissable (`yyyy-MM-dd`) : les jours d'avant sont grisés dans le calendrier. */
+  min?: string
+  /** Dernier jour choisissable (`yyyy-MM-dd`) : les jours d'après sont grisés (ex. une dépense, jamais dans le futur). */
+  max?: string
   'aria-label'?: string
   /** Signalement d'erreur — à relier au message via `fieldErrorProps`. */
   'aria-invalid'?: boolean
@@ -47,6 +51,8 @@ const DatePicker = React.forwardRef<HTMLButtonElement, DatePickerProps>(
       placeholder = 'Choisir une date',
       disabled,
       required,
+      min,
+      max,
       'aria-label': ariaLabel,
       'aria-invalid': ariaInvalid,
       'aria-describedby': ariaDescribedby,
@@ -58,6 +64,13 @@ const DatePicker = React.forwardRef<HTMLButtonElement, DatePickerProps>(
     const valueId = `${id ?? autoId}-valeur`
     const parsedDate = value ? parse(value, 'yyyy-MM-dd', new Date()) : undefined
     const selectedDate = parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate : undefined
+    const parsedMin = min ? parse(min, 'yyyy-MM-dd', new Date()) : undefined
+    const minDate = parsedMin && !Number.isNaN(parsedMin.getTime()) ? parsedMin : undefined
+    const parsedMax = max ? parse(max, 'yyyy-MM-dd', new Date()) : undefined
+    const maxDate = parsedMax && !Number.isNaN(parsedMax.getTime()) ? parsedMax : undefined
+    const bornes = [minDate ? { before: minDate } : null, maxDate ? { after: maxDate } : null].filter(
+      (b): b is { before: Date } | { after: Date } => b !== null,
+    )
 
     return (
       <Popover open={open} onOpenChange={setOpen}>
@@ -95,6 +108,7 @@ const DatePicker = React.forwardRef<HTMLButtonElement, DatePickerProps>(
             mode="single"
             selected={selectedDate}
             defaultMonth={selectedDate}
+            disabled={bornes.length > 0 ? bornes : undefined}
             onSelect={(date) => {
               if (date) {
                 onChange(format(date, 'yyyy-MM-dd'))

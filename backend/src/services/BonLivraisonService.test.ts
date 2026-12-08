@@ -31,8 +31,8 @@ describe('BonLivraisonService (intégration)', () => {
     locationId = loc.id;
 
     const { rows: [tiers] } = await pool.query(
-      `INSERT INTO tiers (code, raison_sociale, est_client, est_fournisseur)
-       VALUES ($1, $2, true, false) RETURNING id`,
+      `INSERT INTO tiers (code, raison_sociale, est_client, est_fournisseur, credit_max)
+       VALUES ($1, $2, true, false, NULL) RETURNING id`,
       [`TBLC-${suffix}`.slice(0, 20), `TEST BL CLIENT ${suffix}`]
     );
     tiersId = tiers.id;
@@ -117,7 +117,7 @@ describe('BonLivraisonService (intégration)', () => {
     return rows.length ? Number(rows[0].quantite) : 0;
   }
 
-  it('un BL saisi sans emplacement prend celui de son devis, comme le BL automatique', async () => {
+  it('un BL saisi sans emplacement prend celui de son devis', async () => {
     const produitId = await stockedProduct(10);
     const devisId = await makeDevis(produitId, 2);
     const bl = await bonLivraisonService.create({
@@ -175,8 +175,8 @@ describe('BonLivraisonService (intégration)', () => {
     const devisId = await makeDevis(produitId, 2);
 
     const { rows: [autre] } = await pool.query(
-      `INSERT INTO tiers (code, raison_sociale, est_client, est_fournisseur)
-       VALUES ($1, $2, true, false) RETURNING id`,
+      `INSERT INTO tiers (code, raison_sociale, est_client, est_fournisseur, credit_max)
+       VALUES ($1, $2, true, false, NULL) RETURNING id`,
       [`TBX-${Date.now() % 1000000}`.slice(0, 20), `TEST BL AUTRE ${Date.now()}`]
     );
     try {
@@ -231,6 +231,43 @@ describe('BonLivraisonService (intégration)', () => {
 
     await expect(bonLivraisonService.updateStatut(blId, 'livre')).rejects.toThrow(/Stock insuffisant/);
     expect(await stockAt(produitId)).toBe(1); // rollback, rien de déduit
+  });
+
+  it('lot 10-A : le stock d’un autre emplacement ne se livre pas d’ici', async () => {
+    const produitId = await stockedProduct(0);
+    const { rows: [depot] } = await pool.query(
+      `INSERT INTO stock_locations (code, nom, location_type, actif)
+       VALUES ($1, 'Dépôt 10-A', 'depot', true) RETURNING id`,
+      [`TBLD-${Date.now() % 1000000}`]
+    );
+    try {
+      await costedStockIn(pool, { produitId, locationId: depot.id, quantite: 10, unitCost: 600 });
+      const blId = await makeBl(produitId, 3);
+
+      // Avant 10-A : 0 ligne ici → repli sur produits.stock (10), livraison
+      // acceptée, et le dépôt gardait ses 10.
+      await expect(bonLivraisonService.updateStatut(blId, 'livre')).rejects.toThrow(/Stock insuffisant .*0 disponible/);
+      const { rows: [p] } = await pool.query('SELECT stock FROM produits WHERE id = $1', [produitId]);
+      expect(Number(p.stock)).toBe(10);
+      expect(await stockAt(produitId)).toBe(0);
+    } finally {
+      await pool.query('DELETE FROM mouvements_stock WHERE produit_id = $1', [produitId]);
+      await pool.query('DELETE FROM stock_par_location WHERE produit_id = $1', [produitId]);
+      await pool.query('DELETE FROM stock_locations WHERE id = $1', [depot.id]);
+    }
+  });
+
+  it('lot 10-A : annuler un bon livré remet le stock même si la ligne a disparu', async () => {
+    const produitId = await stockedProduct(4);
+    const blId = await makeBl(produitId, 4);
+    await bonLivraisonService.updateStatut(blId, 'livre');
+    // Ligne à 0 retirée (nettoyage) : la remise en stock la recrée au lieu de
+    // se perdre dans produits.stock.
+    await pool.query('DELETE FROM stock_par_location WHERE produit_id = $1 AND location_id = $2', [produitId, locationId]);
+    await bonLivraisonService.updateStatut(blId, 'annule');
+    expect(await stockAt(produitId)).toBe(4);
+    const { rows: [p] } = await pool.query('SELECT stock FROM produits WHERE id = $1', [produitId]);
+    expect(Number(p.stock)).toBe(4);
   });
 
   it('ne sort pas le stock deux fois', async () => {

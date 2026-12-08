@@ -29,6 +29,8 @@ async function createTestClient(): Promise<number> {
       telephone: '00000000',
       est_client: true,
       est_fournisseur: false,
+      // Lot 06-A : le crédit se donne — ce client de test vend à crédit, sans limite.
+      credit_max: null,
     });
   return res.body.data.id;
 }

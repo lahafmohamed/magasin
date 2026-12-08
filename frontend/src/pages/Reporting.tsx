@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Download, Search } from 'lucide-react';
+import { ChevronRight, Download, Search } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { useRouteAccess } from '@/hooks/useRouteAccess';
 import {
   Bar,
   BarChart,
@@ -47,13 +49,15 @@ import {
   maxIndex,
 } from '@/lib/chartColors';
 import { useReducedMotion } from '@/hooks/useReducedMotion';
+import { PertesEcarts } from '@/components/reporting/PertesEcarts';
 
 type Num = number | string | null | undefined;
 
 interface DashboardKpis {
   revenue_mois?: { total?: Num; count?: Num };
   marge_mois?: { marge_brute?: Num; marge_pourcentage?: Num };
-  creances?: { total?: Num; count?: Num };
+  /** Lot 04-A : `total` = dette nette des clients qui doivent, `clients` = leur nombre, `count` = factures impayées. */
+  creances?: { total?: Num; clients?: Num; count?: Num };
   valeur_stock?: { valeur?: Num };
   alertes_stock?: Num;
 }
@@ -62,8 +66,15 @@ interface Pnl {
   chiffre_affaires: Num;
   cout_ventes: Num;
   marge_brute: Num;
+  /** NULL quand le chiffre d'affaires net est nul ou négatif (lot 05-D). */
   marge_pourcentage: Num;
   nombre_factures?: Num;
+  /** Lot 05-D : ce qui fait le net — ventes de la période, avoirs de la période. */
+  ventes?: Num;
+  avoirs?: Num;
+  /** Lot 15-D : pertes, corrections et écarts d'inventaire (négatif = perdu), et la marge qui reste. */
+  pertes_ecarts?: Num;
+  marge_apres_pertes?: Num;
 }
 
 interface CategorySales {
@@ -105,6 +116,11 @@ interface ReceivableLocation {
 
 const asArray = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
 const n = (v: Num) => toNumber(v) ?? 0;
+/** Taux de marge, « — » quand il est sans objet (chiffre d'affaires net nul ou négatif, lot 05-D). */
+const tauxDeMarge = (v: Num) => {
+  const t = toNumber(v);
+  return t === null ? '—' : formatPercent(t, 1);
+};
 
 /** Date locale « AAAA-MM-JJ » (toISOString décalerait vers UTC). */
 const isoLocal = (d: Date) =>
@@ -181,7 +197,8 @@ function AgingCardAmount({ value, tone }: { value: Num; tone: 'neutral' | 'warni
 
 export default function Reporting() {
   const reduceMotion = useReducedMotion();
-  const [activeTab, setActiveTab] = useState<'general' | 'margins'>('general');
+  const canOpen = useRouteAccess();
+  const [activeTab, setActiveTab] = useState<'general' | 'margins' | 'pertes'>('general');
 
   // Indicateurs du mois en cours (indépendants de la période choisie)
   const [kpis, setKpis] = useState<DashboardKpis | null>(null);
@@ -343,13 +360,15 @@ export default function Reporting() {
       const rows = asArray<ReceivableRow>(body.data);
       downloadCsv(
         `creances_clients_${isoLocal(new Date())}.csv`,
-        ['Client', 'Total dû', 'Moins de 30 jours', '30 à 60 jours', 'Plus de 60 jours'],
+        ['Client', 'Moins de 30 jours', '30 à 60 jours', 'Plus de 60 jours', 'Factures dues', 'À déduire', 'Total dû'],
         rows.map((client) => [
           `${client.nom || ''} ${client.prenom || ''}`.trim(),
-          String(client.total_du),
-          String(client.moins_30_jours),
-          String(client.entre_30_60_jours),
-          String(client.plus_60_jours),
+          Number(client.moins_30_jours),
+          Number(client.entre_30_60_jours),
+          Number(client.plus_60_jours),
+          Number(client.factures_dues ?? client.total_du),
+          Number(client.a_deduire ?? 0),
+          Number(client.total_du),
         ])
       );
       if (body.truncated) {
@@ -398,6 +417,7 @@ export default function Reporting() {
   const categoryMarginData = useMemo(
     () =>
       (period?.margins?.top_categories ?? [])
+        .filter((c) => toNumber(c.marge_pourcentage) !== null)
         .map((c) => ({ name: c.categorie || 'Sans catégorie', value: n(c.marge_pourcentage) }))
         .sort((a, b) => b.value - a.value),
     [period]
@@ -407,6 +427,7 @@ export default function Reporting() {
   const kpisUnavailable = !kpisLoading && !!kpisError;
   const factures = n(kpis?.revenue_mois?.count);
   const impayees = n(kpis?.creances?.count);
+  const clientsDebiteurs = kpis?.creances?.clients == null ? null : n(kpis.creances.clients);
   const tauxMarge = toNumber(kpis?.marge_mois?.marge_pourcentage);
 
   const periodBlock = (content: () => ReactNode) => {
@@ -510,19 +531,18 @@ export default function Reporting() {
               <TableHeader>
                 <TableRow>
                   <TableHead>Client</TableHead>
-                  <TableHead numeric>Total dû</TableHead>
+                  {/* Lot 04-A : les factures dues par âge, l'avance du client, puis ce qu'il doit. */}
                   <TableHead numeric>Moins de 30 jours</TableHead>
                   <TableHead numeric>30 à 60 jours</TableHead>
                   <TableHead numeric>Plus de 60 jours</TableHead>
+                  <TableHead numeric>À déduire</TableHead>
+                  <TableHead numeric>Total dû</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {receivables.map((client) => (
                   <TableRow key={client.client_id}>
                     <TableCell className="font-medium">{clientName(client)}</TableCell>
-                    <TableCell numeric>
-                      <Money value={client.total_du} />
-                    </TableCell>
                     <TableCell numeric>
                       <AgingAmount value={client.moins_30_jours} tone="neutral" />
                     </TableCell>
@@ -531,6 +551,12 @@ export default function Reporting() {
                     </TableCell>
                     <TableCell numeric>
                       <AgingAmount value={client.plus_60_jours} tone="danger" />
+                    </TableCell>
+                    <TableCell numeric>
+                      <AgingAmount value={client.a_deduire ?? 0} tone="neutral" />
+                    </TableCell>
+                    <TableCell numeric>
+                      <Money value={client.total_du} />
                     </TableCell>
                   </TableRow>
                 ))}
@@ -554,6 +580,13 @@ export default function Reporting() {
                 value={<AgingCardAmount value={client.plus_60_jours} tone="danger" />}
                 numeric
               />
+              {(toNumber(client.a_deduire) ?? 0) > 0 && (
+                <DataCardRow
+                  label="À déduire"
+                  value={<AgingCardAmount value={client.a_deduire ?? 0} tone="neutral" />}
+                  numeric
+                />
+              )}
             </DataCard>
           ))}
         />
@@ -601,14 +634,35 @@ export default function Reporting() {
             value={toNumber(kpis?.creances?.total ?? null) ?? undefined}
             loading={kpisLoading}
             unavailable={kpisUnavailable}
-            hint={`${formatNumber(impayees)} ${impayees > 1 ? 'factures impayées' : 'facture impayée'}`}
+            hint={
+              // Lot 04-A : la dette nette des clients qui doivent (acomptes et avoirs déduits).
+              (clientsDebiteurs !== null
+                ? `${formatNumber(clientsDebiteurs)} ${clientsDebiteurs > 1 ? 'clients' : 'client'}, `
+                : '') + `${formatNumber(impayees)} ${impayees > 1 ? 'factures impayées' : 'facture impayée'}`
+            }
           />
+          {/* Lot 15-A : la même valeur que la page « Valorisation du stock »
+              (coût moyen de chaque site), et le lien pour le détail. */}
           <StatTile
-            label="Valeur du stock"
+            label="Valeur du stock (au coût)"
             format="money"
             value={toNumber(kpis?.valeur_stock?.valeur ?? null) ?? undefined}
             loading={kpisLoading}
             unavailable={kpisUnavailable}
+            footer={
+              canOpen('/stock-valuation') ? (
+                <Link
+                  to="/stock-valuation"
+                  className="inline-block min-h-6 rounded-sm py-1 text-xs font-medium leading-4 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  Voir la{' '}
+                  <span className="whitespace-nowrap">
+                    valorisation
+                    <ChevronRight className="ms-0.5 inline-block h-3.5 w-3.5 align-[-3px]" aria-hidden="true" />
+                  </span>
+                </Link>
+              ) : undefined
+            }
           />
           <StatTile
             label="Produits en stock bas"
@@ -621,7 +675,7 @@ export default function Reporting() {
         </StatGrid>
       </section>
 
-      <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'general' | 'margins')}>
+      <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'general' | 'margins' | 'pertes')}>
         {/* La période vit dans la rangée des onglets qu'elle délimite (onglets à
             gauche, dates à droite ; dessous sur téléphone) : plus de carte posée
             au-dessus. Ce qu'elle délimite reste dit au lecteur d'écran. */}
@@ -629,10 +683,11 @@ export default function Reporting() {
           <TabsList className="md:border-b-0">
             <TabsTrigger value="general">Vue générale</TabsTrigger>
             <TabsTrigger value="margins">Marges et rentabilité</TabsTrigger>
+            <TabsTrigger value="pertes">Pertes et écarts</TabsTrigger>
           </TabsList>
           <div
             role="group"
-            aria-label="Période du compte de résultat, des ventes et des marges"
+            aria-label="Période du compte de résultat, des ventes, des marges et des pertes"
             className="grid grid-cols-2 gap-3 md:flex md:items-center md:gap-4 md:pb-1"
           >
             <div className="flex min-w-0 flex-col gap-1.5 md:flex-row md:items-center md:gap-2">
@@ -652,13 +707,18 @@ export default function Reporting() {
               <Card>
                 <CardHeader>
                   <CardTitle>Compte de résultat</CardTitle>
-                  <CardDescription>Ventes facturées sur la période, hors avoirs</CardDescription>
+                  <CardDescription>Ventes de la période, avoirs de la période déduits</CardDescription>
                 </CardHeader>
                 <CardContent>
                   {period?.pnl ? (
-                    <KeyValueList columns={2} className="lg:grid-cols-4">
+                    <KeyValueList columns={2} className="lg:grid-cols-3">
                       <KeyValue label="Chiffre d’affaires" numeric>
                         <Money value={period.pnl.chiffre_affaires} emphasis />
+                        {n(period.pnl.avoirs) !== 0 && (
+                          <span className="mt-0.5 block text-xs font-normal text-muted-foreground">
+                            Ventes <Money value={period.pnl.ventes} /> moins <Money value={period.pnl.avoirs} /> d’avoirs
+                          </span>
+                        )}
                       </KeyValue>
                       <KeyValue label="Coût des ventes" numeric>
                         <Money value={period.pnl.cout_ventes} emphasis />
@@ -667,8 +727,17 @@ export default function Reporting() {
                         <Money value={period.pnl.marge_brute} tone="auto" emphasis />
                       </KeyValue>
                       <KeyValue label="Taux de marge" numeric>
-                        {formatPercent(n(period.pnl.marge_pourcentage), 1)}
+                        {tauxDeMarge(period.pnl.marge_pourcentage)}
                       </KeyValue>
+                      {/* Lot 15-D : la marchandise perdue ou retrouvée, au coût, puis ce qui reste de la marge. */}
+                      <KeyValue label="Pertes et écarts" numeric>
+                        <Money value={period.pnl.pertes_ecarts ?? null} tone="auto" emphasis />
+                      </KeyValue>
+                      {n(period.pnl.pertes_ecarts) !== 0 && (
+                        <KeyValue label="Marge après pertes" numeric>
+                          <Money value={period.pnl.marge_apres_pertes ?? null} tone="auto" emphasis />
+                        </KeyValue>
+                      )}
                     </KeyValueList>
                   ) : (
                     <EmptyState compact title="Compte de résultat indisponible" description="Aucune donnée pour cette période" />
@@ -809,6 +878,14 @@ export default function Reporting() {
           </Card>
         </TabsContent>
 
+        <TabsContent value="pertes" className="mt-4">
+          <PertesEcarts
+            dateDebut={dateDebut}
+            dateFin={dateFin}
+            emplacements={receivableLocations.map((l) => ({ id: l.id, nom: l.nom }))}
+          />
+        </TabsContent>
+
         <TabsContent value="margins" className="mt-4 space-y-4 sm:space-y-6">
           {periodBlock(() => {
             const margins = period?.margins;
@@ -925,7 +1002,7 @@ export default function Reporting() {
                                   <Money value={t.marge_brute} />
                                 </p>
                                 <p className="text-xs text-muted-foreground tabular-nums">
-                                  Marge : {formatPercent(n(t.marge_pourcentage), 1)}
+                                  Marge : {tauxDeMarge(t.marge_pourcentage)}
                                 </p>
                               </div>
                             </li>
@@ -990,7 +1067,7 @@ export default function Reporting() {
                                     <TableCell numeric>
                                       <Money value={p.marge_brute} tone="auto" />
                                     </TableCell>
-                                    <TableCell numeric>{formatPercent(n(p.marge_pourcentage), 1)}</TableCell>
+                                    <TableCell numeric>{tauxDeMarge(p.marge_pourcentage)}</TableCell>
                                   </TableRow>
                                 ))}
                               </TableBody>
@@ -1007,7 +1084,7 @@ export default function Reporting() {
                               />
                               <DataCardRow
                                 label="Taux de marge"
-                                value={formatPercent(n(p.marge_pourcentage), 1)}
+                                value={tauxDeMarge(p.marge_pourcentage)}
                                 numeric
                               />
                             </DataCard>

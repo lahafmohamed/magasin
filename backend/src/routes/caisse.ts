@@ -9,6 +9,7 @@ import {
   cloturerSessionCaisseSchema,
   createMouvementDiversSchema,
 } from '../validation/schemas';
+import { encaissementSql } from '../services/Encaissement';
 
 const router = Router();
 
@@ -59,7 +60,12 @@ router.get('/audit', authorize(['admin', 'manager']), async (req, res) => {
       limit = '200',
     } = req.query as Record<string, string>;
 
-    const where: string[] = [];
+    // Lot 05-B (D7) : la déduction d'un avoir (et l'application d'un acompte né
+    // d'un avoir ou d'une compensation) règle une facture sans argent : elle
+    // n'a rien à faire dans l'audit de l'argent.
+    const argentSeulement = `(v.source_kind <> 'paiement'
+      OR EXISTS (SELECT 1 FROM paiements pe WHERE pe.id = v.source_id AND ${encaissementSql('pe')}))`;
+    const where: string[] = [argentSeulement];
     const params: any[] = [];
     let p = 1;
     if (orphans_only === 'true') where.push('v.is_orphan = TRUE');
@@ -91,11 +97,12 @@ router.get('/audit', authorize(['admin', 'manager']), async (req, res) => {
                 COUNT(*) AS total,
                 COALESCE(SUM(montant),0) AS total_montant,
                 SUM(CASE WHEN is_orphan THEN 1 ELSE 0 END) AS orphans
-         FROM v_caisse_audit
+         FROM v_caisse_audit v
+         WHERE ${argentSeulement}
          GROUP BY source_kind
          ORDER BY source_kind`
       ),
-      pool.query(`SELECT COUNT(*)::int AS n FROM v_caisse_audit WHERE is_orphan`),
+      pool.query(`SELECT COUNT(*)::int AS n FROM v_caisse_audit v WHERE is_orphan AND ${argentSeulement}`),
     ]);
 
     res.json({

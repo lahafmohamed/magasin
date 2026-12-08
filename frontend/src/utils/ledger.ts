@@ -32,6 +32,11 @@ export const TIERS_MOVEMENT_LABELS: Readonly<Record<string, string>> = {
   avoir_client: 'Avoir',
   acompte_client: 'Acompte reçu',
   compensation_client: 'Compensation',
+  // Lot 04-A : l'application d'un acompte ou l'imputation d'un avoir n'est
+  // qu'une mention (le crédit a été compté à l'arrivée de l'acompte ou de l'avoir).
+  application_client: 'Imputation',
+  remboursement_acompte: 'Acompte remboursé',
+  remboursement_avoir: 'Avoir remboursé',
   facture_fourn: 'Facture fournisseur',
   paiement_fourn: 'Paiement fournisseur',
   acompte_fourn: 'Acompte versé',

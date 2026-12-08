@@ -2,7 +2,7 @@
 
 Bases jetables `nolyx_audit_*` sur le PostgreSQL local : `base` (modèle rempli), `neuve` (client neuf), `1` à `4` (copies). Serveurs arrêtés entre deux vagues.
 
-Remettre en marche, par agent N : supprimer puis recréer `nolyx_audit_N` depuis `nolyx_audit_base` (`CREATE DATABASE … TEMPLATE …`), `(cd deps && npm i)` la première fois, `bash start-backend.sh nolyx_audit_N 614N 615N`, puis `node <chemin>/start-vite.mjs 615N 614N` **depuis `frontend/`**. Base modèle perdue : `ci-db-setup.mjs`, `populate.mjs`, emplacements et `magasins` en SQL (défauts 1 et 2 du cadrage), `stage2.mjs`, `seed-month-activity.mjs --days 45`.
+Remettre en marche, par agent N : supprimer puis recréer `nolyx_audit_N` depuis `nolyx_audit_base` (`CREATE DATABASE … TEMPLATE …`), `(cd deps && npm i)` la première fois, `bash start-backend.sh nolyx_audit_N 614N 615N`, puis `node <chemin>/start-vite.mjs 615N 614N` **depuis `frontend/`**. Base modèle perdue : `ci-db-setup.mjs`, `populate.mjs`, emplacements en SQL (défauts 1 et 2 du cadrage ; depuis la migration 115, la caisse `magasins` de chaque boutique est créée par trigger, ne plus l'insérer à la main), `stage2.mjs`, `seed-month-activity.mjs --days 45`.
 
 Les affectations du banc sont dans `user_location_roles` (fiche utilisateur), pas dans `utilisateur_locations` (écran « Affectations »).
 

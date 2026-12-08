@@ -92,3 +92,9 @@ excel/
 # Misc
 .history/
 .tmp/
+
+# Lot 28-C : données de vrais commerces, gardées hors du dépôt (public).
+# Les fichiers restent sur le poste ; ne jamais les remettre dans git.
+backend/seed-clients-excel.mjs
+backend/seed-fournisseurs-excel.mjs
+docs/prospects/

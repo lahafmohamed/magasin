@@ -3,6 +3,9 @@ import { checkPeriodIsOpen } from './PeriodService';
 import { logger } from '../utils/logger';
 import { ClientAllocationService } from './ClientAllocationService';
 import { SupplierAllocationService } from './SupplierAllocationService';
+import { AuditService } from './AuditService';
+import { businessError } from '../utils/errors';
+import { formatMontantFcfa } from '../utils/money';
 
 export interface CreateCompensationInput {
   tiers_id: number;
@@ -24,30 +27,49 @@ export class CompensationService {
     try {
       await client.query('BEGIN');
 
-      // Verify tiers exists and has both roles
+      // Verify tiers exists and has both roles, and lock it: two compensations
+      // of the same contact run one after the other.
       const { rows: tiersRows } = await client.query(
-        `SELECT id, raison_sociale, est_client, est_fournisseur,
-           ROUND(calculer_solde_client(id)) as solde_client,
-           ROUND(calculer_solde_fournisseur(id)) as solde_fourn
-         FROM tiers WHERE id=$1 AND deleted_at IS NULL`,
+        `SELECT id, raison_sociale, est_client, est_fournisseur
+         FROM tiers WHERE id=$1 AND deleted_at IS NULL
+         FOR UPDATE`,
         [input.tiers_id]
       );
-      if (!tiersRows.length) throw new Error('Tiers introuvable');
+      if (!tiersRows.length) throw businessError(404, 'Contact introuvable');
 
       const tiers = tiersRows[0];
       if (!tiers.est_client || !tiers.est_fournisseur) {
-        throw new Error('La compensation nécessite un tiers avec les deux rôles (client ET fournisseur)');
+        throw businessError(422, 'La compensation demande un contact à la fois client et fournisseur.');
       }
 
-      const soldeClient = parseFloat(tiers.solde_client);
-      const soldeFourn = parseFloat(tiers.solde_fourn);
+      // Lot 04-A : le solde client est celui de la fiche (reste dû − acomptes −
+      // avoirs à utiliser) ; l'ancien calcul comptait deux fois l'acompte d'une
+      // compensation déjà rangée sur les factures, et la suivante tombait en
+      // erreur serveur. Lu APRÈS le verrou, dans sa propre instruction : lu
+      // dans la même instruction que le verrou, il datait d'avant l'attente, et
+      // trois compensations simultanées de 20 000 passaient pour 30 000 dus.
+      const { rows: [soldes] } = await client.query(
+        `SELECT ROUND(calculer_solde_client($1)) AS solde_client,
+                ROUND(calculer_solde_fournisseur($1)) AS solde_fourn`,
+        [input.tiers_id]
+      );
+      const soldeClient = parseFloat(soldes.solde_client);
+      const soldeFourn = parseFloat(soldes.solde_fourn);
 
-      if (soldeClient <= 0) throw new Error('Aucune créance client à compenser');
-      if (soldeFourn <= 0) throw new Error('Aucune dette fournisseur à compenser');
+      if (soldeClient <= 0) {
+        throw businessError(422, 'Ce contact ne vous doit rien comme client : il n’y a rien à compenser.');
+      }
+      if (soldeFourn <= 0) {
+        throw businessError(422, 'Vous ne devez rien à ce contact comme fournisseur : il n’y a rien à compenser.');
+      }
 
       const maxComp = Math.min(soldeClient, soldeFourn);
       if (input.montant > maxComp) {
-        throw new Error(`Montant de compensation (${input.montant}) supérieur au minimum compensable (${maxComp})`);
+        throw businessError(
+          422,
+          `La compensation (${formatMontantFcfa(input.montant)}) dépasse ce qui peut se compenser : ${formatMontantFcfa(maxComp)}, ` +
+            `le moins élevé de ce que le client vous doit (${formatMontantFcfa(soldeClient)}) et de ce que vous devez au fournisseur (${formatMontantFcfa(soldeFourn)}).`
+        );
       }
 
       // Ensure the 401/411 accounts exist in the plan comptable (069 schema
@@ -138,6 +160,23 @@ export class CompensationService {
       await SupplierAllocationService.allocateAvailableAdvances(input.tiers_id, {
         transaction: client,
         userId: input.cree_par || null,
+      });
+
+      // Lot 26-A1 : la compensation déplace de l'argent entre les deux comptes
+      // du contact ; elle laisse sa ligne, dans la transaction.
+      await AuditService.trace(client, {
+        userId: input.cree_par ?? null,
+        action: 'compensation',
+        table: 'tiers',
+        recordId: input.tiers_id,
+        documentNumero: pieceNum,
+        montant: input.montant,
+        motif: input.notes || null,
+        apres: {
+          compensation_id: compRows[0].id,
+          date_compensation: input.date_compensation,
+          tiers: tiersRows[0].raison_sociale,
+        },
       });
 
       await client.query('COMMIT');

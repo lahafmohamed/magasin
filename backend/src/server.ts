@@ -20,10 +20,8 @@ import acomptesRoutes from './routes/acomptes';
 import stockLocationsRoutes from './routes/stock-locations';
 import stockTransfersRoutes from './routes/stock-transfers';
 import inventairesRoutes from './routes/inventaires';
-import userLocationAssignmentsRoutes from './routes/user-location-assignments';
 import demandesRoutes from './routes/demandes';
 import facturesFournisseurRoutes from './routes/factures-fournisseur';
-import generalLedgerRoutes from './routes/general-ledger';
 import employesRoutes from './routes/employes';
 import devisRoutes from './routes/devis';
 import bonsLivraisonRoutes from './routes/bons-livraison';
@@ -138,10 +136,8 @@ app.use('/api/caisse', caisseRoutes);
 app.use('/api/stock-locations', stockLocationsRoutes);
 app.use('/api/stock-transfers', stockTransfersRoutes);
 app.use('/api/inventaires', inventairesRoutes);
-app.use('/api/user-location-assignments', userLocationAssignmentsRoutes);
 app.use('/api/demandes', demandesRoutes);
 app.use('/api/factures-fournisseur', facturesFournisseurRoutes);
-app.use('/api/general-ledger', generalLedgerRoutes);
 app.use('/api/employes', employesRoutes);
 
 // Phase 5 ERP Modules

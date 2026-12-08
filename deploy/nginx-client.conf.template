@@ -13,6 +13,9 @@ server {
     root {{HOME}}/clients/{{SLUG}}/magasin/frontend/dist;
     index index.html;
 
+    # Lot 28-J : la réponse ne dit plus la version de nginx.
+    server_tokens off;
+
     # --- Suspension pour impayé --------------------------------------------
     # Bascule sans sudo ni reload : deploy/suspend-client.sh {{SLUG}} on|off
     # (le fichier drapeau est testé à chaque requête)
@@ -44,6 +47,25 @@ server {
     # Répétés dans chaque location car l'héritage add_header de nginx est
     # tout-ou-rien : un add_header local masque ceux du niveau supérieur.
     # HSTS : ignoré en HTTP, prend effet dans le bloc 443 créé par certbot.
+    # Lot 29-C : index.html jamais en cache — sinon, après un déploiement, le
+    # navigateur garde la page qui pointe vers les morceaux de l'ancienne
+    # version (supprimés) et l'écran tombe en panne. Les morceaux /assets/,
+    # nommés par leur contenu, restent en cache long.
+    location = /index.html {
+        add_header Cache-Control "no-cache";
+        # Lot 28-J : politique de contenu, d'abord en mode RAPPORT (rien n'est
+        # bloqué ; les écarts apparaissent dans la console du navigateur). Le
+        # script de thème d'index.html est autorisé par son empreinte (calculée
+        # en fins de ligne LF : index.html est forcé en LF par .gitattributes) ;
+        # la changer si ce script change. Passer en « Content-Security-Policy »
+        # une fois les 45 pages parcourues sans écart.
+        add_header Content-Security-Policy-Report-Only "default-src 'self'; script-src 'self' 'sha256-Ied+o+4H+MD33iWM3PouN2DkhOaz3cNsBpkiQ1wypaM='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Strict-Transport-Security "max-age=31536000" always;
+    }
+
     location / {
         try_files $uri $uri/ /index.html;
         add_header X-Content-Type-Options "nosniff" always;

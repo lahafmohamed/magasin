@@ -9,6 +9,15 @@ import {
 } from './routeAccess';
 
 describe('carte des accès par route', () => {
+  it('lot 22-A : aucun rôle ne voit « Comptabilité »', () => {
+    expect(APP_ROUTES.some((r) => (r.label as string) === 'Comptabilité')).toBe(false);
+    expect(findRoute('/general-ledger')).toBeUndefined();
+    expect(findRoute('/comptabilite')).toBeUndefined();
+    for (const role of ['admin', 'manager', 'caissier', 'magasin_staff', 'depot_staff', 'viewer']) {
+      expect(canAccessPath('/general-ledger', role)).toBe(false);
+    }
+  });
+
   it('déclare chaque route une seule fois', () => {
     const paths = APP_ROUTES.map((r) => r.path);
     expect(new Set(paths).size).toBe(paths.length);

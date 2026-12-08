@@ -91,6 +91,28 @@ describe('Relances', () => {
     expect(table().getByText(/250\s*000\s*FCFA/)).toBeInTheDocument();
   });
 
+  it('lot 04-A : le total dû est net des acomptes et avoirs, et le dit', async () => {
+    (reportService.getReceivables as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ...okResponse,
+      data: [
+        { ...creances[1], factures_dues: '100000', a_deduire: '15500', total_du: '84500', plus_60_jours: '100000' },
+        { ...creances[0], factures_dues: '250000', a_deduire: '0' },
+      ],
+    });
+    renderPage();
+    await waitFor(() => {
+      expect(table().getByText('Diallo Services')).toBeInTheDocument();
+    });
+    const ligne = table().getByText('Diallo Services').closest('tr') as HTMLElement;
+    expect(ligne).toHaveTextContent(/84\s500\sFCFA/);
+    expect(ligne).toHaveTextContent(/Factures dues 100\s000\sFCFA, moins 15\s500\sFCFA d’acomptes et d’avoirs/);
+    // Rien à déduire : pas de détail.
+    expect(table().getByText('Kouassi Informatique').closest('tr')).not.toHaveTextContent('Factures dues');
+    // Les tranches disent l'âge des factures dues, pas une part du total net.
+    expect(table().getByRole('columnheader', { name: 'Plus de 60 jours' })).toBeInTheDocument();
+    expect(table().queryByRole('columnheader', { name: 'Dont plus de 60 jours' })).toBeNull();
+  });
+
   it('shows the amount to collect over the whole filtered set, not 0', async () => {
     renderPage();
 

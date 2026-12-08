@@ -2,9 +2,8 @@ import { Response } from 'express';
 import { demandeService, DemandeFilters } from '../services/DemandeService';
 import { successResponse, paginatedResponse } from '../utils/response';
 import { AuthRequest } from '../middleware/auth';
-import { getUserLocationRole } from '../middleware/permissions';
+import { travailleA, userLocationIds } from '../middleware/permissions';
 import { businessStatusOf } from '../utils/errors';
-import pool from '../db/connection';
 import { PRODUCT_MONEY_KEYS, redactForRole } from '../utils/roleRedaction';
 
 /**
@@ -33,14 +32,9 @@ function isSupervisor(role: string | undefined): boolean {
 }
 
 export class DemandeController {
-    /** Location ids this user holds one of the given roles at. */
-    private static async assignedLocations(userId: number, roles: string[]): Promise<number[]> {
-        const { rows } = await pool.query(
-            `SELECT location_id FROM user_location_roles
-             WHERE utilisateur_id = $1 AND role_at_location = ANY($2)`,
-            [userId, roles]
-        );
-        return rows.map((r) => r.location_id);
+    /** Boutiques ou dépôts où travaille l'utilisateur (lot 13-C : une seule affectation). */
+    private static assignedLocations(userId: number, type: 'magasin' | 'depot'): Promise<number[]> {
+        return userLocationIds({ id: userId }, { type });
     }
 
     // ============================================
@@ -88,7 +82,7 @@ export class DemandeController {
                 if (magasin_id) filters.magasin_id = parseInt(magasin_id as string, 10);
                 if (depot_id) filters.depot_id = parseInt(depot_id as string, 10);
             } else if (userRole === 'magasin_staff') {
-                const magasinIds = await DemandeController.assignedLocations(userId, ['magasin_staff', 'both']);
+                const magasinIds = await DemandeController.assignedLocations(userId, 'magasin');
                 if (magasinIds.length > 0) {
                     // Their own requests OR anything for their stores.
                     filters.created_by_or_magasin_ids = { userId, magasinIds };
@@ -96,7 +90,7 @@ export class DemandeController {
                     filters.created_by_user_id = userId;
                 }
             } else if (userRole === 'depot_staff') {
-                const depotIds = await DemandeController.assignedLocations(userId, ['depot_staff', 'both']);
+                const depotIds = await DemandeController.assignedLocations(userId, 'depot');
                 if (depotIds.length === 0) {
                     paginatedResponse(res, [], 0, 1, 20, 'Demandes récupérées avec succès');
                     return;
@@ -148,7 +142,7 @@ export class DemandeController {
             } else if (userRole === 'magasin_staff') {
                 // Can access if creator or assigned to this magasin
                 const canAccess = demande.created_by_user_id === userId || 
-                    await getUserLocationRole(userId!, demande.magasin_id) !== 'none';
+                    await travailleA({ id: userId! }, demande.magasin_id);
                 
                 if (!canAccess) {
                     res.status(403).json({ success: false, error: 'Accès refusé à cette demande' });
@@ -156,8 +150,7 @@ export class DemandeController {
                 }
             } else if (userRole === 'depot_staff') {
                 // Can access if assigned to this depot
-                const depotAccess = await getUserLocationRole(userId!, demande.depot_id);
-                if (depotAccess === 'none') {
+                if (!(await travailleA({ id: userId! }, demande.depot_id))) {
                     res.status(403).json({ success: false, error: 'Accès refusé à cette demande' });
                     return;
                 }
@@ -301,8 +294,7 @@ export class DemandeController {
             }
 
             if (!isSupervisor(userRole)) {
-                const depotAccess = await getUserLocationRole(userId!, existing.depot_id);
-                if (depotAccess === 'none') {
+                if (!(await travailleA({ id: userId! }, existing.depot_id))) {
                     res.status(403).json({
                         success: false,
                         error: 'Seuls le personnel du dépôt concerné, le gérant et l’administrateur peuvent décider de cette demande.',
@@ -351,8 +343,7 @@ export class DemandeController {
             }
 
             if (!isSupervisor(userRole)) {
-                const depotAccess = await getUserLocationRole(userId!, existing.depot_id);
-                if (depotAccess === 'none') {
+                if (!(await travailleA({ id: userId! }, existing.depot_id))) {
                     res.status(403).json({
                         success: false,
                         error: 'Seuls le personnel du dépôt concerné, le gérant et l’administrateur peuvent exécuter ce transfert.',
@@ -389,8 +380,7 @@ export class DemandeController {
             }
 
             if (!isSupervisor(userRole)) {
-                const magasinAccess = await getUserLocationRole(userId!, existing.magasin_id);
-                if (magasinAccess === 'none') {
+                if (!(await travailleA({ id: userId! }, existing.magasin_id))) {
                     res.status(403).json({ 
                         success: false, 
                         error: 'Seul le personnel du magasin peut clôturer' 

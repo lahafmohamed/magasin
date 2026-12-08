@@ -19,13 +19,18 @@ export const PAYMENT_METHODS = [
 
 export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
 
-/** Libellés français (inclut `acompte`, affiché seulement : un paiement issu d'un acompte). */
-export const PAYMENT_METHOD_LABELS: Record<PaymentMethod | 'acompte', string> = {
+/**
+ * Libellés français. `acompte` et `avoir` sont affichés seulement, jamais
+ * proposés : un paiement issu d'un acompte, la déduction d'un avoir sur sa
+ * facture (lot 05-B, écrite par le serveur, sans argent reçu).
+ */
+export const PAYMENT_METHOD_LABELS: Record<PaymentMethod | 'acompte' | 'avoir', string> = {
   espece: 'Espèces',
   carte: 'Carte',
   cheque: 'Chèque',
   virement: 'Virement',
   acompte: 'Acompte',
+  avoir: 'Avoir',
   wave: 'Wave',
   orange_money: 'Orange Money',
   mtn_money: 'MTN Money',
@@ -72,13 +77,14 @@ const PAYMENT_METHOD_PHRASES: Record<PaymentMethod, string> = {
 
 /** « remboursé en espèces », « payé par virement » ; code inconnu → « par un autre mode de paiement ». */
 export function paymentMethodPhrase(method?: string | null): string {
+  if (method === 'avoir') return 'par avoir';
   return PAYMENT_METHOD_PHRASES[method as PaymentMethod] ?? 'par un autre mode de paiement';
 }
 
 /** Libellé d'un mode de paiement ; code inconnu → texte lisible, jamais le code brut. */
 export function formatPaymentMethod(method?: string | null): string {
   if (!method) return 'Non renseigné';
-  const known = PAYMENT_METHOD_LABELS[method as PaymentMethod | 'acompte'];
+  const known = PAYMENT_METHOD_LABELS[method as PaymentMethod | 'acompte' | 'avoir'];
   if (known) return known;
 
   const readable = method.replace(/_/g, ' ').trim();

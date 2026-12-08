@@ -69,6 +69,16 @@ const STATUS_CONFIG = {
     converti: { label: 'Facturé', variant: 'secondary', icon: NEXT },
     refuse: { label: 'Refusé', variant: 'destructive', icon: STOP },
     annule: { label: 'Annulé', variant: 'secondary', icon: STOP },
+    // Lot 01-A : calculé, jamais enregistré — validité dépassée d'un devis
+    // brouillon ou envoyé (`expire` de l'API) ; il se confirme en le prolongeant.
+    expire: { label: 'Expiré', variant: 'warning', icon: WAIT },
+  },
+  // Lot 02-A : état de livraison d'un devis confirmé, dérivé de ses bons
+  // (`GET /devis/:id` → `livraison.etat`) ; « aucune » ne s'affiche pas.
+  livraison_devis: {
+    a_livrer: { label: 'À livrer', variant: 'warning', icon: WAIT },
+    partielle: { label: 'Livré partiellement', variant: 'warning', icon: Truck },
+    complete: { label: 'Livré', variant: 'success', icon: DONE, settled: true },
   },
   bl: {
     brouillon: { label: 'Brouillon', variant: 'secondary', icon: DRAFT },
@@ -90,11 +100,30 @@ const STATUS_CONFIG = {
     traite: { label: 'Approuvé', variant: 'success', icon: DONE, settled: true },
     annule: { label: 'Annulé', variant: 'secondary', icon: STOP },
   },
+  // Lot 16-B : six états en sens unique ; « Reçue en partie » attend le
+  // reste (ou « Solder le reste »), « Soldée » est close avec un reste non venu.
   commande: {
-    en_attente: { label: 'En attente', variant: 'warning', icon: WAIT },
-    validee: { label: 'Validée', variant: 'info', icon: DONE },
-    expediee: { label: 'Expédiée', variant: 'info', icon: Truck },
-    livree: { label: 'Reçue', variant: 'success', icon: PackageCheck, settled: true },
+    brouillon: { label: 'Brouillon', variant: 'secondary', icon: DRAFT },
+    envoyee: {
+      label: 'Envoyée',
+      variant: 'info',
+      icon: Send,
+      description: 'Partie chez le fournisseur, en attente de la marchandise',
+    },
+    recue_partiel: {
+      label: 'Reçue en partie',
+      variant: 'warning',
+      icon: Truck,
+      description: 'Une partie est arrivée, le reste est attendu',
+    },
+    recue: { label: 'Reçue', variant: 'success', icon: PackageCheck, settled: true },
+    soldee: {
+      label: 'Soldée',
+      variant: 'secondary',
+      icon: NEXT,
+      settled: true,
+      description: 'Reçue en partie, le reste ne viendra pas',
+    },
     annulee: { label: 'Annulée', variant: 'secondary', icon: STOP },
   },
   facture_fournisseur: {
@@ -106,9 +135,11 @@ const STATUS_CONFIG = {
   },
   transfert: {
     en_preparation: { label: 'En préparation', variant: 'warning', icon: WAIT },
-    en_cours: { label: 'En cours de livraison', variant: 'info', icon: Truck },
-    livre: { label: 'Livré', variant: 'success', icon: PackageCheck, settled: true },
+    // Lot 13-E : expédié, il attend sa réception ; « livre » = réceptionné.
+    en_cours: { label: 'En route', variant: 'info', icon: Truck },
+    livre: { label: 'Reçu', variant: 'success', icon: PackageCheck, settled: true },
     annule: { label: 'Annulé', variant: 'secondary', icon: STOP },
+    retourne: { label: 'Revenu au départ', variant: 'secondary', icon: STOP },
   },
   inventaire: {
     en_cours: { label: 'En cours', variant: 'warning', icon: WAIT },

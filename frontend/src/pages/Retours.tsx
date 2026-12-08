@@ -3,14 +3,18 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { FileMinus, Plus, Undo2, X } from 'lucide-react';
 import { creditNoteService, factureService, retourService } from '@/services/api';
-import type { FactureComplete } from '@/types';
+import type { FactureComplete, FactureLigne } from '@/types';
 import { formatCurrency, formatDate, formatNumber, toNumber } from '@/utils/format';
+import { partRendue } from '@/utils/salesPrice';
+import { cn } from '@/lib/utils';
 import { getErrorMessage } from '@/utils/errors';
 import { DocumentPicker, type DocumentOption } from '@/components/DocumentPicker';
+import { SalesLocationField } from '@/components/SalesFormParts';
+import { useSalesLocations, type SalesLocation } from '@/components/useSalesStock';
 import StatusBadge, { getStatusOptions } from '@/components/StatusBadge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
-import { ToggleChip } from '@/components/ui/choice-chips';
+import { ChoiceGroup, ToggleChip, type ChoiceOption } from '@/components/ui/choice-chips';
 import { DocumentCode } from '@/components/ui/document-code';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
@@ -52,6 +56,33 @@ interface Retour {
   /** Avoir actif émis pour ce retour (U-08). */
   avoir_id?: number | null;
   numero_avoir?: string | null;
+  /** Lot 05-C : boutique où le client a rapporté l'article (NULL : retour d'avant le lot). */
+  location_id?: number | null;
+  boutique_nom?: string | null;
+  /** Lot 05-C/2 : articles rendus, dont défectueux (liste ; la fiche a ses lignes). */
+  articles?: string | number | null;
+  articles_defectueux?: string | number | null;
+}
+
+/**
+ * Lot 05-C/2 : ce que l'approbation fait des articles — en bon état, remis en
+ * rayon ; défectueux, rangés dans le « Défectueux » de la boutique du retour.
+ */
+function rangementALApprobation(retour: Retour & { lignes?: RetourLigne[] }): string {
+  const defectueux = retour.lignes
+    ? retour.lignes.filter((l) => l.etat === 'defectueux').reduce((t, l) => t + (toNumber(l.quantite) ?? 0), 0)
+    : toNumber(retour.articles_defectueux ?? null) ?? 0;
+  const total = retour.lignes
+    ? retour.lignes.reduce((t, l) => t + (toNumber(l.quantite) ?? 0), 0)
+    : toNumber(retour.articles ?? null);
+  const ou = `« Défectueux${retour.boutique_nom ? ` · ${retour.boutique_nom}` : ''} », hors de la vente`;
+  if (defectueux === 0) return `Les produits du retour ${retour.numero_retour} seront remis en stock.`;
+  if (total !== null && defectueux === total) {
+    return `Les articles du retour ${retour.numero_retour} seront rangés dans ${ou}.`;
+  }
+  return `Les produits en bon état du retour ${retour.numero_retour} seront remis en rayon ; ${
+    defectueux === 1 ? 'l’article défectueux sera rangé' : `les ${formatNumber(defectueux)} articles défectueux seront rangés`
+  } dans ${ou}.`;
 }
 
 interface RetourLigne {
@@ -63,7 +94,19 @@ interface RetourLigne {
   prix_unitaire: string | number;
   total_ligne: string | number;
   raison: string | null;
+  /** Lot 05-C : emplacement où la ligne est rentrée en stock (écrit à l'approbation). */
+  emplacement_nom?: string | null;
+  /** Lot 05-C/2 : en bon état (remis en rayon) ou défectueux (rangé à part, hors de la vente). */
+  etat?: EtatArticle | null;
 }
+
+/** Lot 05-C/2 : l'état de l'article rendu. */
+type EtatArticle = 'revendable' | 'defectueux';
+
+const ETATS_ARTICLE: ReadonlyArray<ChoiceOption<EtatArticle>> = [
+  { value: 'revendable', label: 'Bon état' },
+  { value: 'defectueux', label: 'Défectueux' },
+];
 
 interface RetourStats {
   total_retours: string | number;
@@ -90,6 +133,33 @@ interface LigneRetour {
   quantite: number;
   raison: string;
   raisonLibre: string;
+  etat: EtatArticle;
+}
+
+/** Le motif propose l'état : « Produit défectueux » range l'article à part, tout autre motif le remet en rayon. */
+const etatDuMotif = (raison: string): EtatArticle => (raison === 'Produit défectueux' ? 'defectueux' : 'revendable');
+
+/**
+ * Lot 05-A/2 : ce qui reste à rendre sur une ligne vendue — sa quantité moins
+ * ce que les retours (en attente compris) ont déjà rendu.
+ */
+const resteARendre = (l: FactureLigne) => (toNumber(l.quantite) ?? 0) - (l.quantite_rendue ?? 0);
+
+/** Ce que la ligne a coûté au client (remise globale d'une ancienne facture déduite). */
+const montantVendu = (l: FactureLigne) => toNumber(l.montant_vendu ?? null) ?? toNumber(l.total_ligne) ?? 0;
+
+/**
+ * Lot 05-C : boutique proposée pour un retour, comme le serveur
+ * (`ReturnService.boutiqueDuRetour`) — la boutique par défaut de
+ * l'utilisateur, sinon celle de la vente, sinon la principale.
+ */
+function boutiqueParDefaut(list: SalesLocation[], boutiqueVente: number | null | undefined): number | null {
+  const b =
+    list.find((l) => l.est_defaut) ??
+    list.find((l) => l.id === boutiqueVente) ??
+    list.find((l) => l.est_principal) ??
+    list[0];
+  return b ? b.id : null;
 }
 
 /** Retour approuvé sans avoir : son avoir reste à créer. */
@@ -136,6 +206,18 @@ export default function Retours() {
   const [factureLoading, setFactureLoading] = useState(false);
   const [lignes, setLignes] = useState<Record<number, LigneRetour>>({});
   const [notes, setNotes] = useState('');
+  // Lot 05-C : la boutique où le client rapporte l'article. Tant que
+  // l'utilisateur n'en choisit pas une, c'est la boutique proposée par défaut.
+  const boutiques = useSalesLocations(() => undefined);
+  const [boutiqueChoisie, setBoutiqueChoisie] = useState<number | null>(null);
+  const boutiqueRetour =
+    boutiqueChoisie !== null && boutiques.locations.some((l) => l.id === boutiqueChoisie)
+      ? boutiqueChoisie
+      : boutiqueParDefaut(boutiques.locations, facture?.location_id);
+  // Une seule boutique : rien à choisir, rien à nommer.
+  const plusieursBoutiques = boutiques.locations.length > 1;
+  const nomBoutique = (id: number | null | undefined) =>
+    id == null ? undefined : boutiques.locations.find((l) => l.id === id)?.nom;
 
   const loadStats = useCallback(async () => {
     setStatsError(false);
@@ -191,7 +273,9 @@ export default function Retours() {
         statut?: string | null;
       }>;
     } | null;
-    return (res?.data ?? []).map((f) => ({
+    // Lot 05-A/1 (D2) : une facture annulée a déjà rendu ses articles au
+    // stock — le serveur refuse son retour, le sélecteur ne la propose plus.
+    return (res?.data ?? []).filter((f) => f.statut !== 'annulee').map((f) => ({
       id: f.id,
       numero: f.numero_facture,
       tiers_nom: `${f.client_nom || ''} ${f.client_prenom || ''}`.trim() || null,
@@ -202,7 +286,9 @@ export default function Retours() {
   };
 
   // Charge les lignes de la facture choisie : ce sont les seuls produits
-  // retournables, et le client du retour est celui de la facture.
+  // retournables, et le client du retour est celui de la facture. Lot 05-A/2 :
+  // une ligne par ligne vendue (un produit vendu sur deux lignes à deux prix
+  // n'est plus fusionné), clé = la ligne.
   const onPickFacture = async (doc: DocumentOption | null) => {
     setSelectedFacture(doc);
     setFacture(null);
@@ -214,7 +300,14 @@ export default function Retours() {
       setFacture(data);
       const initial: Record<number, LigneRetour> = {};
       (data.lignes || []).forEach((l) => {
-        initial[l.produit_id] = { selected: false, quantite: 1, raison: RAISONS[0], raisonLibre: '' };
+        if (l.produit_id == null) return;
+        initial[l.id] = {
+          selected: false,
+          quantite: 1,
+          raison: RAISONS[0],
+          raisonLibre: '',
+          etat: etatDuMotif(RAISONS[0]),
+        };
       });
       setLignes(initial);
     } catch (err) {
@@ -224,8 +317,8 @@ export default function Retours() {
     }
   };
 
-  const setLigne = (produitId: number, patch: Partial<LigneRetour>) =>
-    setLignes((prev) => ({ ...prev, [produitId]: { ...prev[produitId], ...patch } }));
+  const setLigne = (ligneId: number, patch: Partial<LigneRetour>) =>
+    setLignes((prev) => ({ ...prev, [ligneId]: { ...prev[ligneId], ...patch } }));
 
   const resetForm = () => {
     setShowForm(false);
@@ -233,19 +326,40 @@ export default function Retours() {
     setFacture(null);
     setLignes({});
     setNotes('');
+    setBoutiqueChoisie(null);
   };
 
+  // Les lignes de produit de la facture : une ligne sans produit ne se rend pas.
+  const lignesRendables = useMemo(() => (facture?.lignes || []).filter((l) => l.produit_id != null), [facture]);
+
+  // Un produit vendu sur plusieurs lignes : chaque ligne porte son numéro sur
+  // la facture, pour que le vendeur sache laquelle il rend.
+  const numeroDeLigne = useMemo(() => {
+    const parProduit = new Map<number, number>();
+    lignesRendables.forEach((l) => parProduit.set(l.produit_id, (parProduit.get(l.produit_id) ?? 0) + 1));
+    const numeros = new Map<number, number>();
+    (facture?.lignes || []).forEach((l, i) => {
+      if (l.produit_id != null && (parProduit.get(l.produit_id) ?? 0) > 1) numeros.set(l.id, i + 1);
+    });
+    return numeros;
+  }, [facture, lignesRendables]);
+
   const selectedLignes = useMemo(
-    () => (facture?.lignes || []).filter((l) => lignes[l.produit_id]?.selected),
-    [facture, lignes]
+    () => lignesRendables.filter((l) => lignes[l.id]?.selected && resteARendre(l) > 0),
+    [lignesRendables, lignes]
   );
 
+  // Lot 03-B : un retour rembourse le prix payé — le montant de la ligne, remise
+  // comprise, au prorata des unités, au franc. Lot 05-A/2 : par arrondi
+  // cumulé sur ce que la ligne a déjà rendu, comme le serveur (`partRendue`).
   const totalRetour = useMemo(
     () =>
-      selectedLignes.reduce(
-        (sum, l) => sum + (lignes[l.produit_id]?.quantite || 0) * (toNumber(l.prix_unitaire) ?? 0),
-        0
-      ),
+      selectedLignes.reduce((sum, l) => {
+        const vendues = toNumber(l.quantite) ?? 0;
+        const deja = l.quantite_rendue ?? 0;
+        const rendues = lignes[l.id]?.quantite || 0;
+        return sum + partRendue(montantVendu(l), vendues, deja + rendues) - partRendue(montantVendu(l), vendues, deja);
+      }, 0),
     [selectedLignes, lignes]
   );
 
@@ -259,16 +373,28 @@ export default function Retours() {
       return;
     }
 
-    const payload: { facture_id: number; produit_id: number; quantite: number; raison: string }[] = [];
+    const payload: {
+      facture_id: number;
+      document_ligne_id: number;
+      produit_id: number;
+      quantite: number;
+      raison: string;
+      etat: EtatArticle;
+    }[] = [];
     for (const l of selectedLignes) {
-      const state = lignes[l.produit_id];
+      const state = lignes[l.id];
       const quantite = Number(state.quantite);
       if (!Number.isInteger(quantite) || quantite < 1) {
         toast.error(`Saisissez une quantité d’au moins 1 pour « ${l.produit_nom} ».`);
         return;
       }
-      if (quantite > Number(l.quantite)) {
-        toast.error(`« ${l.produit_nom} » : ${l.quantite} au plus, la quantité facturée.`);
+      const reste = resteARendre(l);
+      if (quantite > reste) {
+        toast.error(
+          l.quantite_rendue
+            ? `« ${l.produit_nom} » : ${reste} au plus (facturé ${l.quantite}, déjà rendu ${l.quantite_rendue}).`
+            : `« ${l.produit_nom} » : ${reste} au plus, la quantité facturée.`
+        );
         return;
       }
       const raison = state.raison === 'Autre' ? state.raisonLibre.trim() : state.raison;
@@ -276,7 +402,14 @@ export default function Retours() {
         toast.error(`Précisez le motif du retour de « ${l.produit_nom} ».`);
         return;
       }
-      payload.push({ facture_id: facture.id, produit_id: l.produit_id, quantite, raison });
+      payload.push({
+        facture_id: facture.id,
+        document_ligne_id: l.id,
+        produit_id: l.produit_id,
+        quantite,
+        raison,
+        etat: state.etat,
+      });
     }
 
     // `factures.tiers_id` est la colonne réelle ; `client_id` n'est qu'un alias
@@ -293,10 +426,14 @@ export default function Retours() {
         client_id: clientId,
         lignes: payload,
         notes: notes.trim() || undefined,
+        location_id: boutiqueRetour ?? undefined,
       })) as { numero_retour?: string; data?: { numero_retour?: string } } | null;
       const numero = result?.data?.numero_retour ?? result?.numero_retour ?? '';
+      const lieu = plusieursBoutiques ? nomBoutique(boutiqueRetour) : undefined;
       toast.success(
-        `${numero ? `Retour ${numero}` : 'Retour'} enregistré : le stock sera réintégré à l’approbation.`
+        lieu
+          ? `${numero ? `Retour ${numero}` : 'Retour'} enregistré à ${lieu} : le stock y sera réintégré à l’approbation.`
+          : `${numero ? `Retour ${numero}` : 'Retour'} enregistré : le stock sera réintégré à l’approbation.`
       );
       resetForm();
       reloadAll();
@@ -326,14 +463,14 @@ export default function Retours() {
     const montant = formatCurrency(retour.total_remboursement);
     const ok = await confirm({
       title: `Créer l’avoir du retour ${retour.numero_retour} ?`,
-      description: `Un avoir de ${montant} sera créé pour ${retour.client_nom || 'le client'}. Vous pourrez ensuite l’imputer sur une facture ou le rembourser.`,
+      description: `Un avoir de ${montant} sera créé pour ${retour.client_nom || 'le client'}. Il se déduit d’abord de ce que doit encore la facture du retour ; le reste pourra être remboursé, dans la limite de ce que le client a payé, ou déduit d’une autre facture.`,
       confirmLabel: `Créer l’avoir de ${montant}`,
     });
     if (!ok) return;
     setBusyId(retour.id);
     try {
       const result = await creditNoteService.createFromRetour(retour.id);
-      toast.success(`Avoir ${result.numero_avoir} créé pour le retour ${retour.numero_retour}`);
+      toast.success(result.message || `Avoir ${result.numero_avoir} créé pour le retour ${retour.numero_retour}`);
       setDetail(null);
       if (result.avoir_id && canOpen(`/avoirs/${result.avoir_id}`)) {
         navigate(`/avoirs/${result.avoir_id}`);
@@ -348,10 +485,10 @@ export default function Retours() {
     }
   };
 
-  const approuver = async (retour: Retour) => {
+  const approuver = async (retour: Retour & { lignes?: RetourLigne[] }) => {
     const ok = await confirm({
       title: `Approuver le retour ${retour.numero_retour} ?`,
-      description: `Les produits du retour ${retour.numero_retour} seront remis en stock. Pour créditer ou rembourser le client (${formatCurrency(retour.total_remboursement)}), créez ensuite son avoir.`,
+      description: `${rangementALApprobation(retour)} Pour créditer ou rembourser le client (${formatCurrency(retour.total_remboursement)}), créez ensuite son avoir.`,
       confirmLabel: 'Approuver et remettre en stock',
     });
     if (!ok) return;
@@ -548,6 +685,17 @@ export default function Retours() {
     </DataCard>
   ));
 
+  // Lot 05-C : une ligne rentrée ailleurs que la boutique du retour (retour
+  // d'avant le lot, ou boutique désactivée depuis) dit où elle est rentrée.
+  // Un article défectueux rentre dans le « Défectueux » de la boutique : sa
+  // colonne « État » le dit déjà (lot 05-C/2).
+  const lignesAilleurs =
+    !!detail &&
+    detail.lignes.some(
+      (l) => l.etat !== 'defectueux' && l.emplacement_nom && l.emplacement_nom !== detail.boutique_nom
+    );
+  const avecDefectueux = !!detail && detail.lignes.some((l) => l.etat === 'defectueux');
+
   const statsLoading = !stats && !statsError;
   const enAttente = toNumber(stats?.en_attente) ?? 0;
   const montantEnAttente = toNumber(stats?.montant_en_attente);
@@ -686,28 +834,52 @@ export default function Retours() {
                 <p className="rounded-md border bg-muted/40 p-3 text-sm">
                   Client : <span className="font-medium">{facture.client_nom}</span> · Facture{' '}
                   <DocumentCode>{facture.numero_facture}</DocumentCode> du {formatDate(facture.date_facture)}
+                  {plusieursBoutiques && nomBoutique(facture.location_id) && (
+                    <>, vendue à {nomBoutique(facture.location_id)}</>
+                  )}
                 </p>
 
-                {(facture.lignes || []).length === 0 ? (
+                <SalesLocationField
+                  id="retour-boutique"
+                  label="Boutique du retour"
+                  hint="L’article y rentre en stock à l’approbation ; un remboursement en espèces sort de son tiroir"
+                  emptyMessage="Aucune boutique active pour recevoir ce retour : activez un magasin dans « Emplacements »."
+                  locations={boutiques.locations}
+                  state={boutiques.state}
+                  error={boutiques.error}
+                  onRetry={() => void boutiques.reload()}
+                  value={boutiqueRetour}
+                  onChange={setBoutiqueChoisie}
+                />
+
+                {lignesRendables.length === 0 ? (
                   <p className="text-sm text-muted-foreground">Cette facture ne comporte aucun produit retournable</p>
                 ) : (
                   <fieldset className="space-y-2">
                     <legend className="mb-2 text-sm font-medium">Produits rapportés</legend>
                     <ul className="space-y-2">
-                      {(facture.lignes || []).map((l) => {
-                        const state = lignes[l.produit_id];
+                      {lignesRendables.map((l) => {
+                        const state = lignes[l.id];
                         if (!state) return null;
-                        const checkboxId = `retour-ligne-${l.produit_id}`;
+                        const checkboxId = `retour-ligne-${l.id}`;
+                        const deja = l.quantite_rendue ?? 0;
+                        const reste = resteARendre(l);
+                        const vendu = montantVendu(l);
+                        const numero = numeroDeLigne.get(l.id);
                         return (
-                          <li key={l.produit_id} className="rounded-md border p-3">
+                          <li key={l.id} className="rounded-md border p-3">
                             <div className="flex items-start gap-3">
                               <Checkbox
                                 id={checkboxId}
-                                checked={state.selected}
-                                onChange={(e) => setLigne(l.produit_id, { selected: e.target.checked })}
+                                checked={state.selected && reste > 0}
+                                disabled={reste <= 0}
+                                onChange={(e) => setLigne(l.id, { selected: e.target.checked })}
                                 className="mt-0.5"
                               />
-                              <label htmlFor={checkboxId} className="min-w-0 flex-1 cursor-pointer text-sm">
+                              <label
+                                htmlFor={checkboxId}
+                                className={cn('min-w-0 flex-1 text-sm', reste > 0 && 'cursor-pointer')}
+                              >
                                 <span className="font-medium">{l.produit_nom}</span>
                                 <span className="block text-xs text-muted-foreground">
                                   {l.produit_reference && (
@@ -715,11 +887,19 @@ export default function Retours() {
                                       <DocumentCode>{l.produit_reference}</DocumentCode> ·{' '}
                                     </>
                                   )}
-                                  facturé : {formatNumber(l.quantite)} · <Money value={l.prix_unitaire} /> l’unité
+                                  {numero !== undefined && <>ligne {numero} · </>}
+                                  facturé : {formatNumber(l.quantite)} pour <Money value={vendu} />
+                                  {vendu !== (toNumber(l.total_ligne) ?? 0) && <> après remise sur le total</>}
+                                  {deja > 0 && <> · déjà rendu : {formatNumber(deja)}</>}
                                 </span>
+                                {reste <= 0 && (
+                                  <span className="block text-xs text-muted-foreground">
+                                    Tout est déjà rendu : plus rien à retourner sur cette ligne
+                                  </span>
+                                )}
                               </label>
                             </div>
-                            {state.selected && (
+                            {state.selected && reste > 0 && (
                               <div className="mt-3 grid gap-3 sm:grid-cols-[8rem_1fr] sm:ps-7">
                                 <div className="space-y-1">
                                   <Label htmlFor={`${checkboxId}-qte`} className="text-xs">
@@ -730,10 +910,10 @@ export default function Retours() {
                                     type="number"
                                     inputMode="numeric"
                                     min={1}
-                                    max={Number(l.quantite)}
+                                    max={reste}
                                     value={state.quantite}
                                     onChange={(e) =>
-                                      setLigne(l.produit_id, {
+                                      setLigne(l.id, {
                                         quantite: Math.max(1, parseInt(e.target.value, 10) || 1),
                                       })
                                     }
@@ -743,7 +923,10 @@ export default function Retours() {
                                   <Label htmlFor={`${checkboxId}-motif`} className="text-xs">
                                     Motif
                                   </Label>
-                                  <Select value={state.raison} onValueChange={(v) => setLigne(l.produit_id, { raison: v })}>
+                                  <Select
+                                    value={state.raison}
+                                    onValueChange={(v) => setLigne(l.id, { raison: v, etat: etatDuMotif(v) })}
+                                  >
                                     <SelectTrigger id={`${checkboxId}-motif`}>
                                       <SelectValue />
                                     </SelectTrigger>
@@ -758,12 +941,34 @@ export default function Retours() {
                                   {state.raison === 'Autre' && (
                                     <Input
                                       value={state.raisonLibre}
-                                      onChange={(e) => setLigne(l.produit_id, { raisonLibre: e.target.value })}
+                                      onChange={(e) => setLigne(l.id, { raisonLibre: e.target.value })}
                                       placeholder="Ex. : écran rayé à la livraison"
                                       className="mt-1.5"
                                       aria-label={`Motif détaillé du retour de ${l.produit_nom}`}
                                     />
                                   )}
+                                </div>
+                                <div className="space-y-1.5 sm:col-span-2">
+                                  {/* Même taille que les autres libellés de la ligne ; le groupe garde son nom pour les lecteurs d'écran. */}
+                                  <p className="text-xs font-medium leading-none" aria-hidden="true">
+                                    État de l’article
+                                  </p>
+                                  <ChoiceGroup
+                                    label={`État de l’article ${l.produit_nom ?? ''}`.trim()}
+                                    hideLabel
+                                    value={state.etat}
+                                    onValueChange={(v) => setLigne(l.id, { etat: v })}
+                                    options={ETATS_ARTICLE}
+                                    size="sm"
+                                    aria-describedby={`${checkboxId}-etat-aide`}
+                                  />
+                                  <p id={`${checkboxId}-etat-aide`} className="text-xs text-muted-foreground">
+                                    {state.etat === 'defectueux'
+                                      ? `Rangé à l’approbation dans « Défectueux${
+                                          nomBoutique(boutiqueRetour) ? ` · ${nomBoutique(boutiqueRetour)}` : ''
+                                        } », hors de la vente`
+                                      : 'Remis en rayon à l’approbation'}
+                                  </p>
                                 </div>
                               </div>
                             )}
@@ -816,6 +1021,7 @@ export default function Retours() {
             <DialogTitle>Retour {detail?.numero_retour}</DialogTitle>
             <DialogDescription>
               {detail?.client_nom || '—'} · {detail && formatDate(detail.created_at)}
+              {detail?.boutique_nom && <> · rapporté à {detail.boutique_nom}</>}
             </DialogDescription>
           </DialogHeader>
 
@@ -849,6 +1055,8 @@ export default function Retours() {
                         <TableHead numeric>Qté</TableHead>
                         <TableHead numeric>Montant</TableHead>
                         <TableHead>Motif</TableHead>
+                        {avecDefectueux && <TableHead>État</TableHead>}
+                        {lignesAilleurs && <TableHead>Rentré à</TableHead>}
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -870,6 +1078,12 @@ export default function Retours() {
                             <Money value={l.total_ligne} />
                           </TableCell>
                           <TableCell>{l.raison || '—'}</TableCell>
+                          {avecDefectueux && (
+                            <TableCell className="whitespace-nowrap">
+                              {l.etat === 'defectueux' ? 'Défectueux' : 'Bon état'}
+                            </TableCell>
+                          )}
+                          {lignesAilleurs && <TableCell>{l.emplacement_nom || '—'}</TableCell>}
                         </TableRow>
                       ))}
                     </TableBody>

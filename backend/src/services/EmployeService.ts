@@ -1,6 +1,6 @@
 import pool from '../db/connection';
 import { BaseService } from './BaseService';
-import { logAudit } from '../middleware/audit';
+import { AuditService } from './AuditService';
 import { logger } from '../utils/logger';
 import { businessError } from '../utils/errors';
 
@@ -151,13 +151,13 @@ export class EmployeService extends BaseService<EmployeRecord> {
 
       await client.query('COMMIT');
 
-      await logAudit({
-        utilisateur_id: utilisateur_id || (req?.user?.id),
+      await AuditService.noter({
+        userId: utilisateur_id || (req?.user?.id),
         action: 'create',
-        table_name: 'employes',
-        record_id: rows[0].id,
+        table: 'employes',
+        recordId: rows[0].id,
         req,
-        new_values: { matricule, nom_complet },
+        apres: { matricule, nom_complet },
       });
 
       logger.info({ employeId: rows[0].id, matricule }, 'Employee created');
@@ -222,13 +222,13 @@ export class EmployeService extends BaseService<EmployeRecord> {
 
       await client.query('COMMIT');
 
-      await logAudit({
-        utilisateur_id: req?.user?.id,
+      await AuditService.noter({
+        userId: req?.user?.id,
         action: 'update',
-        table_name: 'employes',
-        record_id: id,
+        table: 'employes',
+        recordId: id,
         req,
-        new_values: { ...input },
+        apres: { ...input },
       });
 
       logger.info({ employeId: id }, 'Employee updated');
@@ -332,13 +332,13 @@ export class EmployeService extends BaseService<EmployeRecord> {
 
       await client.query('COMMIT');
 
-      await logAudit({
-        utilisateur_id: userId,
+      await AuditService.noter({
+        userId: userId,
         action: 'create',
-        table_name: 'shifts_employes',
-        record_id: employe_id,
+        table: 'shifts_employes',
+        recordId: employe_id,
         req,
-        new_values: { date_shift, employe_id },
+        apres: { date_shift, employe_id },
       });
 
       logger.info({ employe_id, date_shift }, 'Shift recorded');

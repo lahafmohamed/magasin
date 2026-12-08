@@ -8,6 +8,7 @@ import {
   updateCrmTacheStatutSchema,
 } from '../validation/schemas';
 import { crmService } from '../services/CrmService';
+import { respondWithError } from '../utils/errors';
 
 const router = Router();
 router.use(authenticate);
@@ -50,8 +51,7 @@ router.post('/interactions', canWrite, validateBody(createCrmInteractionSchema),
     });
     res.status(201).json({ success: true, data: interaction });
   } catch (error) {
-    console.error('POST /api/crm/interactions error:', error);
-    res.status(500).json({ success: false, error: 'Erreur serveur' });
+    respondWithError(res, error, 'POST /api/crm/interactions', 'Erreur serveur');
   }
 });
 
@@ -105,8 +105,7 @@ router.post('/taches', canWrite, validateBody(createCrmTacheSchema), async (req:
     });
     res.status(201).json({ success: true, data: tache });
   } catch (error) {
-    console.error('POST /api/crm/taches error:', error);
-    res.status(500).json({ success: false, error: 'Erreur serveur' });
+    respondWithError(res, error, 'POST /api/crm/taches', 'Erreur serveur');
   }
 });
 

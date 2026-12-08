@@ -7,7 +7,7 @@ import { pdfService } from '../services/PDFService';
 import { SupplierAllocationService } from '../services/SupplierAllocationService';
 import { businessStatusOf, respondWithError } from '../utils/errors';
 import { AuthRequest } from '../middleware/auth';
-import { logAudit } from '../middleware/audit';
+import { AuditService } from '../services/AuditService';
 
 /** Roles that may create contacts, but only clients without credit terms (D4). */
 const CLIENT_ONLY_CREATOR_ROLES = ['caissier', 'magasin_staff'];
@@ -16,7 +16,7 @@ export class TiersController {
 
   static async getAll(req: Request, res: Response): Promise<void> {
     try {
-      const { search, role, page, limit, sort, order, statut_solde } = req.query;
+      const { search, role, page, limit, sort, order, statut_solde, archives } = req.query;
       const result = await tiersService.getAll({
         search: search as string,
         role: role as any,
@@ -25,6 +25,7 @@ export class TiersController {
         sort: sort as string,
         order: (order as string)?.toUpperCase() === 'DESC' ? 'DESC' : 'ASC',
         statut_solde: statut_solde as any,
+        archives: archives === 'true',
       });
       res.json({ success: true, ...result });
     } catch (err: any) {
@@ -68,7 +69,8 @@ export class TiersController {
           return;
         }
         const delai = typeof input.delai_paiement === 'string' ? input.delai_paiement.trim() : '';
-        if (Number(input.credit_max ?? 0) > 0 || (delai !== '' && delai !== 'immediat')) {
+        // Lot 06-A : « sans limite » (null) est un crédit, réservé au gérant.
+        if (input.credit_max === null || Number(input.credit_max ?? 0) > 0 || (delai !== '' && delai !== 'immediat')) {
           res.status(403).json({
             success: false,
             error: 'Le plafond de crédit et le délai de paiement d’un client sont fixés par le gérant.',
@@ -80,13 +82,13 @@ export class TiersController {
 
       const tiers = await tiersService.create(input);
 
-      await logAudit({
-        utilisateur_id: user?.id ?? null,
+      await AuditService.noter({
+        userId: user?.id ?? null,
         action: 'create',
-        table_name: 'tiers',
-        record_id: tiers.id,
+        table: 'tiers',
+        recordId: tiers.id,
         req,
-        new_values: {
+        apres: {
           raison_sociale: tiers.raison_sociale,
           est_client: tiers.est_client,
           est_fournisseur: tiers.est_fournisseur,
@@ -120,7 +122,7 @@ export class TiersController {
   static async update(req: Request, res: Response): Promise<void> {
     try {
       const id = parseInt(req.params.id);
-      const tiers = await tiersService.update(id, req.body);
+      const tiers = await tiersService.update(id, req.body, { userId: (req as AuthRequest).user?.id ?? null, req });
       if (!tiers) { res.status(404).json({ success: false, error: 'Contact introuvable' }); return; }
       res.json({ success: true, data: tiers });
     } catch (err: any) {
@@ -131,12 +133,34 @@ export class TiersController {
   static async delete(req: Request, res: Response): Promise<void> {
     try {
       const id = parseInt(req.params.id);
-      const ok = await tiersService.softDelete(id);
+      const ok = await tiersService.supprimer(id, { userId: (req as AuthRequest).user?.id ?? null, req });
       if (!ok) { res.status(404).json({ success: false, error: 'Contact introuvable' }); return; }
       res.json({ success: true, message: 'Contact supprimé' });
     } catch (err: any) {
-      console.error('TiersController:', err);
-      res.status(500).json({ success: false, error: 'Erreur serveur' });
+      respondWithError(res, err, 'TiersController.delete', 'Erreur serveur');
+    }
+  }
+
+  /** Lot 19-A : POST /tiers/:id/archiver et /tiers/:id/reactiver. */
+  static async archiver(req: Request, res: Response): Promise<void> {
+    try {
+      const id = parseInt(req.params.id);
+      const tiers = await tiersService.archiver(id, { userId: (req as AuthRequest).user?.id ?? null, req });
+      if (!tiers) { res.status(404).json({ success: false, error: 'Contact introuvable' }); return; }
+      res.json({ success: true, data: tiers, message: 'Contact archivé' });
+    } catch (err: any) {
+      respondWithError(res, err, 'TiersController.archiver', 'Erreur serveur');
+    }
+  }
+
+  static async reactiver(req: Request, res: Response): Promise<void> {
+    try {
+      const id = parseInt(req.params.id);
+      const tiers = await tiersService.reactiver(id, { userId: (req as AuthRequest).user?.id ?? null, req });
+      if (!tiers) { res.status(404).json({ success: false, error: 'Contact introuvable' }); return; }
+      res.json({ success: true, data: tiers, message: 'Contact réactivé' });
+    } catch (err: any) {
+      respondWithError(res, err, 'TiersController.reactiver', 'Erreur serveur');
     }
   }
 
@@ -188,12 +212,7 @@ export class TiersController {
       res.setHeader('Content-Disposition', `attachment; filename="releve-client-${id}.pdf"`);
       res.send(buffer);
     } catch (err: any) {
-      if (err.statusCode) {
-        res.status(err.statusCode).json({ success: false, error: err.message });
-        return;
-      }
-      console.error('TiersController.getRelevePDF:', err);
-      res.status(500).json({ success: false, error: 'Erreur serveur' });
+      respondWithError(res, err, 'TiersController.getRelevePDF', 'Erreur serveur');
     }
   }
 
@@ -201,15 +220,15 @@ export class TiersController {
     try {
       const id = parseInt(req.params.id);
       const { role } = req.body;
+      const acteur = { userId: (req as AuthRequest).user?.id ?? null, req };
       let tiers;
-      if (role === 'client') tiers = await tiersService.promouvoirEnClient(id);
-      else if (role === 'fournisseur') tiers = await tiersService.promouvoirEnFournisseur(id);
+      if (role === 'client') tiers = await tiersService.promouvoirEnClient(id, acteur);
+      else if (role === 'fournisseur') tiers = await tiersService.promouvoirEnFournisseur(id, acteur);
       else { res.status(422).json({ success: false, error: 'Rôle invalide : choisissez client ou fournisseur.' }); return; }
       if (!tiers) { res.status(404).json({ success: false, error: 'Contact introuvable' }); return; }
       res.json({ success: true, data: tiers });
     } catch (err: any) {
-      console.error('TiersController:', err);
-      res.status(500).json({ success: false, error: 'Erreur serveur' });
+      respondWithError(res, err, 'TiersController.promouvoir', 'Erreur serveur');
     }
   }
 
@@ -284,7 +303,9 @@ export class TiersController {
       });
       res.status(201).json({ success: true, data: result });
     } catch (err: any) {
-      const status = err.message?.includes('période') || err.message?.includes('rôle') || err.message?.includes('supérieur') ? 422 : 500;
+      // Lot 04-A : refus métier (contact, rôles, rien à compenser, montant) en
+      // 404 / 422 avec leur message ; une période close garde son 422.
+      const status = businessStatusOf(err) ?? (err.message?.includes('période') ? 422 : 500);
       if (status === 500) {
         console.error('TiersController.createCompensation:', err);
         res.status(500).json({ success: false, error: 'Erreur serveur' });

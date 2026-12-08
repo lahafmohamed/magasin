@@ -1,23 +1,45 @@
 import pool from '../db/connection';
-import { logAudit } from '../middleware/audit';
+import { AuditService } from './AuditService';
 import { logger } from '../utils/logger';
 import { checkPeriodIsOpen } from './PeriodService';
-import { costedStockIn } from './StockCostingService';
+import { costedStockIn, declarerActeur } from './StockCostingService';
 import { businessError } from '../utils/errors';
+import { roundMoney } from './PricingService';
+import { exigerCreditPossible, refuserFactureAnnulee, verrouillerFacturesDuRetour } from './CreditFacture';
+import { lignesVendues, partRendue, type LigneVendue } from './RetourParLigne';
+import { formatMontantFcfa } from '../utils/money';
+import { acteurDe, boutiquesDeVente, refusHorsBoutique, type BoutiqueVente } from './StockMagasinService';
 
 export interface ReturnLigneInput {
   facture_id: number;
-  produit_id: number;
+  /** Sans `document_ligne_id`, les lignes de ce produit se rendent dans l'ordre. */
+  produit_id?: number;
+  /** Lot 05-A/2 : la ligne de facture rendue (prix, quantité et coût de cette ligne). */
+  document_ligne_id?: number;
   quantite: number;
   raison: string;
   notes?: string;
+  /**
+   * Lot 05-C/2 : `revendable` (défaut) rentre en rayon dans la boutique du
+   * retour ; `defectueux` rentre dans son emplacement « Défectueux », hors de
+   * la vente.
+   */
+  etat?: EtatArticleRendu;
 }
+
+export type EtatArticleRendu = 'revendable' | 'defectueux';
 
 export interface CreateReturnInput {
   tiers_id: number;
   client_id?: number;
   lignes: ReturnLigneInput[];
   notes?: string;
+  /**
+   * Lot 05-C/1 : la boutique où le client rapporte l'article — l'article y
+   * rentre, le remboursement sort de son tiroir. Sans choix : la boutique par
+   * défaut de l'utilisateur, sinon celle de la vente, sinon sa première.
+   */
+  location_id?: number;
   cree_par?: number;
   req?: any;
 }
@@ -54,72 +76,138 @@ export class ReturnService {
         throw businessError(400, 'Le retour doit contenir au moins un produit');
       }
 
-      // Verify invoice and quantities
-      for (const ligne of lignes) {
-        // Check invoice exists and belongs to client
-        const { rows: factureRows } = await client.query(
-          'SELECT id, statut FROM factures WHERE id = $1 AND tiers_id = $2 AND deleted_at IS NULL',
-          [ligne.facture_id, client_id]
-        );
+      // Lot 05-A/1 : un retour porte sur une seule facture. Son avoir a alors
+      // toujours sa facture d'origine, et le plafond « jamais plus que la
+      // vente » se contrôle sur elle (un ancien retour à plusieurs factures
+      // donnait un avoir sans facture, hors de tout plafond).
+      const factureIds = [...new Set(lignes.map((l) => Number(l.facture_id)))];
+      if (factureIds.length > 1) {
+        throw businessError(422, 'Un retour porte sur une seule facture : faites un retour par facture.', 'RETOUR_UNE_FACTURE');
+      }
 
-        if (factureRows.length === 0) {
-          throw businessError(404, `Facture ${ligne.facture_id} non trouvée ou n'appartient pas à ce client`);
+      // La facture est verrouillée avant de compter ce qui reste à rendre
+      // (D10 : trois envois simultanés pour une basket vendue en acceptaient
+      // deux). Facture d'abord, puis retour, puis avoir : le même ordre partout.
+      const { rows: factureRows } = await client.query(
+        `SELECT id, numero_facture, statut, location_id FROM factures
+          WHERE id = $1 AND tiers_id = $2 AND deleted_at IS NULL
+            FOR UPDATE`,
+        [factureIds[0], client_id]
+      );
+      if (factureRows.length === 0) {
+        throw businessError(404, `Facture ${factureIds[0]} non trouvée ou n'appartient pas à ce client`);
+      }
+      // D2 : une facture annulée a déjà rendu ses articles au stock.
+      refuserFactureAnnulee(factureRows[0], 'retour');
+
+      const boutique = await this.boutiqueDuRetour(
+        client,
+        input.location_id,
+        cree_par,
+        factureRows[0].location_id == null ? null : Number(factureRows[0].location_id)
+      );
+
+      // Lot 05-A/2 : chaque ligne de retour rend une ligne vendue. Le rendu de
+      // chaque ligne vient de `retours_par_ligne()` (seule définition, retours
+      // en attente compris), sous le verrou de la facture posé plus haut.
+      const vendues = await lignesVendues(client, factureIds[0]);
+      const numeroFacture: string = factureRows[0].numero_facture;
+      const rendu = new Map(vendues.map((v) => [v.ligne_id, v.rendu]));
+      const nomProduit = async (produitId: number) => {
+        const { rows: nomRows } = await client.query('SELECT nom FROM produits WHERE id = $1', [produitId]);
+        return nomRows[0]?.nom ?? `n° ${produitId}`;
+      };
+
+      // Montant rendu (lot 03-B) : le prix payé de la ligne, remise comprise, au
+      // franc, par arrondi cumulé sur les unités déjà rendues de cette ligne —
+      // rendre 1 puis 1 puis 1 article d'une ligne de 7 004 F donne 2 335 +
+      // 2 334 + 2 335, jamais un franc de plus que ce qui a été payé.
+      const aEcrire: Array<{ source: ReturnLigneInput; vendue: LigneVendue; quantite: number; prixUnitaire: number; total: number }> = [];
+      const rendre = (source: ReturnLigneInput, vendue: LigneVendue, quantite: number) => {
+        const avant = rendu.get(vendue.ligne_id) ?? 0;
+        rendu.set(vendue.ligne_id, avant + quantite);
+        aEcrire.push({
+          source,
+          vendue,
+          quantite,
+          prixUnitaire: vendue.quantite > 0 ? roundMoney(vendue.montant_vendu / vendue.quantite) : 0,
+          total:
+            partRendue(vendue.montant_vendu, vendue.quantite, avant + quantite) -
+            partRendue(vendue.montant_vendu, vendue.quantite, avant),
+        });
+      };
+
+      for (const ligne of lignes) {
+        if (ligne.document_ligne_id != null) {
+          const vendue = vendues.find((v) => v.ligne_id === Number(ligne.document_ligne_id));
+          if (
+            !vendue ||
+            vendue.produit_id == null ||
+            (ligne.produit_id != null && Number(ligne.produit_id) !== vendue.produit_id)
+          ) {
+            throw businessError(
+              422,
+              `Cette ligne n’est pas une ligne de produit de la facture ${numeroFacture}.`,
+              'LIGNE_HORS_FACTURE'
+            );
+          }
+          const deja = rendu.get(vendue.ligne_id) ?? 0;
+          const reste = vendue.quantite - deja;
+          if (ligne.quantite > reste) {
+            // Le produit sur plusieurs lignes : le message dit laquelle.
+            const plusieurs = vendues.filter((v) => v.produit_id === vendue.produit_id).length > 1;
+            throw businessError(
+              400,
+              `Quantité retournée trop élevée pour « ${await nomProduit(vendue.produit_id)} »` +
+                `${plusieurs ? ` (ligne à ${formatMontantFcfa(vendue.prix_unitaire)})` : ''} : ` +
+                `${Math.max(0, reste)} retournable(s) (facturé ${vendue.quantite}, déjà retourné ${deja}).`
+            );
+          }
+          rendre(ligne, vendue, ligne.quantite);
+          continue;
         }
 
-        // Check quantity doesn't exceed what was invoiced
-        const { rows: invoicedRows } = await client.query(
-          "SELECT COALESCE(SUM(quantite), 0) as total_qte FROM document_lignes WHERE document_type = 'facture' AND document_id = $1 AND produit_id = $2",
-          [ligne.facture_id, ligne.produit_id]
-        );
-
-        // Check previously returned quantity
-        const { rows: returnedRows } = await client.query(
-          // facture_id lives on retour_lignes, not retours. Filtering `r.facture_id`
-          // raised "column r.facture_id does not exist" on every single create —
-          // customer returns could never be recorded. The join is inner in effect
-          // (the WHERE requires the parent row), so it is written as one.
-          `SELECT COALESCE(SUM(rl.quantite), 0) as total_retour
-           FROM retour_lignes rl
-           JOIN retours r ON rl.retour_id = r.id
-           WHERE rl.produit_id = $1 AND r.tiers_id = $2 AND rl.facture_id = $3 AND r.statut != 'annule'`,
-          [ligne.produit_id, client_id, ligne.facture_id]
-        );
-
-        const totalInvoiced = parseFloat(invoicedRows[0].total_qte);
-        const totalReturned = parseFloat(returnedRows[0].total_retour);
-        const maxReturnable = totalInvoiced - totalReturned;
-        if (ligne.quantite > maxReturnable) {
-          const { rows: nomRows } = await client.query('SELECT nom FROM produits WHERE id = $1', [ligne.produit_id]);
-          const nom = nomRows[0]?.nom ?? `n° ${ligne.produit_id}`;
-          throw businessError(400,
-            `Quantité retournée trop élevée pour « ${nom} » : ${Math.max(0, maxReturnable)} retournable(s) ` +
-            `(facturé ${totalInvoiced}, déjà retourné ${totalReturned}).`
+        // Sans ligne désignée (appel d'avant le lot) : les lignes du produit,
+        // dans leur ordre, chacune jusqu'à sa quantité — une ligne de retour
+        // par ligne vendue.
+        const duProduit = vendues.filter((v) => v.produit_id != null && v.produit_id === Number(ligne.produit_id));
+        const facture = duProduit.reduce((t, v) => t + v.quantite, 0);
+        const deja = duProduit.reduce((t, v) => t + (rendu.get(v.ligne_id) ?? 0), 0);
+        if (ligne.quantite > facture - deja) {
+          throw businessError(
+            400,
+            `Quantité retournée trop élevée pour « ${await nomProduit(Number(ligne.produit_id))} » : ` +
+              `${Math.max(0, facture - deja)} retournable(s) (facturé ${facture}, déjà retourné ${deja}).`
           );
         }
+        let aRendre = ligne.quantite;
+        for (const vendue of duProduit) {
+          const place = vendue.quantite - (rendu.get(vendue.ligne_id) ?? 0);
+          if (aRendre <= 0) break;
+          if (place <= 0) continue;
+          const quantite = Math.min(place, aRendre);
+          rendre(ligne, vendue, quantite);
+          aRendre -= quantite;
+        }
       }
+
+      // Refund total: the sum of what each line gives back (computed above).
+      const totalRemboursement = aEcrire.reduce((t, m) => t + m.total, 0);
+
+      // D3 : le retour réserve sa part du crédit de la facture dès sa
+      // création ; avoirs déjà faits compris, il ne la dépasse jamais. Refusé
+      // ici, avant que rien ne bouge — approuvé, son avoir serait impossible.
+      await exigerCreditPossible(client, factureIds[0], totalRemboursement, { piece: 'retour' });
 
       // Generate return number from a dedicated sequence (race-safe under concurrency)
       const { rows: seqRows } = await client.query("SELECT nextval('retour_numero_seq') as num");
       const numeroRetour = `RET-${new Date().getFullYear()}-${String(seqRows[0].num).padStart(5, '0')}`;
 
-      // Calculate refund total
-      let totalRemboursement = 0;
-      for (const ligne of lignes) {
-        const { rows: priceRows } = await client.query(
-          "SELECT prix_unitaire FROM document_lignes WHERE document_type = 'facture' AND document_id = $1 AND produit_id = $2 LIMIT 1",
-          [ligne.facture_id, ligne.produit_id]
-        );
-
-        if (priceRows.length > 0) {
-          totalRemboursement += ligne.quantite * priceRows[0].prix_unitaire;
-        }
-      }
-
       // Insert return
       const { rows: returnResult } = await client.query(
-        `INSERT INTO retours (numero_retour, tiers_id, total_remboursement, notes, cree_par, statut)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-        [numeroRetour, client_id, totalRemboursement, notes || null, cree_par || null, 'en_attente']
+        `INSERT INTO retours (numero_retour, tiers_id, total_remboursement, notes, cree_par, statut, location_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+        [numeroRetour, client_id, totalRemboursement, notes || null, cree_par || null, 'en_attente', boutique]
       );
 
       const returnId = returnResult[0].id;
@@ -127,18 +215,23 @@ export class ReturnService {
       // Insert return lines only. Stock is NOT restocked here: a return starts in
       // 'en_attente' and is only restocked once approved (updateStatut -> 'traite').
       // This prevents pending/rejected returns from inflating inventory.
-      for (const ligne of lignes) {
-        const { rows: priceRows } = await client.query(
-          "SELECT prix_unitaire FROM document_lignes WHERE document_type = 'facture' AND document_id = $1 AND produit_id = $2 LIMIT 1",
-          [ligne.facture_id, ligne.produit_id]
-        );
-
-        const prixUnitaire = priceRows.length > 0 ? priceRows[0].prix_unitaire : 0;
-
+      for (const ligne of aEcrire) {
         await client.query(
-          `INSERT INTO retour_lignes (retour_id, facture_id, produit_id, quantite, raison, prix_unitaire, total_ligne, notes)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-          [returnId, ligne.facture_id, ligne.produit_id, ligne.quantite, ligne.raison, prixUnitaire, ligne.quantite * prixUnitaire, ligne.notes || null]
+          `INSERT INTO retour_lignes
+             (retour_id, facture_id, produit_id, quantite, raison, prix_unitaire, total_ligne, notes, document_ligne_id, etat)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            returnId,
+            factureIds[0],
+            ligne.vendue.produit_id,
+            ligne.quantite,
+            ligne.source.raison,
+            ligne.prixUnitaire,
+            ligne.total,
+            ligne.source.notes || null,
+            ligne.vendue.ligne_id,
+            ligne.source.etat ?? 'revendable',
+          ]
         );
       }
 
@@ -146,13 +239,13 @@ export class ReturnService {
 
       // Audit log
       if (cree_par) {
-        await logAudit({
-          utilisateur_id: cree_par,
+        await AuditService.noter({
+          userId: cree_par,
           action: 'create',
-          table_name: 'retours',
-          record_id: returnId,
+          table: 'retours',
+          recordId: returnId,
           req,
-          new_values: { numero_retour: numeroRetour, tiers_id: client_id, total: totalRemboursement },
+          apres: { numero_retour: numeroRetour, tiers_id: client_id, total: totalRemboursement, location_id: boutique },
         });
       }
 
@@ -180,10 +273,20 @@ export class ReturnService {
     const { rows } = await pool.query(
       `SELECT r.*, t.raison_sociale as client_nom,
         u.username as cree_par_username,
-        av.id as avoir_id, av.numero_avoir
+        av.id as avoir_id, av.numero_avoir,
+        sl.nom AS boutique_nom,
+        -- Lot 05-C/2 : l'approbation depuis la liste dit où vont les articles défectueux.
+        rl_etat.articles, rl_etat.articles_defectueux
        FROM retours r
        LEFT JOIN tiers t ON r.tiers_id = t.id
        LEFT JOIN utilisateurs u ON r.cree_par = u.id
+       LEFT JOIN stock_locations sl ON sl.id = r.location_id
+       LEFT JOIN LATERAL (
+         SELECT COALESCE(SUM(rl.quantite), 0)::int AS articles,
+                COALESCE(SUM(rl.quantite) FILTER (WHERE rl.etat = 'defectueux'), 0)::int AS articles_defectueux
+           FROM retour_lignes rl
+          WHERE rl.retour_id = r.id
+       ) rl_etat ON true
        ${ACTIVE_AVOIR_JOIN}
        ${where}
        ORDER BY r.created_at DESC
@@ -214,9 +317,11 @@ export class ReturnService {
   async getById(id: number): Promise<any | null> {
     const { rows: returnRows } = await pool.query(
       `SELECT r.*, t.raison_sociale as client_nom,
-        av.id as avoir_id, av.numero_avoir
+        av.id as avoir_id, av.numero_avoir,
+        sl.nom AS boutique_nom
        FROM retours r
        LEFT JOIN tiers t ON r.tiers_id = t.id
+       LEFT JOIN stock_locations sl ON sl.id = r.location_id
        ${ACTIVE_AVOIR_JOIN}
        WHERE r.id = $1`,
       [id]
@@ -226,11 +331,13 @@ export class ReturnService {
 
     const { rows: lignesRows } = await pool.query(
       `SELECT rl.*, p.nom as produit_nom, p.reference as produit_reference,
-        f.numero_facture
+        f.numero_facture, sl.nom AS emplacement_nom
        FROM retour_lignes rl
        LEFT JOIN produits p ON rl.produit_id = p.id
        LEFT JOIN factures f ON rl.facture_id = f.id
-       WHERE rl.retour_id = $1`,
+       LEFT JOIN stock_locations sl ON sl.id = rl.location_id
+       WHERE rl.retour_id = $1
+       ORDER BY rl.id`,
       [id]
     );
 
@@ -241,8 +348,61 @@ export class ReturnService {
   }
 
   /**
-   * Resolve the stock location to (re)stock for a return line: the original
-   * facture's location, falling back to the principal active location.
+   * Lot 05-C/1 : la boutique du retour. Une boutique demandée doit être une
+   * boutique active où l'utilisateur travaille (422 / 403) ; sans demande :
+   * sa boutique par défaut, sinon celle de la vente s'il y travaille, sinon
+   * sa première boutique.
+   */
+  private async boutiqueDuRetour(
+    client: any,
+    demandee: number | null | undefined,
+    userId: number | null | undefined,
+    boutiqueVente: number | null
+  ): Promise<number> {
+    let boutiques: BoutiqueVente[];
+    if (userId) {
+      boutiques = await boutiquesDeVente(await acteurDe(userId, client), client);
+    } else {
+      const { rows } = await client.query(
+        `SELECT id, code, nom, est_principal, false AS est_defaut FROM stock_locations
+          WHERE actif = true AND location_type = 'magasin'
+          ORDER BY est_principal DESC, id ASC`
+      );
+      boutiques = rows.map((r: BoutiqueVente) => ({ ...r, id: Number(r.id) }));
+    }
+    if (demandee != null) {
+      const id = Number(demandee);
+      if (boutiques.some((b) => b.id === id)) return id;
+      const { rows } = await client.query(
+        `SELECT 1 FROM stock_locations WHERE id = $1 AND actif = true AND location_type = 'magasin'`,
+        [id]
+      );
+      if (rows.length === 0) {
+        throw businessError(
+          422,
+          'Un retour se fait dans une boutique : choisissez la boutique où le client rapporte l’article.',
+          'RETOUR_HORS_BOUTIQUE'
+        );
+      }
+      throw await refusHorsBoutique(id, boutiques, client);
+    }
+    const choisie =
+      boutiques.find((b) => b.est_defaut) ??
+      (boutiqueVente != null ? boutiques.find((b) => b.id === boutiqueVente) : undefined) ??
+      boutiques[0];
+    if (!choisie) {
+      throw businessError(
+        422,
+        'Aucune boutique active ne peut recevoir ce retour : activez une boutique dans « Emplacements ».',
+        'RETOUR_SANS_BOUTIQUE'
+      );
+    }
+    return choisie.id;
+  }
+
+  /**
+   * Emplacement d'un retour d'avant le lot 05-C/1 (sans boutique) : celui de
+   * la facture, sinon l'emplacement principal actif — l'ancienne règle.
    */
   private async resolveReturnLocation(client: any, factureId: number): Promise<number | null> {
     const { rows } = await client.query(
@@ -252,6 +412,29 @@ export class ReturnService {
       [factureId]
     );
     return rows[0]?.location_id || null;
+  }
+
+  /**
+   * Lot 05-C/2 : l'emplacement « Défectueux » de la boutique du retour. Une
+   * boutique en a toujours un (trigger `trg_sync_emplacement_defectueux`) ;
+   * un ancien retour sans boutique qui tomberait sur un dépôt n'en a pas :
+   * refusé plutôt que de remettre l'article en rayon.
+   */
+  private async defectueuxDe(client: any, boutiqueId: number, numeroRetour: string): Promise<number> {
+    const { rows } = await client.query(
+      `SELECT d.id FROM stock_locations d
+        WHERE d.boutique_id = $1 AND d.location_type = 'defectueux'`,
+      [boutiqueId]
+    );
+    if (rows.length === 0) {
+      const { rows: lieu } = await client.query('SELECT nom FROM stock_locations WHERE id = $1', [boutiqueId]);
+      throw businessError(
+        422,
+        `${lieu[0]?.nom ?? 'Cet emplacement'} n’a pas d’emplacement « Défectueux » : l’article défectueux du retour ${numeroRetour} doit rentrer dans une boutique.`,
+        'RETOUR_SANS_DEFECTUEUX'
+      );
+    }
+    return Number(rows[0].id);
   }
 
   /**
@@ -266,12 +449,42 @@ export class ReturnService {
     direction: 1 | -1
   ): Promise<void> {
     const { rows: lignes } = await client.query(
-      'SELECT facture_id, produit_id, quantite FROM retour_lignes WHERE retour_id = $1',
+      `SELECT rl.id, rl.facture_id, rl.produit_id, rl.quantite, rl.document_ligne_id, rl.location_id,
+              rl.etat, r.location_id AS boutique_id
+         FROM retour_lignes rl
+         JOIN retours r ON r.id = rl.retour_id
+        WHERE rl.retour_id = $1
+        ORDER BY rl.id`,
       [retourId]
     );
     for (const ligne of lignes) {
-      const locationId = await this.resolveReturnLocation(client, ligne.facture_id);
+      // Lot 05-C/1 : l'article rentre dans la boutique du retour ; l'annulation
+      // d'un retour approuvé le reprend là où il est rentré.
+      // Lot 05-C/2 : un article défectueux rentre dans le « Défectueux » de
+      // cette boutique, jamais en rayon.
+      let locationId: number | null;
+      if (direction === 1) {
+        const boutique: number | null =
+          ligne.boutique_id ?? (await this.resolveReturnLocation(client, ligne.facture_id));
+        locationId =
+          ligne.etat === 'defectueux' && boutique != null
+            ? await this.defectueuxDe(client, boutique, numeroRetour)
+            : boutique;
+      } else {
+        locationId =
+          ligne.location_id ?? ligne.boutique_id ?? (await this.resolveReturnLocation(client, ligne.facture_id));
+      }
       const qty = direction * ligne.quantite;
+      if (locationId && direction === 1) {
+        const { rows: lieu } = await client.query('SELECT nom, actif FROM stock_locations WHERE id = $1', [locationId]);
+        if (!lieu[0]?.actif) {
+          throw businessError(
+            422,
+            `${lieu[0]?.nom ?? 'L’emplacement du retour'} est désactivé : réactivez-le avant d’approuver le retour ${numeroRetour}.`,
+            'RETOUR_EMPLACEMENT_INACTIF'
+          );
+        }
+      }
       if (locationId) {
         const { rows: stockBefore } = await client.query(
           `SELECT COALESCE(quantite, 0) as quantite FROM stock_par_location
@@ -282,13 +495,24 @@ export class ReturnService {
         if (direction === 1) {
           // Restock at the sale-time unit cost when the facture line recorded
           // it (061), else the location's current cmp (costed stock-in).
-          const { rows: costRows } = await client.query(
-            `SELECT prix_achat_unitaire FROM document_lignes
-             WHERE document_type = 'facture' AND document_id = $1 AND produit_id = $2
-               AND prix_achat_unitaire IS NOT NULL AND prix_achat_unitaire > 0
-             LIMIT 1`,
-            [ligne.facture_id, ligne.produit_id]
-          );
+          // Lot 05-A/2 : le coût de la ligne rendue ; une ligne d'avant le lot,
+          // non rattachée, prend la première ligne du produit (avant : une
+          // ligne au hasard, `LIMIT 1` sans ordre).
+          const { rows: costRows } =
+            ligne.document_ligne_id != null
+              ? await client.query(
+                  `SELECT prix_achat_unitaire FROM document_lignes
+                    WHERE id = $1 AND prix_achat_unitaire IS NOT NULL AND prix_achat_unitaire > 0`,
+                  [ligne.document_ligne_id]
+                )
+              : await client.query(
+                  `SELECT prix_achat_unitaire FROM document_lignes
+                    WHERE document_type = 'facture' AND document_id = $1 AND produit_id = $2
+                      AND prix_achat_unitaire IS NOT NULL AND prix_achat_unitaire > 0
+                    ORDER BY id
+                    LIMIT 1`,
+                  [ligne.facture_id, ligne.produit_id]
+                );
           const saleCost = costRows.length > 0 ? Number(costRows[0].prix_achat_unitaire) : null;
           await costedStockIn(client, {
             produitId: ligne.produit_id,
@@ -322,15 +546,24 @@ export class ReturnService {
             qty,
             stockAvant,
             stockAvant + qty,
-            direction === 1 ? `Retour client — ${numeroRetour}` : `Annulation retour #${retourId}`,
+            direction === 1
+              ? `Retour client — ${numeroRetour}${ligne.etat === 'defectueux' ? ' · défectueux' : ''}`
+              : `Annulation retour #${retourId}`,
             direction === 1 ? numeroRetour : `RET-ANNUL-${retourId}`,
             locationId,
           ]
         );
+        if (direction === 1) {
+          await client.query('UPDATE retour_lignes SET location_id = $2 WHERE id = $1', [ligne.id, locationId]);
+        }
       } else {
-        await client.query(
-          'UPDATE produits SET stock = stock + $1 WHERE id = $2',
-          [qty, ligne.produit_id]
+        // Lot 10-A : le stock est toujours à un emplacement — sans emplacement
+        // (facture sans boutique, aucun emplacement principal actif), refuser
+        // plutôt que remettre un stock qui ne serait nulle part.
+        throw businessError(
+          422,
+          'Aucun emplacement pour remettre ce retour en stock : activez un emplacement principal.',
+          'EMPLACEMENT_REQUIS'
         );
       }
     }
@@ -350,6 +583,11 @@ export class ReturnService {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      await declarerActeur(client, userId);
+
+      // Lot 05-A/1 : approuver remet en stock et ouvre la voie à l'avoir — la
+      // facture est verrouillée d'abord (facture, puis retour, puis avoir).
+      const facturesDuRetour = statut === 'traite' ? await verrouillerFacturesDuRetour(client, id) : [];
 
       const { rows: retRows } = await client.query(
         'SELECT statut, numero_retour FROM retours WHERE id = $1 FOR UPDATE',
@@ -399,6 +637,13 @@ export class ReturnService {
 
       // Approval restocks; the return becomes an accounting/inventory event.
       if (statut === 'traite') {
+        // D2 et D3 sur les données d'avant le lot (un retour créé depuis est
+        // déjà contrôlé) : facture annulée après le retour, ou déjà créditée
+        // au-delà de son total par d'anciens avoirs.
+        for (const f of facturesDuRetour) {
+          refuserFactureAnnulee(f, 'approbation');
+          await exigerCreditPossible(client, f.id, f.part_retour, { exclureRetourId: id, piece: 'retour' });
+        }
         await checkPeriodIsOpen(new Date(), client);
         await this.applyReturnStock(client, id, numeroRetour, 1);
       }
@@ -415,13 +660,13 @@ export class ReturnService {
       );
 
       if ((rowCount ?? 0) > 0 && userId) {
-        await logAudit({
-          utilisateur_id: userId,
+        await AuditService.noter({
+          userId: userId,
           action: 'update',
-          table_name: 'retours',
-          record_id: id,
+          table: 'retours',
+          recordId: id,
           req,
-          new_values: { statut },
+          apres: { statut },
         });
       }
 

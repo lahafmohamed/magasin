@@ -33,8 +33,8 @@ describe('ReturnService (intégration)', () => {
     locationId = loc.id;
 
     const { rows: [tiers] } = await pool.query(
-      `INSERT INTO tiers (code, raison_sociale, est_client, est_fournisseur)
-       VALUES ($1, $2, true, false) RETURNING id`,
+      `INSERT INTO tiers (code, raison_sociale, est_client, est_fournisseur, credit_max)
+       VALUES ($1, $2, true, false, NULL) RETURNING id`,
       [`TRC-${suffix}`.slice(0, 20), `TEST RETOUR CLIENT ${suffix}`]
     );
     tiersId = tiers.id;
@@ -243,8 +243,8 @@ describe('ReturnService (intégration)', () => {
     const { produitId, factureId } = await soldProduct(10, 4);
 
     const { rows: [autre] } = await pool.query(
-      `INSERT INTO tiers (code, raison_sociale, est_client, est_fournisseur)
-       VALUES ($1, $2, true, false) RETURNING id`,
+      `INSERT INTO tiers (code, raison_sociale, est_client, est_fournisseur, credit_max)
+       VALUES ($1, $2, true, false, NULL) RETURNING id`,
       [`TRX-${Date.now() % 1000000}`.slice(0, 20), `TEST AUTRE ${Date.now()}`]
     );
     try {

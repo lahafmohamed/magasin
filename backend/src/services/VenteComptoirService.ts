@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import pool from '../db/connection';
 import { businessError } from '../utils/errors';
 import { logger } from '../utils/logger';
@@ -68,15 +69,24 @@ export class VenteComptoirService {
       throw businessError(422, 'Avec plusieurs modes de paiement, indiquez le montant de chacun.');
     }
 
-    // Vente déjà enregistrée sous cette clé : on la renvoie telle quelle.
-    if (idempotency_key) {
-      const existing = await this.findByIdempotencyKey(idempotency_key);
-      if (existing) return existing;
-    }
+    const empreinte = idempotency_key ? empreinteVente(input) : null;
 
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+
+      // Lot 07-A : la clé est vérifiée DANS la transaction, sous un verrou par
+      // clé. Un renvoi de Chrome arrivé pendant que le premier envoi travaille
+      // attend ici, puis trouve la vente validée et la renvoie, au lieu d'en
+      // créer une seconde (stock retiré deux fois, facture impayée inventée).
+      if (idempotency_key) {
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 7))', [`vente-comptoir:${idempotency_key}`]);
+        const existing = await this.findByIdempotencyKey(idempotency_key, client);
+        if (existing) {
+          await client.query('ROLLBACK');
+          return this.verifierMemePanier(existing, empreinte);
+        }
+      }
 
       const tiersId = input.tiers_id ?? (await this.walkInClientId(client));
 
@@ -136,6 +146,11 @@ export class VenteComptoirService {
           idempotency_key: idempotency_key ? `${idempotency_key}:${i + 1}` : undefined,
           userId,
         });
+        // Un paiement « déjà fait » dans une facture qu'on vient de créer : jamais
+        // une vente à valider (c'était la facture impayée inventée, lot 07-A).
+        if ((result as { idempotent?: boolean }).idempotent) {
+          throw businessError(409, 'Cette vente est déjà en cours d’enregistrement. Patientez puis vérifiez la liste des factures.');
+        }
         afterCommits.push(afterCommit);
         enregistres.push({
           paiement_id: result.direct_paiement_id,
@@ -143,6 +158,13 @@ export class VenteComptoirService {
           montant: montants[i],
         });
       }
+
+      // La clé, l'empreinte du panier et la monnaie vivent sur la facture : un
+      // renvoi rend la vraie monnaie, et l'index unique est le dernier filet.
+      await client.query(
+        `UPDATE factures SET cle_vente = $2, empreinte_vente = $3, especes_recues = $4, monnaie_rendue = $5 WHERE id = $1`,
+        [facture.result.id, idempotency_key ?? null, empreinte, especes_recues ?? null, monnaieRendue]
+      );
 
       await client.query('COMMIT');
 
@@ -166,11 +188,37 @@ export class VenteComptoirService {
         message: describeVente(facture.result.numero_facture, total, enregistres, monnaieRendue),
       };
     } catch (error) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
+      // Filet : deux envois de la même clé validés ensemble malgré le verrou.
+      if (idempotency_key && (error as { code?: string })?.code === '23505') {
+        const existing = await this.findByIdempotencyKey(idempotency_key);
+        if (existing) return this.verifierMemePanier(existing, empreinte);
+      }
       throw error;
     } finally {
       client.release();
     }
+  }
+
+  /** `GET /factures/comptoir/:cle` : la vente enregistrée sous cette clé, ou null. */
+  async findByCle(key: string): Promise<VenteComptoirResult | null> {
+    const trouvee = await this.findByIdempotencyKey(key);
+    if (!trouvee) return null;
+    const { empreinte: _empreinte, ...vente } = trouvee;
+    return vente;
+  }
+
+  /** Même clé : même panier → la vente existante ; autre panier → 409. */
+  private verifierMemePanier(existing: VenteComptoirResult & { empreinte?: string | null }, empreinte: string | null): VenteComptoirResult {
+    const { empreinte: enregistree, ...vente } = existing;
+    if (enregistree && empreinte && enregistree !== empreinte) {
+      throw businessError(
+        409,
+        `Vente ${vente.numero_facture} déjà enregistrée pour ${formatMontantFcfa(vente.total)} avec cette clé, pour un autre panier. Recommencez la vente.`,
+        'VENTE_CLE_AUTRE_PANIER'
+      );
+    }
+    return vente;
   }
 
   private async walkInClientId(client: { query: typeof pool.query }): Promise<number> {
@@ -187,19 +235,29 @@ export class VenteComptoirService {
     return rows[0].id;
   }
 
-  /** Vente déjà enregistrée par cette clé (premier paiement `<clé>:1`). */
-  private async findByIdempotencyKey(key: string): Promise<VenteComptoirResult | null> {
-    const { rows } = await pool.query(
-      `SELECT f.id, f.numero_facture, f.total
+  /**
+   * Vente déjà enregistrée sous cette clé : portée par la facture (lot 07-A),
+   * ou, pour une vente plus ancienne, par son premier paiement `<clé>:1`.
+   */
+  private async findByIdempotencyKey(
+    key: string,
+    db: { query: typeof pool.query } = pool
+  ): Promise<(VenteComptoirResult & { empreinte: string | null }) | null> {
+    const { rows } = await db.query(
+      `SELECT f.id, f.numero_facture, f.total, f.especes_recues, f.monnaie_rendue, f.empreinte_vente
+       FROM factures f
+       WHERE f.cle_vente = $1
+       UNION ALL
+       SELECT f.id, f.numero_facture, f.total, f.especes_recues, f.monnaie_rendue, f.empreinte_vente
        FROM paiements p
        JOIN factures f ON f.id = p.facture_id
-       WHERE p.idempotency_key = $1 AND p.deleted_at IS NULL
+       WHERE p.idempotency_key = $2 AND p.deleted_at IS NULL
        LIMIT 1`,
-      [`${key}:1`]
+      [key, `${key}:1`]
     );
     if (rows.length === 0) return null;
     const facture = rows[0];
-    const { rows: pays } = await pool.query(
+    const { rows: pays } = await db.query(
       `SELECT id, methode_paiement, montant
        FROM paiements
        WHERE facture_id = $1 AND deleted_at IS NULL AND idempotency_key LIKE $2
@@ -212,17 +270,42 @@ export class VenteComptoirService {
       montant: roundMoney(parseFloat(p.montant)),
     }));
     const total = roundMoney(parseFloat(facture.total));
+    const especesRecues = facture.especes_recues === null ? null : roundMoney(parseFloat(facture.especes_recues));
+    const monnaie = facture.monnaie_rendue === null ? 0 : roundMoney(parseFloat(facture.monnaie_rendue));
+    const rendu = monnaie > EPSILON ? ` Monnaie à rendre : ${formatMontantFcfa(monnaie)}.` : '';
     return {
       idempotent: true,
       facture_id: facture.id,
       numero_facture: facture.numero_facture,
       total,
       paiements: enregistres,
-      especes_recues: null,
-      monnaie_rendue: 0,
-      message: `Vente ${facture.numero_facture} déjà enregistrée.`,
+      especes_recues: especesRecues,
+      monnaie_rendue: monnaie,
+      message: `Vente ${facture.numero_facture} déjà enregistrée : ${formatMontantFcfa(total)}.${rendu}`,
+      empreinte: facture.empreinte_vente ?? null,
     };
   }
+}
+
+/**
+ * Empreinte d'un panier (lot 07-A) : client, boutique, lignes triées et
+ * modes de paiement. Deux envois de la même clé avec la même empreinte sont le
+ * même geste ; une autre empreinte est une autre vente. Les espèces reçues
+ * n'en font pas partie : le caissier qui corrige « Espèces reçues » après une
+ * coupure renvoie la même vente, il retrouve celle qui est enregistrée.
+ */
+function empreinteVente(input: VenteComptoirInput): string {
+  const lignes = [...input.lignes]
+    .map((l) => [Number(l.produit_id), Number(l.quantite), roundMoney(Number(l.prix_unitaire ?? 0))])
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+  const paiements = input.paiements.map((p) => [p.methode_paiement, p.montant === undefined ? null : roundMoney(p.montant)]);
+  const contenu = JSON.stringify({
+    t: input.tiers_id ?? null,
+    l: input.location_id ?? null,
+    lignes,
+    paiements,
+  });
+  return createHash('sha256').update(contenu).digest('hex');
 }
 
 /** « Vente FAC-… : 12 500 FCFA payés en espèces. Monnaie à rendre : 2 500 FCFA. » */

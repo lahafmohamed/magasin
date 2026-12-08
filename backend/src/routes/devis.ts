@@ -30,8 +30,9 @@ router.put('/:id', authorize(['admin', 'manager', 'magasin_staff']), validateBod
 // PATCH /api/devis/:id/statut - Update quote status (admin, manager only)
 router.patch('/:id/statut', authorize(['admin', 'manager', 'magasin_staff']), validateBody(updateDevisStatutSchema), DevisController.updateStatut);
 
-// POST /api/devis/:id/convert - Convert quote to invoice (admin, manager only)
-router.post('/:id/convert', authorize(['admin', 'manager', 'magasin_staff']), DevisController.convertToFacture);
+// Lot 03-A : plus de POST /api/devis/:id/convert. Il ne facturait que le
+// dernier bon livré et passait le devis « converti » : les autres bons ne se
+// facturaient plus. Un devis se facture bon par bon (POST /bons-livraison/:id/convert).
 
 // DELETE /api/devis/:id - Delete quote (admin only)
 router.delete('/:id', authorize(['admin']), DevisController.delete);

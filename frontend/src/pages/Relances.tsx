@@ -308,7 +308,8 @@ export default function Relances() {
           <TableHead>Coordonnées</TableHead>
           <TableHead numeric>Impayé depuis</TableHead>
           <TableHead numeric>Total dû</TableHead>
-          <TableHead numeric>Dont plus de 60 jours</TableHead>
+          {/* Lot 04-A : l'âge des factures dues, pas une part du total (net des acomptes et avoirs). */}
+          <TableHead numeric>Plus de 60 jours</TableHead>
           <TableHead>Dernière relance</TableHead>
           <TableHead className="w-[1%]">
             <span className="sr-only">Actions</span>
@@ -318,6 +319,7 @@ export default function Relances() {
       <TableBody>
         {creances.map((c) => {
           const vieux = toNumber(c.plus_60_jours) ?? 0;
+          const deduit = toNumber(c.a_deduire) ?? 0;
           return (
             <TableRow key={c.client_id}>
               <TableCell>{clientLink(c)}</TableCell>
@@ -325,6 +327,12 @@ export default function Relances() {
               <TableCell numeric>{retardLabel(daysSince(c.plus_ancienne_facture))}</TableCell>
               <TableCell numeric className="font-medium">
                 <Money value={c.total_du} />
+                {deduit > 0 && (
+                  // Lot 04-A : le total dû est net de l'avance du client — d'où il vient.
+                  <div className="ms-auto max-w-[15rem] whitespace-normal text-xs font-normal text-muted-foreground">
+                    Factures dues <Money value={c.factures_dues} />, moins <Money value={deduit} /> d’acomptes et d’avoirs
+                  </div>
+                )}
               </TableCell>
               <TableCell numeric>
                 {vieux > 0 ? <Money value={vieux} tone="danger" /> : <span className="text-muted-foreground">—</span>}
@@ -343,6 +351,7 @@ export default function Relances() {
 
   const cards = creances.map((c) => {
     const vieux = toNumber(c.plus_60_jours) ?? 0;
+    const deduit = toNumber(c.a_deduire) ?? 0;
     const tiersHref = canOpen(`/tiers/${c.client_id}`) ? `/tiers/${c.client_id}` : undefined;
     return (
       <DataCard
@@ -354,8 +363,14 @@ export default function Relances() {
         actions={actions(c, 'card')}
       >
         <DataCardRow label="Total dû" value={<Money value={c.total_du} className="font-medium" />} numeric />
+        {deduit > 0 && (
+          <>
+            <DataCardRow label="Factures dues" value={<Money value={c.factures_dues} />} numeric />
+            <DataCardRow label="Acomptes et avoirs à déduire" value={<Money value={deduit} />} numeric />
+          </>
+        )}
         <DataCardRow label="Impayé depuis" value={retardLabel(daysSince(c.plus_ancienne_facture))} numeric />
-        {vieux > 0 && <DataCardRow label="Dont plus de 60 jours" value={<Money value={vieux} tone="danger" />} numeric />}
+        {vieux > 0 && <DataCardRow label="Plus de 60 jours" value={<Money value={vieux} tone="danger" />} numeric />}
         <DataCardRow
           label="Téléphone"
           value={

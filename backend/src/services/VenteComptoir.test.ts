@@ -51,10 +51,9 @@ describe('Vente comptoir (POST /api/factures/comptoir)', () => {
       [`TVC-${suffix}`.slice(0, 20), `Magasin comptoir ${suffix}`]
     );
     locationId = locs[0].id;
-    const { rows: mags } = await pool.query(
-      `INSERT INTO magasins (location_id, code, nom, actif) VALUES ($1, $2, $3, true) RETURNING id`,
-      [locationId, `MVC-${suffix}`.slice(0, 20), `Magasin comptoir ${suffix}`]
-    );
+    // Lot 08-G : la caisse de la boutique est créée par le trigger.
+    const { rows: mags } = await pool.query(`SELECT id FROM magasins WHERE location_id = $1`, [locationId]);
+    expect(mags).toHaveLength(1);
     magasinId = mags[0].id;
 
     produitId = await TestDB.createTestProduct({ reference: `VC-${suffix}`, nom: 'T-shirt comptoir', prix_vente: 2500, stock: 0 });
@@ -188,5 +187,79 @@ describe('Vente comptoir (POST /api/factures/comptoir)', () => {
   it('exige une session ouverte', async () => {
     const res = await request(app).post('/api/factures/comptoir').send({});
     expect(res.status).toBe(401);
+  });
+
+  describe('une vente ne s’enregistre qu’une fois (lot 07-A)', () => {
+    const panier = (key: string, quantite = 1) => ({
+      location_id: locationId,
+      lignes: [{ produit_id: produitId, quantite, prix_unitaire: 2500 }],
+      paiements: [{ methode_paiement: 'espece' }],
+      especes_recues: 5000,
+      idempotency_key: key,
+    });
+    const facturesDeLaCle = async (key: string) =>
+      (await pool.query('SELECT id FROM factures WHERE cle_vente = $1', [key])).rows.length;
+
+    it('trois envois simultanés de la même vente : une facture, un seul retrait de stock, la même réponse', async () => {
+      const key = `vc-07a-${suffix}-simultane`;
+      const avant = await stockMagasin();
+      const reponses = await Promise.all([vendre(panier(key)), vendre(panier(key)), vendre(panier(key))]);
+      for (const r of reponses) expect(r.status, JSON.stringify(r.body)).toBeLessThan(300);
+      const ids = new Set(reponses.map((r) => r.body.data.facture_id));
+      expect(ids.size).toBe(1);
+      factureIds.push(...ids);
+      expect(await facturesDeLaCle(key)).toBe(1);
+      expect(await stockMagasin()).toBe(avant - 1);
+      expect(reponses.filter((r) => r.status === 201)).toHaveLength(1);
+      // Aucune facture du client comptoir laissée impayée par un renvoi.
+      const { rows } = await pool.query(
+        `SELECT count(*)::int AS n FROM factures f JOIN document_lignes dl ON dl.document_type = 'facture' AND dl.document_id = f.id
+          WHERE dl.produit_id = $1 AND f.statut <> 'payee' AND f.statut <> 'annulee'`,
+        [produitId]
+      );
+      expect(rows[0].n).toBe(0);
+    });
+
+    it('le renvoi rend la vraie monnaie, et la clé se lit par GET /factures/comptoir/:cle', async () => {
+      const key = `vc-07a-${suffix}-renvoi`;
+      const premier = await vendre(panier(key));
+      expect(premier.status).toBe(201);
+      factureIds.push(premier.body.data.facture_id);
+      const renvoi = await vendre(panier(key));
+      expect(renvoi.status).toBe(200);
+      expect(renvoi.body.data.idempotent).toBe(true);
+      expect(renvoi.body.data.monnaie_rendue).toBe(2500);
+      expect(renvoi.body.data.especes_recues).toBe(5000);
+      const lu = await request(app).get(`/api/factures/comptoir/${key}`).set(auth());
+      expect(lu.status).toBe(200);
+      expect(lu.body.data.facture_id).toBe(premier.body.data.facture_id);
+      expect(lu.body.data).not.toHaveProperty('empreinte');
+      const absente = await request(app).get(`/api/factures/comptoir/vc-07a-inconnue-${suffix}`).set(auth());
+      expect(absente.status).toBe(404);
+    });
+
+    it('même clé, même panier, autre montant reçu : la vente enregistrée, pas un refus', async () => {
+      const key = `vc-07a-${suffix}-especes`;
+      const premier = await vendre(panier(key));
+      factureIds.push(premier.body.data.facture_id);
+      const renvoi = await vendre({ ...panier(key), especes_recues: 10000 });
+      expect(renvoi.status).toBe(200);
+      expect(renvoi.body.data.facture_id).toBe(premier.body.data.facture_id);
+      // La monnaie rendue reste celle de la vente enregistrée.
+      expect(renvoi.body.data.monnaie_rendue).toBe(2500);
+    });
+
+    it('même clé, autre panier : 409 qui nomme la vente, rien d’écrit', async () => {
+      const key = `vc-07a-${suffix}-autre`;
+      const premier = await vendre(panier(key, 1));
+      factureIds.push(premier.body.data.facture_id);
+      const avant = await stockMagasin();
+      const autre = await vendre(panier(key, 2));
+      expect(autre.status).toBe(409);
+      expect(autre.body.code).toBe('VENTE_CLE_AUTRE_PANIER');
+      expect(autre.body.error).toContain(premier.body.data.numero_facture);
+      expect(await stockMagasin()).toBe(avant);
+      expect(await facturesDeLaCle(key)).toBe(1);
+    });
   });
 });

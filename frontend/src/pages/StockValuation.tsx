@@ -14,7 +14,7 @@ import { StatGrid, StatTile } from '@/components/ui/stat-tile';
 import { DataCard, ResponsiveTable } from '@/components/ui/responsive-table';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { downloadCsv } from '../utils/csv';
-import { formatNumber, formatPercent, toNumber } from '../utils/format';
+import { formatCurrency, formatNumber, formatPercent, toNumber } from '../utils/format';
 import { getErrorMessage } from '@/utils/errors';
 import {
   CHART_PRIMARY,
@@ -60,6 +60,9 @@ interface Valuation {
   valeur_achat: number;
   valeur_vente: number;
   marge_potentielle: number;
+  /** Lot 05-C/2 : articles rangés dans les « Défectueux », hors des chiffres ci-dessus. */
+  unites_defectueux: number;
+  valeur_defectueux: number;
 }
 
 interface CategoryValuation {
@@ -98,6 +101,8 @@ export default function StockValuation() {
         valeur_achat: num(valuationData?.valeur_achat),
         valeur_vente: num(valuationData?.valeur_vente),
         marge_potentielle: num(valuationData?.marge_potentielle),
+        unites_defectueux: num(valuationData?.unites_defectueux),
+        valeur_defectueux: num(valuationData?.valeur_defectueux),
       });
       setByCategory(
         (Array.isArray(categoryData) ? categoryData : []).map((cat) => {
@@ -133,9 +138,9 @@ export default function StockValuation() {
         cat.categorie,
         cat.nombre_produits,
         cat.total_unites,
-        cat.valeur_achat.toFixed(2),
-        cat.valeur_vente.toFixed(2),
-        cat.marge.toFixed(2),
+        Number(cat.valeur_achat.toFixed(2)),
+        Number(cat.valeur_vente.toFixed(2)),
+        Number(cat.marge.toFixed(2)),
       ]);
       downloadCsv(`valorisation-stock_${new Date().toISOString().split('T')[0]}.csv`, headers, rows);
       toast.success('Fichier CSV téléchargé');
@@ -252,7 +257,11 @@ export default function StockValuation() {
           label="Valeur d’achat"
           value={valuation?.valeur_achat}
           format="money"
-          hint="Coût total du stock"
+          hint={
+            valuation && valuation.unites_defectueux > 0
+              ? `Stock vendable ; ${formatCurrency(valuation.valeur_defectueux)} de défectueux à part (${formatNumber(valuation.unites_defectueux)} ${valuation.unites_defectueux > 1 ? 'unités' : 'unité'})`
+              : 'Coût total du stock'
+          }
           loading={loading}
           unavailable={unavailable}
         />

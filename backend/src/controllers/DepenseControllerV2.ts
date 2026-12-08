@@ -111,7 +111,7 @@ export class DepenseControllerV2 {
       const {
         magasin_id, categorie_id, montant, methode_paiement,
         date_depense, description, beneficiaire_libre,
-        fournisseur_id, justificatif_url
+        fournisseur_id, justificatif_url, cle_saisie
       } = req.body;
 
       // Validation
@@ -143,14 +143,16 @@ export class DepenseControllerV2 {
         beneficiaire_libre,
         fournisseur_id: fournisseur_id ? parseInt(fournisseur_id) : undefined,
         justificatif_url,
+        cle_saisie,
         cree_par: authReq.user!.id,
         req
       });
 
-      res.status(201).json({
+      // Lot 09-A : même saisie renvoyée → la dépense existante, rien de sorti deux fois.
+      res.status(result.idempotent ? 200 : 201).json({
         success: true,
         data: result,
-        message: 'Dépense créée avec succès'
+        message: result.idempotent ? `Dépense ${result.numero_depense} déjà enregistrée.` : 'Dépense créée avec succès'
       });
     } catch (error: any) {
       const status = businessStatusOf(error);

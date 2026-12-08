@@ -186,7 +186,7 @@ describe('StockTransferService (intégration)', () => {
     });
     createdTransferIds.push(transfer.id);
 
-    expect(await stockTransferService.cancel(transfer.id)).toBe(true);
+    expect(await stockTransferService.cancel(transfer.id)).toBe('annule');
     expect((await rowAt(produitId, sourceId))!.quantite).toBe(10);
     expect(await rowAt(produitId, destId)).toBeNull();
   });
@@ -202,7 +202,11 @@ describe('StockTransferService (intégration)', () => {
     createdTransferIds.push(transfer.id);
 
     await stockTransferService.complete(transfer.id);
-    expect(await stockTransferService.cancel(transfer.id)).toBe(false);
+    // Lot 13-E : reçu, il ne s'annule plus (409), rien ne bouge.
+    await expect(stockTransferService.cancel(transfer.id)).rejects.toMatchObject({
+      statusCode: 409,
+      message: 'Ce transfert est déjà réceptionné.',
+    });
     expect((await rowAt(produitId, destId))!.quantite).toBe(4);
   });
 

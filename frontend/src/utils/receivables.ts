@@ -18,6 +18,11 @@ export interface ReceivableRow {
   email?: string | null;
   /** Date de la plus ancienne facture impayée (critère de relance). */
   plus_ancienne_facture?: string | null;
+  /** Lot 04-A : reste dû des factures (somme des tranches). */
+  factures_dues?: number | string;
+  /** Lot 04-A : acomptes et avoirs du client pas encore utilisés (0 quand une boutique est choisie). */
+  a_deduire?: number | string;
+  /** Factures dues − à déduire : ce que le client doit. */
   total_du: number | string;
   moins_30_jours: number | string;
   entre_30_60_jours: number | string;

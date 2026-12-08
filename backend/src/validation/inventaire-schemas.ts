@@ -17,6 +17,8 @@ export const compterInventaireSchema = z
     code: z.string().trim().min(1).max(50).optional(),
     quantite: z.coerce.number().int('Quantité entière requise').min(0, 'Quantité négative').max(1_000_000),
     mode: z.enum(['fixer', 'ajouter']).default('fixer'),
+    // Lots 29-B / 12-C : clé du geste, contre le double comptage d'un renvoi.
+    cle_client: z.string().trim().min(8).max(80).optional(),
   })
   .refine((d) => d.produit_id !== undefined || Boolean(d.code), {
     message: 'Produit ou code requis',
@@ -30,6 +32,11 @@ export const compterInventaireSchema = z
 // POST /inventaires/:id/valider
 export const validerInventaireSchema = z.object({
   non_comptes: z.enum(['ignorer', 'zero']).default('ignorer'),
+});
+
+// GET /inventaires/:id/apercu (lot 12-B) — même choix que la validation.
+export const apercuInventaireQuerySchema = z.object({
+  non_comptes: z.enum(['ignorer', 'zero'], { error: 'Choix des produits non comptés invalide.' }).default('ignorer'),
 });
 
 // GET /inventaires/:id/lignes

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { ProduitController } from '../controllers/ProduitController';
 import { validateBody } from '../middleware/validation';
-import { createProduitSchema, updateProduitSchema, adjustStockSchema, stockMovementSchema, genererCodesBarresSchema } from '../validation/schemas';
+import { createProduitSchema, updateProduitSchema, adjustStockSchema, stockMovementSchema, genererCodesBarresSchema, corrigerCoutSchema } from '../validation/schemas';
 import { authenticate, authorize } from '../middleware/auth';
 
 const router = Router();
@@ -22,6 +22,8 @@ router.get('/stock-by-category', ProduitController.getStockByCategory);
 router.get('/:id/info-achat', ProduitController.getPurchaseInfo);
 router.get('/:id', ProduitController.getById);
 router.get('/:id/mouvements', ProduitController.getStockHistory);
+// Lot 07-C : quantités par emplacement (« Rupture ici, 12 à Vridi »).
+router.get('/:id/stock-emplacements', ProduitController.getStockParEmplacement);
 const canManageProduits = authorize('admin', 'manager', 'depot_staff');
 // Creating a product sets its prices, which the dépôt does not see (quantities
 // only, decision 2026-10-24): creation is for admin/manager; the dépôt can
@@ -31,7 +33,11 @@ router.post('/', authorize('admin', 'manager'), validateBody(createProduitSchema
 router.post('/codes-barres', authorize('admin', 'manager'), validateBody(genererCodesBarresSchema), ProduitController.genererCodesBarres);
 router.put('/:id', canManageProduits, validateBody(updateProduitSchema), ProduitController.update);
 router.delete('/:id', authorize('admin', 'manager'), ProduitController.delete);
-router.patch('/:id/stock', canManageProduits, validateBody(adjustStockSchema), ProduitController.adjustStock);
-router.post('/:id/mouvements', canManageProduits, validateBody(stockMovementSchema), ProduitController.addStockMovement);
+// Lot 10-B : corriger le coût (CMP de chaque emplacement, valeur, prix d'achat), avec un motif.
+router.post('/:id/corriger-cout', authorize('admin', 'manager'), validateBody(corrigerCoutSchema), ProduitController.corrigerCout);
+// Lot 12-D : corriger le stock hors inventaire est réservé au gérant et à
+// l'admin ; le dépôt et le vendeur comptent (inventaire). Motif obligatoire.
+router.patch('/:id/stock', authorize('admin', 'manager'), validateBody(adjustStockSchema), ProduitController.adjustStock);
+router.post('/:id/mouvements', authorize('admin', 'manager'), validateBody(stockMovementSchema), ProduitController.addStockMovement);
 
 export default router;

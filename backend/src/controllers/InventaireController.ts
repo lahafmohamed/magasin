@@ -54,7 +54,8 @@ export class InventaireController {
           page,
           limit,
         },
-        req.user?.role
+        req.user?.role,
+        req.user?.id
       );
       if (!result) {
         res.status(404).json({ success: false, error: INTROUVABLE });
@@ -85,14 +86,14 @@ export class InventaireController {
 
   static async compter(req: AuthRequest, res: Response): Promise<void> {
     try {
-      const { produit_id, code, quantite, mode } = req.body;
+      const { produit_id, code, quantite, mode, cle_client } = req.body;
       const ligne = await inventaireService.compter(
         parseInt(req.params.id),
-        { produit_id, code, quantite, mode: mode ?? 'fixer' },
+        { produit_id, code, quantite, mode: mode ?? 'fixer', cle_client },
         req.user?.id,
         req.user?.role
       );
-      successResponse(res, ligne, 'Comptage enregistré');
+      successResponse(res, ligne, ligne.deja_compte ? 'Comptage déjà enregistré' : 'Comptage enregistré');
     } catch (error) {
       respondWithError(res, error, 'InventaireController.compter', 'Erreur serveur');
     }
@@ -100,7 +101,11 @@ export class InventaireController {
 
   static async effacerComptage(req: AuthRequest, res: Response): Promise<void> {
     try {
-      await inventaireService.effacerComptage(parseInt(req.params.id), parseInt(req.params.ligneId));
+      // Lot 12-C : chacun efface son comptage ; le gérant peut désigner un compteur.
+      const autre = Number(req.query.utilisateur_id);
+      const responsable = req.user?.role === 'admin' || req.user?.role === 'manager';
+      const cible = responsable && Number.isInteger(autre) && autre > 0 ? autre : (req.user?.id ?? null);
+      await inventaireService.effacerComptage(parseInt(req.params.id), parseInt(req.params.ligneId), cible);
       successResponse(res, null, 'Comptage effacé');
     } catch (error) {
       respondWithError(res, error, 'InventaireController.effacerComptage', 'Erreur serveur');
@@ -118,6 +123,16 @@ export class InventaireController {
       successResponse(res, result, 'Inventaire validé');
     } catch (error) {
       respondWithError(res, error, 'InventaireController.valider', 'Erreur serveur');
+    }
+  }
+
+  static async apercu(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const nonComptes = req.query.non_comptes === 'zero' ? 'zero' : 'ignorer';
+      const result = await inventaireService.apercu(parseInt(req.params.id), { non_comptes: nonComptes });
+      successResponse(res, result);
+    } catch (error) {
+      respondWithError(res, error, 'InventaireController.apercu', 'Erreur serveur');
     }
   }
 

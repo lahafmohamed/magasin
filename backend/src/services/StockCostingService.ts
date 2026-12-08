@@ -112,7 +112,9 @@ export type StockMovementType =
   | 'commande'
   | 'perte'
   | 'autre'
-  | 'transfert';
+  | 'transfert'
+  /** Lot 15-C : valeur seule (quantité 0), voir noterReevaluations. */
+  | 'reevaluation';
 
 export interface StockMovementInput {
   produitId: number;
@@ -124,17 +126,14 @@ export interface StockMovementInput {
   type: StockMovementType;
   raison: string | null;
   reference: string | null;
+  /** Lot 12-D : motif d'une correction (`mouvements_stock.motif_code`). */
+  motifCode?: string | null;
 }
 
 export interface StockMovementResult {
   stockAvant: number;
   stockApres: number;
   mouvementId: number;
-  /**
-   * The product has no stock_par_location row at all: its stock still lives in
-   * the legacy produits.stock column, which was adjusted instead.
-   */
-  legacy: boolean;
 }
 
 /**
@@ -173,10 +172,10 @@ async function insufficientStockError(
  *   naming the product and the location; nothing is written.
  * - An inflow goes through costedStockIn (weighted cmp, 076 keeps
  *   valeur_stock = quantite × cmp); a removal is a plain decrement at cmp.
- * - A product with no stock_par_location row anywhere is a legacy product whose
- *   stock lives in produits.stock (same fallback as the sales paths): that
- *   column is adjusted instead, so the legacy quantity is never overwritten by a
- *   one-row SUM through trg_sync_produits_stock.
+ * - No row at this location = 0 in stock here (lot 10-A). There is no
+ *   « legacy » stock any more: produits.stock is only the sum of the active
+ *   locations (trg_sync_produits_stock), and migration 122 refuses any other
+ *   write to it.
  */
 export async function applyStockMovement(
   db: PoolClient,
@@ -194,37 +193,14 @@ export async function applyStockMovement(
     [produitId, locationId]
   );
 
-  let stockAvant: number;
-  let legacy = false;
-
-  if (splRows.length > 0) {
-    stockAvant = Number(splRows[0].quantite);
-  } else {
-    const { rows: anyRow } = await db.query(
-      'SELECT 1 FROM stock_par_location WHERE produit_id = $1 LIMIT 1',
-      [produitId]
-    );
-    if (anyRow.length > 0) {
-      // Location-managed product, never stocked here.
-      stockAvant = 0;
-    } else {
-      const { rows: legacyRows } = await db.query(
-        'SELECT stock FROM produits WHERE id = $1 FOR UPDATE',
-        [produitId]
-      );
-      stockAvant = Number(legacyRows[0]?.stock ?? 0);
-      legacy = true;
-    }
-  }
+  const stockAvant = splRows.length > 0 ? Number(splRows[0].quantite) : 0;
 
   const stockApres = stockAvant + delta;
   if (delta < 0 && stockApres < 0) {
     throw await insufficientStockError(db, produitId, locationId, Math.max(stockAvant, 0), -delta);
   }
 
-  if (legacy) {
-    await db.query('UPDATE produits SET stock = stock + $1 WHERE id = $2', [delta, produitId]);
-  } else if (delta > 0) {
+  if (delta > 0) {
     await costedStockIn(db, {
       produitId,
       locationId,
@@ -242,11 +218,50 @@ export async function applyStockMovement(
 
   const { rows: mvtRows } = await db.query(
     `INSERT INTO mouvements_stock
-       (produit_id, type_mouvement, quantite, stock_avant, stock_apres, raison, reference_liee, location_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       (produit_id, type_mouvement, quantite, stock_avant, stock_apres, raison, reference_liee, location_id, motif_code)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
      RETURNING id`,
-    [produitId, type, delta, stockAvant, stockApres, raison, reference, locationId]
+    [produitId, type, delta, stockAvant, stockApres, raison, reference, locationId, input.motifCode ?? null]
   );
 
-  return { stockAvant, stockApres, mouvementId: Number(mvtRows[0].id), legacy };
+  return { stockAvant, stockApres, mouvementId: Number(mvtRows[0].id) };
+}
+
+/**
+ * Lot 15-C : l'auteur des mouvements de stock de la transaction en cours.
+ * Réglage local (`set_config(..., true)`) : il s'efface au COMMIT, une connexion
+ * rendue au pool ne le transmet pas. `trg_mouvement_valeur` le recopie dans
+ * `mouvements_stock.utilisateur_id`. À appeler après BEGIN.
+ */
+export async function declarerActeur(db: PoolClient, userId?: number | null): Promise<void> {
+  if (!userId) return;
+  await db.query(`SELECT set_config('hitek.acteur_id', $1, true)`, [String(userId)]);
+}
+
+/**
+ * Lot 15-C : une valeur qui change sans quantité (coût corrigé, coût donné à un
+ * stock sans coût) s'écrit en mouvement « reevaluation » de quantité 0, pour
+ * chaque ligne de stock du produit dont la valeur a bougé dans cette
+ * transaction (variation en attente notée par `trg_stock_valeur_en_attente`).
+ * Le trigger `trg_mouvement_valeur` lui donne sa valeur. Renvoie le nombre de
+ * mouvements écrits.
+ */
+export async function noterReevaluations(
+  db: PoolClient,
+  produitId: number,
+  raison: string,
+  reference: string | null
+): Promise<number> {
+  const { rowCount } = await db.query(
+    `INSERT INTO mouvements_stock
+       (produit_id, type_mouvement, quantite, stock_avant, stock_apres, raison, reference_liee, location_id)
+     SELECT spl.produit_id, 'reevaluation', 0, spl.quantite, spl.quantite, $2, $3, spl.location_id
+       FROM stock_par_location spl
+      WHERE spl.produit_id = $1
+        AND COALESCE(NULLIF(current_setting('hitek.valeur_en_attente', true), '')::jsonb, '{}'::jsonb)
+            ? (spl.produit_id || ':' || spl.location_id)
+      ORDER BY spl.location_id`,
+    [produitId, raison, reference]
+  );
+  return rowCount ?? 0;
 }

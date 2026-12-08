@@ -37,8 +37,10 @@ describe('ReportingService', () => {
       prix_vente: 10000,
       stock: 100,
     });
-    // Update the purchase price of the product
+    // Coût d'achat 6 000. Depuis le lot 10-B le coût d'une vente est le CMP
+    // du site qui vend : on le pose là (le prix d'achat seul ne suffit plus).
     await pool.query('UPDATE produits SET prix_achat = 6000 WHERE id = $1', [testProductId]);
+    await pool.query('UPDATE stock_par_location SET cmp = 6000 WHERE produit_id = $1', [testProductId]);
 
     // Create an invoice: total = 200000, cost = 120000, margin = 80000 (40%)
     const currentInvoice = await factureService.create({

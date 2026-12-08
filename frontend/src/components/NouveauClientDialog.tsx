@@ -76,8 +76,9 @@ export interface NouveauClientDialogProps {
 /**
  * Création rapide d'un CLIENT depuis un formulaire de vente (D4) : nom,
  * prénom, téléphone, e-mail, adresse. Ouverte au caissier et au personnel du
- * magasin ; jamais de fournisseur ni de plafond de crédit (fixés par le
- * gérant). Le client créé est choisi pour le document en cours.
+ * magasin ; jamais de fournisseur ni de crédit (lot 06-A : le client créé
+ * paie comptant tant que le gérant ne lui ouvre pas de crédit). Le client
+ * créé est choisi pour le document en cours.
  */
 export function NouveauClientDialog({ open, onOpenChange, initialName = '', onCreated }: NouveauClientDialogProps) {
   const [values, setValues] = React.useState<Values>(EMPTY);
@@ -159,8 +160,8 @@ export function NouveauClientDialog({ open, onOpenChange, initialName = '', onCr
         <DialogHeader>
           <DialogTitle>Nouveau client</DialogTitle>
           <DialogDescription>
-            Le client est ajouté à vos contacts et choisi pour ce document. Son plafond de crédit est fixé par le
-            gérant.
+            Le client est ajouté à vos contacts et choisi pour ce document. Il paie comptant : seul le gérant peut lui
+            ouvrir un crédit.
           </DialogDescription>
         </DialogHeader>
 

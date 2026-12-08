@@ -137,11 +137,14 @@ const LOW_STOCK = [
   { id: 40, nom: 'Chargeur rapide 25 W USB-C', reference: 'INF-TEL-003', stock: 4, stock_min: 10, prix_vente: '12000.00' },
 ];
 
+/** Lot 23-B : le résumé de la journée, tel que `GET /factures` le compte. */
+const EMPTY_DAY = { nombre: 0, total: '0.00', non_soldees: 0, reste_du: '0.00' };
+
 function primeHappyPath() {
   vi.mocked(factureService.getRevenueTrends).mockResolvedValue([]);
   vi.mocked(factureService.getTopProducts).mockResolvedValue([]);
   vi.mocked(factureService.getTopClients).mockResolvedValue([]);
-  vi.mocked(factureService.getAll).mockResolvedValue(page([]));
+  vi.mocked(factureService.getAll).mockResolvedValue({ ...page([]), summary: EMPTY_DAY });
   vi.mocked(produitService.getStockByCategory).mockResolvedValue([]);
   vi.mocked(produitService.getAll).mockResolvedValue(page([]));
   vi.mocked(commandeService.getStats).mockResolvedValue({ en_attente: '1', validee: '1', expediee: '0', livree: '4' });
@@ -383,6 +386,29 @@ describe('Dashboard — hub gérant / administrateur', () => {
     expect(screen.getByText('Espèces')).toBeInTheDocument();
     expect(screen.getByText('412 paiements')).toBeInTheDocument();
   });
+
+  it('lot 23-A : prévision sur les mois complets, classement des produits sur 30 jours', async () => {
+    const mois = (decalage: number) => {
+      const d = new Date(now.getFullYear(), now.getMonth() + decalage, 1);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    };
+    vi.mocked(reportService.getRevenueForecast).mockResolvedValue({
+      historique: [
+        { mois: mois(-3), chiffre_affaires: '3000000' },
+        { mois: mois(-2), chiffre_affaires: '3200000' },
+        { mois: mois(-1), chiffre_affaires: '2800000' },
+      ],
+      en_cours: { mois: mois(0), chiffre_affaires: '150000' },
+      forecast: { mois: mois(1), prevision: 3000000, min: 2700000, max: 3300000 },
+    });
+    render(<Dashboard />);
+    await settled();
+    expect(screen.getByText('Moyenne des trois derniers mois complets, fourchette indicative')).toBeInTheDocument();
+    // Le mois en cours, partiel, ne fait pas tomber la prévision dans « confiance insuffisante ».
+    expect(screen.queryByText('Prévision non affichée : confiance insuffisante')).toBeNull();
+    expect(screen.getByText(/^3\s000\s000\sFCFA$/)).toBeInTheDocument();
+    expect(screen.getByText('Par quantité vendue sur les 30 derniers jours, retours déduits')).toBeInTheDocument();
+  });
 });
 
 describe('Dashboard — hub caissier', () => {
@@ -394,14 +420,21 @@ describe('Dashboard — hub caissier', () => {
 
   it('shows « Ma caisse » with the cash the drawer should hold, and no business analytics', async () => {
     vi.mocked(caisseService.getSessionActive).mockResolvedValue(OPEN_SESSION);
-    vi.mocked(factureService.getAll).mockResolvedValue(
-      page([
+    // Le serveur ne renvoie que les non soldées ; le total du jour est dans `summary`.
+    vi.mocked(factureService.getAll).mockResolvedValue({
+      ...page([
         { id: 116, numero_facture: 'FAC-2026-00116', statut: 'en_attente', total: '398000', remaining_due: '398000', date_facture: atToday(10), location_id: 1, client_nom: 'BAMBA' },
-        { id: 115, numero_facture: 'FAC-2026-00115', statut: 'payee', total: '47500', remaining_due: '0', date_facture: atToday(9), location_id: 1, client_nom: 'N’GUESSAN' },
-      ])
-    );
+      ]),
+      summary: { nombre: 2, total: '445500.00', non_soldees: 1, reste_du: '398000.00' },
+    });
     render(<Dashboard />);
     await settled();
+    // La journée de sa boutique, comptée par le serveur : 6 non soldées au plus.
+    expect(factureService.getAll).toHaveBeenCalledWith(undefined, 'en_attente,partielle', 1, 6, 'date_facture', 'desc', {
+      du: daysAgo(0),
+      au: daysAgo(0),
+      locationIds: [1],
+    });
 
     expect(screen.getByRole('heading', { name: 'Ma caisse' })).toBeInTheDocument();
     expect(tillAmount('Espèces attendues en caisse')).toMatch(/^666\s000\sFCFA$/);
@@ -421,6 +454,35 @@ describe('Dashboard — hub caissier', () => {
     expect(screen.queryByTestId('demande-widgets')).not.toBeInTheDocument();
 
     expect(screen.getByText('Nouvelle facture').closest('a')).toHaveAttribute('href', '/factures/nouvelle');
+  });
+
+  it('lot 23-B : 103 factures du jour — le vrai total et le vrai reste dû, plus « au moins 100 »', async () => {
+    vi.mocked(factureService.getAll).mockResolvedValue({
+      ...page(
+        [
+          { id: 2, numero_facture: 'FAC-2026-00502', statut: 'en_attente', total: '100000', remaining_due: '100000', date_facture: atToday(11), location_id: 1, client_nom: 'KONE' },
+          { id: 3, numero_facture: 'FAC-2026-00503', statut: 'en_attente', total: '70000', remaining_due: '70000', date_facture: atToday(12), location_id: 1, client_nom: 'TRAORE' },
+        ],
+        2
+      ),
+      summary: { nombre: 103, total: '390400.00', non_soldees: 2, reste_du: '170000.00' },
+    });
+    render(<Dashboard />);
+    await settled();
+    expect(tileValue('Ventes du jour')).toMatch(/^390\s400\sFCFA$/);
+    expect(tileHint('Ventes du jour')).toBe('103 factures');
+    expect(tileValue('Reste à encaisser')).toMatch(/^170\s000\sFCFA$/);
+    expect(tileHint('Reste à encaisser')).toBe('Sur 2 factures du jour non soldées');
+    expect(screen.getByText('FAC-2026-00502')).toBeInTheDocument();
+    expect(screen.queryByText(/Au moins/)).not.toBeInTheDocument();
+  });
+
+  it('lot 23-B : une réponse sans résumé se dit « Indisponible », jamais 0', async () => {
+    vi.mocked(factureService.getAll).mockResolvedValue(page([]));
+    render(<Dashboard />);
+    await settled();
+    expect(tileValue('Ventes du jour')).toBe('Indisponible');
+    expect(tileValue('Reste à encaisser')).toBe('Indisponible');
   });
 
   it('offers « Ouvrir la caisse » first when the till is closed', async () => {

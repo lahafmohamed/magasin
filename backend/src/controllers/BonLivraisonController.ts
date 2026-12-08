@@ -3,8 +3,16 @@ import { BonLivraisonService } from '../services/BonLivraisonService';
 import { pdfService } from '../services/PDFService';
 import { AuthRequest } from '../middleware/auth';
 import { businessStatusOf } from '../utils/errors';
+import { omitKeysDeep } from '../utils/roleRedaction';
 
 const blService = new BonLivraisonService();
+
+/**
+ * Lot 15-B : une ligne livrée porte son coût d'achat figé (`prix_achat_unitaire`).
+ * Il reste au gérant et à l'admin, comme le coût d'un transfert (lot 13-E/1).
+ */
+const COUT_KEYS = ['prix_achat_unitaire'] as const;
+const voitLeCout = (role?: string | null) => role === 'admin' || role === 'manager';
 
 export class BonLivraisonController {
 
@@ -34,7 +42,8 @@ export class BonLivraisonController {
         res.status(404).json({ success: false, error: 'Bon de livraison non trouvé' });
         return;
       }
-      res.json({ success: true, data: bl });
+      const role = (req as AuthRequest).user?.role;
+      res.json({ success: true, data: voitLeCout(role) ? bl : omitKeysDeep(bl, COUT_KEYS) });
     } catch (error: any) {
       console.error('BonLivraisonController:', error);
       res.status(500).json({ success: false, error: 'Erreur serveur' });
@@ -67,7 +76,8 @@ export class BonLivraisonController {
     } catch (error: any) {
       const msg = error?.message || 'Erreur lors de la création du bon de livraison';
       if (error?.statusCode) {
-        res.status(error.statusCode).json({ success: false, error: msg, code: error.code });
+        // Lot 02-A : `details` (ligne, reste…) pour que l'écran montre la ligne refusée.
+        res.status(error.statusCode).json({ success: false, error: msg, code: error.code, ...(error.details ?? {}) });
         return;
       }
       const isBusinessError =
@@ -98,6 +108,7 @@ export class BonLivraisonController {
           success: false,
           error: error.message,
           code: error?.code,
+          ...(error?.details ?? {}),
         });
         return;
       }
@@ -119,6 +130,8 @@ export class BonLivraisonController {
       const status = businessStatusOf(error);
       if (!status) console.error('BonLivraisonController.updateStatut:', error);
       res.status(status ?? 500).json({
+        // Lot 02-C : plafond, encours et son détail quand le crédit refuse la livraison.
+        ...(status ? (error?.details ?? {}) : {}),
         success: false,
         error: status ? error.message : 'Erreur serveur',
         ...(status && error?.code ? { code: error.code } : {}),
@@ -146,8 +159,14 @@ export class BonLivraisonController {
       await blService.delete(parseInt(req.params.id), req);
       res.json({ success: true, message: 'Bon de livraison supprimé' });
     } catch (error: any) {
-      console.error('BonLivraisonController:', error);
-      res.status(500).json({ success: false, error: 'Erreur serveur' });
+      // Lot 02-B : 404 et 409 du service arrivent tels quels (avant : tout en 500).
+      const status = businessStatusOf(error);
+      if (!status) console.error('BonLivraisonController:', error);
+      res.status(status ?? 500).json({
+        success: false,
+        error: status ? error.message : 'Erreur serveur',
+        ...(status && error?.code ? { code: error.code } : {}),
+      });
     }
   }
 

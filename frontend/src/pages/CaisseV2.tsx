@@ -55,7 +55,15 @@ import { canRunSingleKeyShortcut, useSingleKeyShortcuts } from '@/lib/shortcutPr
 import { tillGapTone, type TillGapTone } from '@/utils/tillGap';
 import { previousDayTill } from '@/utils/tillSession';
 import { libelleMouvementLisible } from '@/utils/caisseLibelle';
-import { getErrorMessage } from '@/utils/errors';
+import {
+  getErrorMessage,
+  HORS_LIGNE_ECRITURE,
+  issueIncertaine,
+  VERIFICATION_EN_COURS,
+  VERIFICATION_IMPOSSIBLE,
+} from '@/utils/errors';
+import { verifierApresCoupure } from '@/utils/apresCoupure';
+import { useNetworkStatus } from '@/hooks/useNetworkStatus';
 import {
   formatCurrency,
   formatDate,
@@ -81,6 +89,7 @@ interface Magasin {
 interface SessionCaisse {
   id: number;
   magasin_id: number;
+  ouverte_par_user_id?: number | null;
   magasin_nom?: string;
   magasin_code?: string;
   date_ouverture: string;
@@ -105,6 +114,19 @@ interface SessionCaisse {
 }
 
 type MouvementCaisse = CaisseMouvement;
+
+/** Lot 29-B : geste de caisse dont la réponse s'est perdue, en cours de vérification. */
+interface VerifCaisse {
+  geste: 'ouverture' | 'cloture';
+  magasinId: number;
+  /** Clôture : la session qui devait être clôturée. */
+  sessionId?: number;
+  /** Ouverture : fonds saisi, pour reconnaître SA session parmi d'autres. */
+  fondSaisi?: number;
+  /** Clôture refusée par le serveur (409) : son message, si la session est toujours ouverte. */
+  refusServeur?: unknown;
+  etat: 'en_cours' | 'inconnu';
+}
 
 interface ClosurePreview {
   session_id: number;
@@ -606,6 +628,10 @@ export default function CaisseV2() {
   const [closeDialog, setCloseDialog] = useState(false);
   const [closeState, dispatchClose] = useReducer(closeDialogReducer, initialCloseDialogState);
   const [closing, setClosing] = useState(false);
+  // Lot 29-B : ouverture ou clôture coupée en route — on relit la session
+  // avant de dire si c'est fait.
+  const [verifCaisse, setVerifCaisse] = useState<VerifCaisse | null>(null);
+  const { online } = useNetworkStatus();
   const [countError, setCountError] = useState<string | null>(null);
   const [commentError, setCommentError] = useState<string | null>(null);
   const previewReqId = useRef(0);
@@ -726,8 +752,77 @@ export default function CaisseV2() {
     setOpenDialog(true);
   };
 
+  /**
+   * Lot 29-B : relit la session du magasin. Ouverture : une session ouverte =
+   * fait. Clôture : la session n'est plus la session active = fait. Réseau
+   * toujours coupé : on reprend à son retour (effet plus bas).
+   */
+  const verifierGesteCaisse = async (cible: Omit<VerifCaisse, 'etat'>) => {
+    setVerifCaisse({ ...cible, etat: 'en_cours' });
+    try {
+      const verdict = await verifierApresCoupure(async () => {
+        const active = (await caisseService.getSessionActive(cible.magasinId)) as SessionCaisse | null;
+        if (cible.geste === 'ouverture') return active ?? null;
+        return !active || active.id !== cible.sessionId ? true : null;
+      });
+      if (verdict.etat === 'inconnu') {
+        setVerifCaisse({ ...cible, etat: 'inconnu' });
+        return;
+      }
+      setVerifCaisse(null);
+      const ouverture = cible.geste === 'ouverture';
+      if (verdict.etat === 'fait') {
+        // Une session ouverte n'est pas forcément la nôtre (un collègue, un
+        // autre poste) : même auteur et même fonds, sinon on le dit.
+        const active = verdict.valeur as SessionCaisse | true;
+        const laNotre =
+          !ouverture ||
+          (active !== true &&
+            Number(active.ouverte_par_user_id) === Number(user?.id) &&
+            Number(active.fond_initial) === cible.fondSaisi);
+        if (laNotre) {
+          toast.success(ouverture ? 'Caisse bien ouverte malgré la coupure.' : 'Caisse bien clôturée malgré la coupure.');
+        } else {
+          toast.error('Une caisse est déjà ouverte pour ce magasin : elle vient d’être rechargée.');
+        }
+        if (ouverture) setOpenDialog(false);
+        else closeCloseDialog();
+        void loadSession(cible.magasinId, true);
+      } else if (cible.refusServeur) {
+        // La session est toujours ouverte : le 409 était un vrai refus.
+        toast.error(getErrorMessage(cible.refusServeur, 'Impossible de clôturer la caisse. Réessayez.'));
+      } else {
+        toast.error(
+          ouverture
+            ? 'Caisse pas ouverte : la connexion a coupé avant. Votre saisie est gardée, réessayez.'
+            : 'Caisse pas clôturée : la connexion a coupé avant. Votre comptage est gardé, réessayez.'
+        );
+      }
+    } catch (e) {
+      setVerifCaisse(null);
+      toast.error(getErrorMessage(e, 'Impossible de vérifier la caisse. Rechargez la page avant de réessayer.'));
+    }
+  };
+
+  const verifierGesteRef = useRef(verifierGesteCaisse);
+  verifierGesteRef.current = verifierGesteCaisse;
+  useEffect(() => {
+    if (online && verifCaisse?.etat === 'inconnu') void verifierGesteRef.current(verifCaisse);
+  }, [online, verifCaisse]);
+
+  const verifEnCours = verifCaisse?.etat === 'en_cours';
+  const ecritureBloquee = !online || verifCaisse !== null;
+  const messageVerif = (geste: VerifCaisse['geste']) =>
+    verifCaisse?.geste === geste ? (
+      <p role="status" className="text-sm text-warning-700">
+        {verifEnCours ? VERIFICATION_EN_COURS : VERIFICATION_IMPOSSIBLE}
+      </p>
+    ) : !online ? (
+      <p className="text-sm text-warning-700">{HORS_LIGNE_ECRITURE}</p>
+    ) : null;
+
   const handleOpenSession = async () => {
-    if (!selectedMagasin || opening) return;
+    if (!selectedMagasin || opening || ecritureBloquee) return;
     if (fondInitial === '') {
       setFondInitialError('Saisissez le fonds de caisse initial.');
       fondInitialRef.current?.focus();
@@ -745,7 +840,9 @@ export default function CaisseV2() {
       void loadSession(selectedMagasin, true);
     } catch (error) {
       const status = httpStatus(error);
-      if (status === 409) {
+      if (issueIncertaine(error)) {
+        void verifierGesteCaisse({ geste: 'ouverture', magasinId: selectedMagasin, fondSaisi: Number(fondInitial) });
+      } else if (status === 409) {
         toast.error('Une caisse est déjà ouverte pour ce magasin : elle vient d’être rechargée.');
         setOpenDialog(false);
         void loadSession(selectedMagasin);
@@ -824,7 +921,7 @@ export default function CaisseV2() {
   const orphans = preview?.orphan_mouvements ?? [];
 
   const handleCloseSession = async () => {
-    if (!session || closing || !selectedMagasin) return;
+    if (!session || closing || !selectedMagasin || ecritureBloquee) return;
     setCountError(null);
     setCommentError(null);
     if (countNumber === null) {
@@ -852,6 +949,17 @@ export default function CaisseV2() {
       closeCloseDialog();
       void loadSession(selectedMagasin, true);
     } catch (error) {
+      // Lot 29-B : coupure, ou 409 « déjà clôturée » quand le navigateur a
+      // renvoyé seul la requête après une première clôture réussie.
+      if (issueIncertaine(error) || httpStatus(error) === 409) {
+        void verifierGesteCaisse({
+          geste: 'cloture',
+          magasinId: selectedMagasin,
+          sessionId: session.id,
+          refusServeur: issueIncertaine(error) ? undefined : error,
+        });
+        return;
+      }
       toast.error(getErrorMessage(error, 'Impossible de clôturer la caisse. Réessayez.'));
     } finally {
       setClosing(false);
@@ -1143,7 +1251,7 @@ export default function CaisseV2() {
   const dialogs = (
     <>
       {/* Ouverture */}
-      <Dialog open={openDialog} onOpenChange={(o) => !opening && setOpenDialog(o)}>
+      <Dialog open={openDialog} onOpenChange={(o) => !opening && !verifEnCours && setOpenDialog(o)}>
         <DialogContent className="sm:max-w-md">
           <form
             className="grid grid-cols-[minmax(0,1fr)] gap-4"
@@ -1193,15 +1301,21 @@ export default function CaisseV2() {
                 />
               </div>
             </div>
+            {messageVerif('ouverture')}
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setOpenDialog(false)} disabled={opening}>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setOpenDialog(false)}
+                disabled={opening || verifEnCours}
+              >
                 Annuler
               </Button>
-              <Button type="submit" disabled={opening}>
-                {opening ? (
+              <Button type="submit" disabled={opening || ecritureBloquee}>
+                {opening || (verifEnCours && verifCaisse?.geste === 'ouverture') ? (
                   <>
                     <Spinner className="mr-2" />
-                    Ouverture…
+                    {verifEnCours ? 'Vérification…' : 'Ouverture…'}
                   </>
                 ) : (
                   'Ouvrir la caisse'
@@ -1216,7 +1330,7 @@ export default function CaisseV2() {
       <Dialog
         open={closeDialog}
         onOpenChange={(o) => {
-          if (!o && !closing) closeCloseDialog();
+          if (!o && !closing && !verifEnCours) closeCloseDialog();
         }}
       >
         <DialogContent className="sm:max-w-2xl">
@@ -1384,8 +1498,9 @@ export default function CaisseV2() {
               </div>
             </div>
 
+            {messageVerif('cloture')}
             <DialogFooter sticky>
-              <Button type="button" variant="outline" onClick={closeCloseDialog} disabled={closing}>
+              <Button type="button" variant="outline" onClick={closeCloseDialog} disabled={closing || verifEnCours}>
                 Annuler
               </Button>
               <Button
@@ -1393,6 +1508,7 @@ export default function CaisseV2() {
                 variant="warning"
                 disabled={
                   closing ||
+                  ecritureBloquee ||
                   closeState.loading ||
                   !!closeState.error ||
                   !preview ||
@@ -1400,10 +1516,10 @@ export default function CaisseV2() {
                   (countNumber !== null && !previewMatchesCount)
                 }
               >
-                {closing ? (
+                {closing || (verifEnCours && verifCaisse?.geste === 'cloture') ? (
                   <>
                     <Spinner className="mr-2" />
-                    Clôture…
+                    {verifEnCours ? 'Vérification…' : 'Clôture…'}
                   </>
                 ) : (
                   'Clôturer la caisse'

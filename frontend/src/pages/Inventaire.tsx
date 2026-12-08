@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useRouteAccess } from '@/hooks/useRouteAccess';
 import { useSearchParamsPatch } from '@/hooks/useUrlState';
 import {
@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { CorrigerCoutDialog } from '@/components/CorrigerCoutDialog';
 import { caisseService, produitService, stockLocationService, tiersService } from '../services/api';
 import { useAuth } from '@/lib/AuthContext';
 import { PageShell } from '@/components/ui/page-shell';
@@ -57,10 +58,13 @@ import {
 import { useConfirm } from '@/components/ui/confirm-dialog';
 import { cn } from '@/lib/utils';
 import { downloadCsv } from '@/utils/csv';
-import { getErrorMessage } from '@/utils/errors';
+import { MOTIF_STOCK_LABELS } from '@/utils/motifsStock';
+import { getErrorCode, getErrorMessage } from '@/utils/errors';
+import { isValidEan13 } from '@/utils/barcode';
 import {
   MINUS,
   formatDate,
+  formatCurrency,
   formatDateTime,
   formatNumber,
   formatPercent,
@@ -79,6 +83,8 @@ const WRITE_ROLES = ['admin', 'manager', 'depot_staff'];
  * `POST /produits` refusé au personnel dépôt, qui ajuste et corrige le stock).
  */
 const CREATE_ROLES = ['admin', 'manager'];
+/** Lot 12-D : corriger le stock hors inventaire (le dépôt compte, il n'ajuste plus). */
+const ADJUST_ROLES = ['admin', 'manager'];
 const DELETE_ROLES = ['admin', 'manager'];
 /** Prix de revient et marge : jamais sur un écran de comptoir (U-26). */
 const COST_ROLES = ['admin', 'manager'];
@@ -113,6 +119,18 @@ interface InventoryProduct {
    * quand l'API ne le dit pas (tous emplacements, ancienne API).
    */
   stocke_ici: boolean | null;
+  /** Lot 10-B : date de la fiche, renvoyée en `If-Match` à l'enregistrement. */
+  updated_at: string | null;
+  /**
+   * Lot 15-A : coût moyen (CMP) et valeur au coût du stock listé — de
+   * l'emplacement filtré, sinon de tous. `null` : pas de stock (ou rôle sans coûts).
+   */
+  cout_moyen: number | null;
+  valeur_stock: number | null;
+  /** Lot 10-B : aucun stock valorisé — le prix d'achat se saisit encore dans la fiche. */
+  cout_modifiable: boolean | null;
+  /** Lot 10-B : du stock sans coût (valeur fausse). */
+  cout_a_renseigner: boolean;
 }
 
 type RawRecord = Record<string, unknown>;
@@ -123,7 +141,9 @@ interface StockLocation {
   nom: string;
   actif: boolean;
   est_principal: boolean;
-  location_type?: 'depot' | 'magasin' | null;
+  location_type?: 'depot' | 'magasin' | 'defectueux' | null;
+  /** Lot 05-C/2 : la boutique d'un emplacement « Défectueux ». */
+  boutique_id?: number | null;
 }
 
 interface MagasinRow {
@@ -145,6 +165,11 @@ interface StockMovement {
   reference_liee?: string | null;
   location_id: number | null;
   date_mouvement: string;
+  /** Lot 15-C : variation de valeur du site (signée) ; absente pour le dépôt. */
+  valeur?: number | string | null;
+  utilisateur_nom?: string | null;
+  /** Lot 12-D : motif d'une correction. */
+  motif_code?: string | null;
 }
 
 interface PurchaseLine {
@@ -153,6 +178,8 @@ interface PurchaseLine {
   date: string | null;
   prix_unitaire: number;
   quantite: number | string;
+  /** Lot 16-A : un achat est une réception ou une facture fournisseur saisie seule. */
+  source: 'reception' | 'facture';
 }
 
 interface PurchaseInfo {
@@ -161,7 +188,6 @@ interface PurchaseInfo {
   price_stats: { total_achats: number; prix_min: number; prix_max: number; prix_moyen: number } | null;
   recent_purchase: { prix_unitaire: number; fournisseur: string | null; source: string; date: string | null } | null;
   purchase_history: PurchaseLine[];
-  order_history: PurchaseLine[];
   top_buyer: {
     raison_sociale: string;
     prenom: string | null;
@@ -198,6 +224,11 @@ function toProduct(raw: RawRecord): InventoryProduct {
     stock: Math.trunc(num(raw.stock)),
     stock_min: Math.trunc(num(raw.stock_min)),
     stocke_ici: typeof raw.stocke_ici === 'boolean' ? raw.stocke_ici : null,
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : null,
+    cout_moyen: raw.cout_moyen === null || raw.cout_moyen === undefined ? null : num(raw.cout_moyen),
+    valeur_stock: raw.valeur_stock === null || raw.valeur_stock === undefined ? null : num(raw.valeur_stock),
+    cout_modifiable: typeof raw.cout_modifiable === 'boolean' ? raw.cout_modifiable : null,
+    cout_a_renseigner: raw.cout_a_renseigner === true,
   };
 }
 
@@ -218,7 +249,19 @@ const MOVEMENT_LABELS: Record<string, string> = {
   commande: 'Réception fournisseur',
   perte: 'Perte',
   transfert: 'Transfert',
+  reevaluation: 'Réévaluation du coût',
   autre: 'Autre mouvement',
+};
+
+/** Lot 12-D : motifs d'une correction de stock (`mouvements_stock.motif_code`). */
+type MotifCorrection = 'casse' | 'vol' | 'perime' | 'erreur' | 'consommation' | 'don' | 'trouve';
+const MOTIF_LABELS = MOTIF_STOCK_LABELS;
+/** Motifs qui retirent du stock : la perte du mois (15-D). */
+const MOTIFS_SORTIE: MotifCorrection[] = ['casse', 'vol', 'perime', 'consommation', 'don'];
+const MOTIFS_PAR_MODE: Record<AdjustMode, MotifCorrection[]> = {
+  ajouter: ['trouve', 'erreur'],
+  retirer: ['casse', 'vol', 'perime', 'erreur', 'consommation', 'don'],
+  fixer: ['erreur', 'casse', 'vol', 'perime', 'consommation', 'don', 'trouve'],
 };
 
 /** Fournisseur par défaut d'un produit (absent de la liste : fiche complète). */
@@ -234,12 +277,18 @@ function StockLevel({
   stock,
   stockMin,
   notStockedHere = false,
+  horsVente = false,
 }: {
   stock: number;
   stockMin: number;
   /** Aucun stock tenu à l'emplacement filtré : pas une rupture (G-STOCK-01). */
   notStockedHere?: boolean;
+  /** Stock d'un « Défectueux » (lot 05-C/2) : ni rupture ni stock bas, la quantité seule. */
+  horsVente?: boolean;
 }) {
+  if (horsVente) {
+    return <span className="font-medium tabular-nums">{formatNumber(stock)}</span>;
+  }
   if (notStockedHere && stock <= 0) {
     return <span className="whitespace-nowrap text-sm text-muted-foreground">Non stocké ici</span>;
   }
@@ -267,6 +316,7 @@ export default function Inventaire() {
   const role = user?.role ?? '';
   const canWrite = WRITE_ROLES.includes(role);
   const canCreate = CREATE_ROLES.includes(role);
+  const canAdjust = ADJUST_ROLES.includes(role);
   const canDelete = DELETE_ROLES.includes(role);
   const canSeeCost = COST_ROLES.includes(role);
   const canSeePurchaseInfo = PURCHASE_INFO_ROLES.includes(role);
@@ -298,7 +348,8 @@ export default function Inventaire() {
     setLocationsError(null);
     let active: StockLocation[] = [];
     try {
-      const response: unknown = await stockLocationService.getAll();
+      // Lot 05-C/2 : le « Défectueux » de chaque boutique se filtre et s'ajuste ici.
+      const response: unknown = await stockLocationService.getAll({ inclureDefectueux: true });
       const rows = (Array.isArray(response) ? response : (response as { data?: unknown })?.data) as
         | StockLocation[]
         | undefined;
@@ -346,6 +397,19 @@ export default function Inventaire() {
     return userLocationId ?? ALL_LOCATIONS;
   }, [urlLocation, locationsReady, locations, userLocationId]);
 
+  /**
+   * Lot 05-C/2 : filtrée sur un « Défectueux », la liste ne montre que ce
+   * qu'il contient (le serveur le fait) et « Stock bas » n'a pas de sens — son
+   * stock ne se vend pas.
+   */
+  const filtreDefectueux = useMemo(
+    () =>
+      !!locationFilter &&
+      locations.some((l) => String(l.id) === locationFilter && l.location_type === 'defectueux'),
+    [locationFilter, locations]
+  );
+  const stockBasActif = lowStockOnly && !filtreDefectueux;
+
   const setLocationFilter = (value: string) => {
     patchParams({ location_id: value, emplacement: null });
     setPage(1);
@@ -370,6 +434,19 @@ export default function Inventaire() {
     (locations.find((l) => l.est_principal) ?? locations[0])?.id?.toString() ??
     '';
 
+  /**
+   * Le stock initial d'un produit neuf ne va jamais dans un « Défectueux »
+   * (lot 05-C/2, refusé par le serveur) : la liste l'exclut et, filtrée sur
+   * un Défectueux, la fiche propose sa boutique.
+   */
+  const locationsStockInitial = useMemo(
+    () => locations.filter((l) => l.location_type !== 'defectueux'),
+    [locations]
+  );
+  const defaultStockInitialId = locationsStockInitial.some((l) => String(l.id) === defaultWriteLocationId)
+    ? defaultWriteLocationId
+    : String(locations.find((l) => String(l.id) === defaultWriteLocationId)?.boutique_id ?? '');
+
   // Lien profond (recherche globale Ctrl+K, tableau de bord « Stock bas »).
   useEffect(() => {
     if (!urlSearch) return;
@@ -393,7 +470,7 @@ export default function Inventaire() {
     return () => clearTimeout(timer);
   }, [search, debouncedSearch]);
 
-  const hasFilters = search.trim() !== '' || lowStockOnly || categorieFilter !== 'all';
+  const hasFilters = search.trim() !== '' || stockBasActif || categorieFilter !== 'all';
   const clearFilters = () => {
     setSearch('');
     setDebouncedSearch('');
@@ -444,7 +521,7 @@ export default function Inventaire() {
       const response = (await produitService.getAll(
         debouncedSearch || undefined,
         categorieFilter === 'all' ? undefined : categorieFilter,
-        lowStockOnly,
+        stockBasActif,
         page,
         limit,
         sort.key,
@@ -470,7 +547,7 @@ export default function Inventaire() {
     } finally {
       setLoading(false);
     }
-  }, [locationFilter, debouncedSearch, categorieFilter, lowStockOnly, page, limit, sort.key, sort.dir, locationParam]);
+  }, [locationFilter, debouncedSearch, categorieFilter, stockBasActif, page, limit, sort.key, sort.dir, locationParam]);
 
   useEffect(() => {
     void loadProduits();
@@ -496,6 +573,8 @@ export default function Inventaire() {
 
   // --- Dialogues -----------------------------------------------------------
   const [adjustTargets, setAdjustTargets] = useState<InventoryProduct[] | null>(null);
+  /** Lot 10-B : produit dont on corrige le coût (gérant, admin). */
+  const [coutTarget, setCoutTarget] = useState<InventoryProduct | null>(null);
   const [formState, setFormState] = useState<{ mode: 'create' } | { mode: 'edit'; produit: InventoryProduct } | null>(
     null
   );
@@ -537,20 +616,21 @@ export default function Inventaire() {
     });
     if (!ok) return;
     let done = 0;
-    let firstError: string | null = null;
+    const refus: string[] = [];
     for (const p of targets) {
       try {
         await produitService.delete(p.id);
         done++;
       } catch (err) {
-        firstError ??= getErrorMessage(err, `Impossible de supprimer « ${p.nom} ».`);
+        refus.push(getErrorMessage(err, `Impossible de supprimer « ${p.nom} ».`));
       }
     }
     if (done > 0) toast.success(done > 1 ? `${formatNumber(done)} produits supprimés` : '1 produit supprimé');
-    const failed = n - done;
-    if (failed > 0) {
+    // Lot 10-B : chaque produit refusé est nommé (un produit en stock ne se supprime pas).
+    if (refus.length === 1) toast.error(refus[0]);
+    else if (refus.length > 1) {
       toast.error(
-        `${failed > 1 ? `${formatNumber(failed)} suppressions ont échoué` : 'Une suppression a échoué'} : ${firstError}`
+        `${formatNumber(refus.length)} produits non supprimés : ${refus.slice(0, 3).join(' ')}${refus.length > 3 ? ' …' : ''}`
       );
     }
     void loadProduits();
@@ -565,7 +645,7 @@ export default function Inventaire() {
       const response = (await produitService.getAll(
         debouncedSearch || undefined,
         categorieFilter === 'all' ? undefined : categorieFilter,
-        lowStockOnly,
+        stockBasActif,
         1,
         1000,
         sort.key,
@@ -578,10 +658,14 @@ export default function Inventaire() {
         'Code-barres',
         'Nom',
         'Catégorie',
-        ...(canSeeCost ? ['Prix d’achat'] : []),
+        // Lot 15-A : le coût du stock listé (CMP de l'emplacement filtré,
+        // sinon moyen de tous) et sa valeur — leur somme est celle de la page
+        // « Valorisation du stock », plus le prix d'achat du dernier site.
+        ...(canSeeCost ? ['Coût moyen'] : []),
         ...(canSeeSalePrice ? ['Prix de vente'] : []),
         ...(canSeeCost ? ['Marge'] : []),
         'Stock',
+        ...(canSeeCost ? ['Valeur au coût'] : []),
         'Stock minimum',
       ];
       const lines = rows.map((p) => {
@@ -591,10 +675,11 @@ export default function Inventaire() {
           p.code_barre ?? '',
           p.nom,
           p.categorie ?? '',
-          ...(canSeeCost ? [p.prix_achat.toFixed(2)] : []),
-          ...(canSeeSalePrice ? [p.prix_vente.toFixed(2)] : []),
+          ...(canSeeCost ? [Number((p.cout_moyen ?? p.prix_achat).toFixed(2))] : []),
+          ...(canSeeSalePrice ? [Number(p.prix_vente.toFixed(2))] : []),
           ...(canSeeCost ? [marge === null ? '' : formatPercent(marge, 1)] : []),
           p.stock,
+          ...(canSeeCost ? [Number((p.valeur_stock ?? 0).toFixed(2))] : []),
           p.stock_min,
         ];
       });
@@ -657,10 +742,12 @@ export default function Inventaire() {
         )}
         {canWrite && (
           <>
-            <DropdownMenuItem className="min-h-11 gap-2 sm:min-h-9" onSelect={() => setAdjustTargets([p])}>
-              <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
-              Ajuster le stock
-            </DropdownMenuItem>
+            {canAdjust && (
+              <DropdownMenuItem className="min-h-11 gap-2 sm:min-h-9" onSelect={() => setAdjustTargets([p])}>
+                <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+                Ajuster le stock
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem
               className="min-h-11 gap-2 sm:min-h-9"
               onSelect={() => setFormState({ mode: 'edit', produit: p })}
@@ -694,6 +781,8 @@ export default function Inventaire() {
     );
 
   const marginCell = (p: InventoryProduct) => {
+    // Lot 10-B : du stock sans coût n'a pas de marge — il a une valeur fausse.
+    if (p.cout_a_renseigner) return <span className="text-xs font-medium text-warning-700">Coût à renseigner</span>;
     const marge = marginPercent(p);
     if (marge === null) {
       return (
@@ -712,7 +801,12 @@ export default function Inventaire() {
   const colCount = 4 + (canSeeSalePrice ? 1 : 0) + (canWrite ? 1 : 0) + (canSeeCost ? 1 : 0) + 1;
   /** « Non stocké ici » plutôt que « Rupture » : seulement quand un emplacement est choisi. */
   const stockCell = (p: InventoryProduct) => (
-    <StockLevel stock={p.stock} stockMin={p.stock_min} notStockedHere={singleLocation && p.stocke_ici === false} />
+    <StockLevel
+      stock={p.stock}
+      stockMin={p.stock_min}
+      notStockedHere={singleLocation && p.stocke_ici === false}
+      horsVente={filtreDefectueux}
+    />
   );
 
   const tableNode = (
@@ -859,7 +953,23 @@ export default function Inventaire() {
         />
       );
     }
-    if (lowStockOnly && categorieFilter === 'all') {
+    if (filtreDefectueux && categorieFilter === 'all') {
+      return (
+        <EmptyState
+          icon={Package}
+          title={`Aucun article dans « ${locationName(locationFilter) ?? 'Défectueux'} »`}
+          description="Un article rendu défectueux y entre à l’approbation de son retour"
+          action={
+            canOpen('/retours') ? (
+              <Button variant="outline" onClick={() => navigate('/retours')}>
+                Voir les retours
+              </Button>
+            ) : undefined
+          }
+        />
+      );
+    }
+    if (stockBasActif && categorieFilter === 'all') {
       return (
         <EmptyState
           icon={Package}
@@ -878,7 +988,7 @@ export default function Inventaire() {
         <EmptyState
           icon={Package}
           title="Aucun produit ne correspond à ces filtres"
-          description="Changez de catégorie ou retirez le filtre Stock bas"
+          description={stockBasActif ? 'Changez de catégorie ou retirez le filtre Stock bas' : 'Changez de catégorie'}
           action={
             <Button variant="outline" onClick={clearFilters} className="gap-2">
               <X className="h-4 w-4" aria-hidden="true" /> Effacer les filtres
@@ -1012,21 +1122,26 @@ export default function Inventaire() {
               </div>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <ToggleChip
-              size="md"
-              icon={AlertTriangle}
-              pressed={lowStockOnly}
-              onPressedChange={setLowStockFilter}
-            >
-              Stock bas
-            </ToggleChip>
-            {hasFilters && (
-              <Button variant="ghost" onClick={clearFilters} className="gap-1.5 text-muted-foreground">
-                <X className="h-4 w-4" aria-hidden="true" /> Effacer les filtres
-              </Button>
-            )}
-          </div>
+          {(!filtreDefectueux || hasFilters) && (
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Un « Défectueux » ne vend pas : pas de stock bas (lot 05-C/2). */}
+              {!filtreDefectueux && (
+                <ToggleChip
+                  size="md"
+                  icon={AlertTriangle}
+                  pressed={lowStockOnly}
+                  onPressedChange={setLowStockFilter}
+                >
+                  Stock bas
+                </ToggleChip>
+              )}
+              {hasFilters && (
+                <Button variant="ghost" onClick={clearFilters} className="gap-1.5 text-muted-foreground">
+                  <X className="h-4 w-4" aria-hidden="true" /> Effacer les filtres
+                </Button>
+              )}
+            </div>
+          )}
           {locationsError !== null && (
             <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
               <span>Impossible de charger les emplacements : le stock affiché est celui de tous les emplacements.</span>
@@ -1040,10 +1155,12 @@ export default function Inventaire() {
 
       {canWrite && (
         <BulkActionBar count={selected.size} onClear={() => setSelected(new Set())}>
-          <Button variant="outline" className="gap-1.5" onClick={() => setAdjustTargets(selectedProducts)}>
-            <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
-            Ajuster le stock
-          </Button>
+          {canAdjust && (
+            <Button variant="outline" className="gap-1.5" onClick={() => setAdjustTargets(selectedProducts)}>
+              <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+              Ajuster le stock
+            </Button>
+          )}
           {canOpen('/etiquettes') && (
             <Button
               variant="outline"
@@ -1126,17 +1243,36 @@ export default function Inventaire() {
         <ProductFormDialog
           state={formState}
           showPrices={canSeeSalePrice}
-          locations={locations}
-          defaultLocationId={defaultWriteLocationId}
+          locations={locationsStockInitial}
+          defaultLocationId={defaultStockInitialId}
           categories={categories}
           onClose={() => setFormState(null)}
           onSaved={() => {
             setFormState(null);
             void loadProduits();
           }}
-          onAdjustStock={(p) => {
+          onAdjustStock={canAdjust ? (p) => {
             setFormState(null);
             setAdjustTargets([p]);
+          } : undefined}
+          onCorrigerCout={
+            canSeeCost
+              ? (p) => {
+                  setFormState(null);
+                  setCoutTarget(p);
+                }
+              : undefined
+          }
+        />
+      )}
+
+      {coutTarget && (
+        <CorrigerCoutDialog
+          produit={coutTarget}
+          onClose={() => setCoutTarget(null)}
+          onDone={() => {
+            setCoutTarget(null);
+            void loadProduits();
           }}
         />
       )}
@@ -1188,6 +1324,14 @@ const SUCCESS_MESSAGE: Record<AdjustMode, [string, string]> = {
   fixer: ['Stock fixé pour 1 produit', 'Stock fixé pour {n} produits'],
 };
 
+/** Inventaire nommé par un refus `INVENTAIRE_EN_COURS` (lot 12-A), pour le lien. */
+function inventaireDuRefus(err: unknown): { id: number; numero: string } | null {
+  const data = (err as { response?: { data?: { inventaire_id?: unknown; inventaire_numero?: unknown } } } | null)
+    ?.response?.data;
+  const id = Number(data?.inventaire_id);
+  return Number.isInteger(id) && id > 0 ? { id, numero: String(data?.inventaire_numero ?? '') } : null;
+}
+
 interface AdjustLine {
   product: InventoryProduct;
   before: number;
@@ -1215,19 +1359,24 @@ function AdjustStockDialog({
   const [mode, setMode] = useState<AdjustMode>('ajouter');
   const [quantity, setQuantity] = useState('');
   const [locationId, setLocationId] = useState(defaultLocationId);
-  const [motif, setMotif] = useState('');
+  const [motif, setMotif] = useState<MotifCorrection | null>(null);
+  const [precision, setPrecision] = useState('');
   const [submitted, setSubmitted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [inventaireBloquant, setInventaireBloquant] = useState<{ id: number; numero: string } | null>(null);
+  const canOpen = useRouteAccess();
   const quantityRef = useRef<HTMLInputElement>(null);
-  const motifRef = useRef<HTMLTextAreaElement>(null);
+  const motifRef = useRef<HTMLDivElement>(null);
 
   // Stock de chaque produit À L'EMPLACEMENT choisi.
   const [stockMap, setStockMap] = useState<Map<number, number> | null>(null);
   const [stockLoading, setStockLoading] = useState(false);
   const [stockError, setStockError] = useState<unknown>(null);
   const [reloadKey, setReloadKey] = useState(0);
-  const knownFromList = !!locationId && locationId === listLocationId;
+  // Après un refus « le stock a changé », relire le serveur : la liste est périmée.
+  const [relireServeur, setRelireServeur] = useState(false);
+  const knownFromList = !relireServeur && !!locationId && locationId === listLocationId;
 
   useEffect(() => {
     if (!locationId) {
@@ -1273,7 +1422,10 @@ function AdjustStockDialog({
       : mode !== 'fixer' && parsedQuantity === 0
         ? 'Saisissez une quantité supérieure à 0.'
         : null;
-  const motifError = motif.trim() ? null : 'Indiquez le motif de l’ajustement (inventaire, casse, erreur de saisie…).';
+  // Lot 12-D : le motif vient d'une liste propre au type d'ajustement.
+  const motifsPossibles = MOTIFS_PAR_MODE[mode];
+  const motifChoisi = motif && motifsPossibles.includes(motif) ? motif : null;
+  const motifError = motifChoisi ? null : 'Choisissez le motif de l’ajustement.';
   const locationError = locationId ? null : 'Choisissez l’emplacement à ajuster.';
 
   const lines: AdjustLine[] = useMemo(() => {
@@ -1295,6 +1447,7 @@ function AdjustStockDialog({
     e.preventDefault();
     setSubmitted(true);
     setFormError(null);
+    setInventaireBloquant(null);
     if (locationError || quantityError || motifError) {
       if (quantityError) quantityRef.current?.focus();
       else if (motifError) motifRef.current?.focus();
@@ -1313,24 +1466,48 @@ function AdjustStockDialog({
       setFormError('Aucun stock ne change avec cette quantité : saisissez une autre valeur.');
       return;
     }
+    // « Fixer à » : une casse ne fait pas monter un stock, un article retrouvé ne le fait pas baisser.
+    const aContreSens = changing.find((l) =>
+      motifChoisi === 'trouve' ? l.delta < 0 : MOTIFS_SORTIE.includes(motifChoisi!) ? l.delta > 0 : false
+    );
+    if (aContreSens) {
+      setFormError(
+        `« ${MOTIF_LABELS[motifChoisi!]} » ${motifChoisi === 'trouve' ? 'ajoute du' : 'retire du'} stock, mais celui de « ${aContreSens.product.nom} » ${aContreSens.delta > 0 ? 'monterait' : 'baisserait'} : choisissez « Erreur de saisie ».`
+      );
+      return;
+    }
 
     setSubmitting(true);
     let done = 0;
     let firstError: string | null = null;
+    let stockModifie = false;
+    let bloquant: { id: number; numero: string } | null = null;
     for (const line of changing) {
       try {
+        // « Fixer à » (lot 12-A) : le serveur calcule l'écart sur son stock
+        // et refuse si une vente est passée depuis l'ouverture de la fenêtre.
         await produitService.addStockMovement(line.product.id, {
-          type_mouvement: 'ajustement',
-          quantite: line.delta,
+          // Une sortie motivée (casse, vol…) est une perte ; le reste, un ajustement.
+          type_mouvement: mode === 'retirer' && MOTIFS_SORTIE.includes(motifChoisi!) ? 'perte' : 'ajustement',
+          ...(mode === 'fixer' ? { fixer_a: line.after, stock_lu: line.before } : { quantite: line.delta }),
           location_id: Number(locationId),
-          raison: motif.trim(),
+          motif_code: motifChoisi!,
+          ...(precision.trim() ? { raison: precision.trim() } : {}),
         });
         done++;
       } catch (err) {
+        const code = getErrorCode(err);
+        if (code === 'STOCK_MODIFIE') stockModifie = true;
+        if (code === 'INVENTAIRE_EN_COURS') bloquant ??= inventaireDuRefus(err);
         firstError ??= getErrorMessage(err, `Impossible d’ajuster le stock de « ${line.product.nom} ».`);
       }
     }
     setSubmitting(false);
+    setInventaireBloquant(bloquant);
+    if (stockModifie) {
+      setRelireServeur(true);
+      setReloadKey((k) => k + 1);
+    }
 
     const failed = changing.length - done;
     if (done > 0) {
@@ -1416,24 +1593,28 @@ function AdjustStockDialog({
             </div>
           </div>
 
-          <div className="space-y-1.5">
-            <Label htmlFor="ajustement-motif">
-              Motif
-              <RequiredMark />
-            </Label>
-            <Textarea
-              ref={motifRef}
-              id="ajustement-motif"
-              rows={2}
-              maxLength={500}
-              value={motif}
-              onChange={(e) => setMotif(e.target.value)}
-              placeholder="Ex. : inventaire physique du jour, casse, erreur de saisie"
-              className="min-h-[64px]"
-              required
-              {...fieldErrorProps('ajustement-motif', submitted && motifError)}
+          <div className="space-y-1.5" ref={motifRef} tabIndex={-1}>
+            <ChoiceGroup
+              label="Motif"
+              value={motifChoisi}
+              onValueChange={setMotif}
+              options={motifsPossibles.map((m) => ({ value: m, label: MOTIF_LABELS[m] }))}
+              aria-describedby={submitted && motifError ? 'ajustement-motif-error' : undefined}
             />
             <FieldError id="ajustement-motif">{submitted ? motifError : null}</FieldError>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="ajustement-precision">Précision (facultatif)</Label>
+            <Textarea
+              id="ajustement-precision"
+              rows={2}
+              maxLength={500}
+              value={precision}
+              onChange={(e) => setPrecision(e.target.value)}
+              placeholder="Ex. : carton tombé à la réception"
+              className="min-h-[64px]"
+            />
           </div>
 
           {/* Aperçu de l'effet */}
@@ -1483,9 +1664,20 @@ function AdjustStockDialog({
           </section>
 
           {formError && (
-            <p role="alert" className="rounded-md border border-danger-200 bg-danger-50 px-3 py-2 text-sm text-danger-700">
-              {formError}
-            </p>
+            <div
+              role="alert"
+              className="space-y-1 rounded-md border border-danger-200 bg-danger-50 px-3 py-2 text-sm text-danger-700"
+            >
+              <p>{formError}</p>
+              {inventaireBloquant && canOpen(`/inventaire-physique/${inventaireBloquant.id}`) && (
+                <Link
+                  to={`/inventaire-physique/${inventaireBloquant.id}`}
+                  className="font-medium underline underline-offset-4"
+                >
+                  Ouvrir l’inventaire {inventaireBloquant.numero}
+                </Link>
+              )}
+            </div>
           )}
 
           <DialogFooter className="gap-2">
@@ -1534,6 +1726,7 @@ function ProductFormDialog({
   onClose,
   onSaved,
   onAdjustStock,
+  onCorrigerCout,
 }: {
   state: { mode: 'create' } | { mode: 'edit'; produit: InventoryProduct };
   /**
@@ -1547,9 +1740,14 @@ function ProductFormDialog({
   categories: string[];
   onClose: () => void;
   onSaved: () => void;
-  onAdjustStock: (p: InventoryProduct) => void;
+  /** Absent : l'utilisateur compte mais n'ajuste pas (lot 12-D). */
+  onAdjustStock?: (p: InventoryProduct) => void;
+  /** Lot 10-B : « Corriger le coût » (gérant, admin) quand le stock est valorisé. */
+  onCorrigerCout?: (p: InventoryProduct) => void;
 }) {
   const editing = state.mode === 'edit' ? state.produit : null;
+  // Lot 10-B : stock valorisé → le coût se lit ici et se corrige à part.
+  const coutFige = !!editing && editing.cout_modifiable === false;
   const [values, setValues] = useState<ProductFormValues>(() => ({
     reference: editing?.reference ?? '',
     nom: editing?.nom ?? '',
@@ -1563,14 +1761,17 @@ function ProductFormDialog({
     location_id: defaultLocationId,
     fournisseur_id: NO_SUPPLIER,
   }));
+  // Lot 10-B : seuls les champs modifiés partent (la fiche réécrivait le coût
+  // arrondi, ou un coût lu avant une réception, à chaque enregistrement).
+  const [initial] = useState(values);
+  const [fournisseurInitial, setFournisseurInitial] = useState<string | null>(editing ? null : NO_SUPPLIER);
   const [errors, setErrors] = useState<ProductFormErrors>({});
   const [submitting, setSubmitting] = useState(false);
   const [fournisseurs, setFournisseurs] = useState<FournisseurOption[]>([]);
   const [fournisseursError, setFournisseursError] = useState(false);
   // En modification, le fournisseur actuel n'est pas dans la liste : il est lu
-  // sur la fiche. Tant qu'il n'est pas connu, il n'est pas renvoyé (sinon une
-  // simple correction de prix effaçait le fournisseur par défaut).
-  const [supplierKnown, setSupplierKnown] = useState(!editing);
+  // sur la fiche. Il n'est renvoyé que si l'utilisateur en choisit un autre
+  // (sinon une simple correction de prix effaçait le fournisseur par défaut).
   const [supplierTouched, setSupplierTouched] = useState(false);
   const supplierTouchedRef = useRef(false);
   const editingId = editing?.id ?? null;
@@ -1594,7 +1795,7 @@ function ProductFormDialog({
         .then((id) => {
           if (ignore) return;
           setValues((v) => (supplierTouchedRef.current ? v : { ...v, fournisseur_id: id ? String(id) : NO_SUPPLIER }));
-          setSupplierKnown(true);
+          setFournisseurInitial(id ? String(id) : NO_SUPPLIER);
         })
         .catch(() => {
           /* Fournisseur actuel inconnu : non renvoyé sauf choix explicite. */
@@ -1606,10 +1807,18 @@ function ProductFormDialog({
   }, [editingId]);
 
   const set = (key: keyof ProductFormValues) => (value: string) => setValues((v) => ({ ...v, [key]: value }));
+  // Lot 10-B : alerte (pas de blocage, c'est 10-C) quand le prix de vente passe sous le coût.
+  const coutReference = coutFige && editing ? editing.prix_achat : Number(values.prix_achat || 0);
+  const prixVente = Number(values.prix_vente || 0);
+  const venteSousCout = showPrices && coutReference > 0 && prixVente > 0 && prixVente < coutReference;
+  // Lot 10-E : un EAN-13 à la clé fausse est signalé, jamais bloqué.
+  const codeSaisi = values.code_barre.trim();
+  const eanInvalide = /^\d{13}$/.test(codeSaisi) && !isValidEan13(codeSaisi);
 
   const validate = (): ProductFormErrors => {
     const next: ProductFormErrors = {};
-    if (!values.reference.trim()) next.reference = 'Saisissez la référence du produit.';
+    // Lot 10-E : la référence est facultative à la création (l'API en donne une).
+    if (editing && !values.reference.trim()) next.reference = 'Saisissez la référence du produit.';
     if (!values.nom.trim()) next.nom = 'Saisissez le nom du produit.';
     if (showPrices && !values.prix_vente.trim()) next.prix_vente = 'Saisissez le prix de vente.';
     if (!/^\d+$/.test(values.stock_min.trim())) next.stock_min = 'Saisissez un stock minimum en nombre entier.';
@@ -1636,23 +1845,28 @@ function ProductFormDialog({
     const nom = values.nom.trim();
     try {
       if (editing) {
-        await produitService.update(editing.id, {
-          reference: values.reference.trim(),
-          nom,
-          code_barre: values.code_barre.trim(),
-          description: values.description,
-          categorie: values.categorie.trim() || null,
-          ...(showPrices
-            ? { prix_achat: Number(values.prix_achat || 0), prix_vente: Number(values.prix_vente) }
-            : {}),
-          stock_min: Number(values.stock_min),
-          ...(supplierKnown || supplierTouched ? { fournisseur_id: fournisseurId } : {}),
-        });
+        const change = (key: keyof ProductFormValues) => values[key] !== initial[key];
+        const modifs: Parameters<typeof produitService.update>[1] = {
+          ...(change('reference') ? { reference: values.reference.trim() } : {}),
+          ...(change('nom') ? { nom } : {}),
+          ...(change('code_barre') ? { code_barre: values.code_barre.trim() } : {}),
+          ...(change('description') ? { description: values.description } : {}),
+          ...(change('categorie') ? { categorie: values.categorie.trim() || null } : {}),
+          ...(showPrices && !coutFige && change('prix_achat') ? { prix_achat: Number(values.prix_achat || 0) } : {}),
+          ...(showPrices && change('prix_vente') ? { prix_vente: Number(values.prix_vente) } : {}),
+          ...(change('stock_min') ? { stock_min: Number(values.stock_min) } : {}),
+          ...(supplierTouched && values.fournisseur_id !== fournisseurInitial ? { fournisseur_id: fournisseurId } : {}),
+        };
+        if (Object.keys(modifs).length === 0) {
+          onClose();
+          return;
+        }
+        await produitService.update(editing.id, modifs, { version: editing.updated_at });
         toast.success(`Produit « ${nom} » enregistré`);
       } else {
         const initialStock = Number(values.initial_stock || 0);
         await produitService.create({
-          reference: values.reference.trim(),
+          ...(values.reference.trim() ? { reference: values.reference.trim() } : {}),
           nom,
           code_barre: values.code_barre.trim(),
           description: values.description,
@@ -1671,6 +1885,18 @@ function ProductFormDialog({
       }
       onSaved();
     } catch (err) {
+      // Lot 10-E : une référence déjà prise se dit sous le champ, qui reprend le focus.
+      if (getErrorCode(err) === 'REFERENCE_EXISTE') {
+        setErrors({ reference: getErrorMessage(err, 'Cette référence est déjà utilisée.') });
+        document.getElementById('produit-reference')?.focus();
+        return;
+      }
+      // Lot 10-B : du stock a été valorisé depuis l'ouverture de la fiche.
+      if (getErrorCode(err) === 'COUT_VALORISE') {
+        setErrors({ prix_achat: getErrorMessage(err, 'Ce coût se change par « Corriger le coût ».') });
+        document.getElementById('produit-prix_achat')?.focus();
+        return;
+      }
       toast.error(getErrorMessage(err, 'Impossible d’enregistrer le produit. Réessayez.'));
     } finally {
       setSubmitting(false);
@@ -1709,19 +1935,24 @@ function ProductFormDialog({
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             {field(
               'reference',
-              <>
-                Référence
-                <RequiredMark />
-              </>,
+              editing ? (
+                <>
+                  Référence
+                  <RequiredMark />
+                </>
+              ) : (
+                'Référence'
+              ),
               <Input
                 id="produit-reference"
                 value={values.reference}
                 onChange={(e) => set('reference')(e.target.value)}
-                placeholder="Ex. : REF-001"
+                placeholder={editing ? 'Ex. : REF-001' : 'Laissée vide : P-00001…'}
                 autoComplete="off"
-                required
+                required={!!editing}
                 {...fieldErrorProps('produit-reference', errors.reference)}
-              />
+              />,
+              editing ? undefined : 'Facultative : une référence est donnée si vous la laissez vide'
             )}
             {field(
               'nom',
@@ -1745,11 +1976,25 @@ function ProductFormDialog({
                 id="produit-code_barre"
                 value={values.code_barre}
                 onChange={(e) => set('code_barre')(e.target.value)}
+                // Lot 10-E : la douchette termine par Entrée. Elle enregistrait la
+                // fiche à moitié remplie ; elle passe maintenant au champ suivant.
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    document.getElementById('produit-categorie')?.focus();
+                  }
+                }}
                 placeholder="Ex. : 3245678901234"
                 inputMode="numeric"
                 autoComplete="off"
               />,
-              'Scannez-le ou saisissez-le : il permet de retrouver le produit à la vente'
+              eanInvalide ? (
+                <span className="text-warning-700">
+                  Ce code a 13 chiffres mais sa clé de contrôle est fausse : vérifiez-le (il reste enregistrable)
+                </span>
+              ) : (
+                'Scannez-le ou saisissez-le : il permet de retrouver le produit à la vente'
+              )
             )}
             {field(
               'categorie',
@@ -1808,7 +2053,26 @@ function ProductFormDialog({
               />,
               'Sous ce seuil, le produit passe en «\u00A0Stock bas\u00A0»'
             )}
+            {showPrices && coutFige && editing && (
+              <div className="space-y-1.5">
+                <p className="text-sm font-medium leading-none">Coût moyen</p>
+                <div className="flex min-h-10 flex-wrap items-center gap-3">
+                  <Money value={editing.prix_achat} />
+                  {onCorrigerCout && (
+                    <Button type="button" variant="outline" size="sm" onClick={() => onCorrigerCout(editing)}>
+                      Corriger le coût
+                    </Button>
+                  )}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {editing.cout_a_renseigner
+                    ? 'Une partie du stock est sans coût : « Corriger le coût » la valorise'
+                    : 'Le stock est valorisé à ce coût, qui suit les réceptions'}
+                </p>
+              </div>
+            )}
             {showPrices &&
+              !coutFige &&
               field(
                 'prix_achat',
                 'Prix d’achat',
@@ -1817,7 +2081,10 @@ function ProductFormDialog({
                   value={values.prix_achat}
                   onChange={set('prix_achat')}
                   {...fieldErrorProps('produit-prix_achat', errors.prix_achat)}
-                />
+                />,
+                editing?.cout_a_renseigner ? (
+                  <span className="text-warning-700">Du stock est sans coût : ce prix d’achat le valorisera</span>
+                ) : undefined
               )}
             {showPrices &&
               field(
@@ -1832,7 +2099,12 @@ function ProductFormDialog({
                   onChange={set('prix_vente')}
                   required
                   {...fieldErrorProps('produit-prix_vente', errors.prix_vente)}
-                />
+                />,
+                venteSousCout ? (
+                  <span className="text-warning-700">
+                    Sous le coût ({formatCurrency(coutReference)}) : chaque vente perd de l’argent
+                  </span>
+                ) : undefined
               )}
             {!editing && (
               <>
@@ -1886,13 +2158,17 @@ function ProductFormDialog({
           {editing && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2 text-sm">
               <span>
-                Stock affiché : <span className="font-medium tabular-nums">{formatNumber(editing.stock)}</span>. Pour
-                le corriger, ajustez-le avec un motif.
+                Stock affiché : <span className="font-medium tabular-nums">{formatNumber(editing.stock)}</span>.{' '}
+                {onAdjustStock
+                  ? 'Pour le corriger, ajustez-le avec un motif.'
+                  : 'Pour le corriger, comptez-le dans un inventaire.'}
               </span>
-              <Button type="button" variant="outline" className="gap-1.5" onClick={() => onAdjustStock(editing)}>
-                <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
-                Ajuster le stock
-              </Button>
+              {onAdjustStock && (
+                <Button type="button" variant="outline" className="gap-1.5" onClick={() => onAdjustStock(editing)}>
+                  <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+                  Ajuster le stock
+                </Button>
+              )}
             </div>
           )}
 
@@ -2086,23 +2362,36 @@ function HistoryDialog({
                       <p className="text-xs text-muted-foreground">
                         {formatDateTime(m.date_mouvement)}
                         {where ? ` · ${where}` : ''}
+                        {m.utilisateur_nom ? ` · ${m.utilisateur_nom}` : ''}
                       </p>
-                      {m.raison && <p className="break-words text-xs text-muted-foreground">Motif : {m.raison}</p>}
+                      {(m.motif_code || m.raison) && (
+                        <p className="break-words text-xs text-muted-foreground">
+                          Motif : {[m.motif_code ? MOTIF_LABELS[m.motif_code] ?? m.motif_code : null, m.raison].filter(Boolean).join(' — ')}
+                        </p>
+                      )}
                     </div>
                     <div className="shrink-0 text-right">
-                      <p
-                        className={cn(
-                          'text-sm font-medium tabular-nums',
-                          entrant ? 'text-success-700' : quantite < 0 ? 'text-danger-700' : undefined
-                        )}
-                      >
-                        {entrant ? '+' : quantite < 0 ? MINUS : ''}
-                        {formatNumber(Math.abs(quantite))}
-                        <span className="sr-only">{entrant ? ' entrée' : quantite < 0 ? ' sortie' : ''}</span>
-                      </p>
-                      {m.stock_avant !== null && m.stock_apres !== null && (
+                      {quantite !== 0 && (
+                        <p
+                          className={cn(
+                            'text-sm font-medium tabular-nums',
+                            entrant ? 'text-success-700' : 'text-danger-700'
+                          )}
+                        >
+                          {entrant ? '+' : MINUS}
+                          {formatNumber(Math.abs(quantite))}
+                          <span className="sr-only">{entrant ? ' entrée' : ' sortie'}</span>
+                        </p>
+                      )}
+                      {m.stock_avant !== null && m.stock_apres !== null && quantite !== 0 && (
                         <p className="text-xs tabular-nums text-muted-foreground">
                           Stock : {formatNumber(num(m.stock_avant))} → {formatNumber(num(m.stock_apres))}
+                        </p>
+                      )}
+                      {m.valeur !== undefined && m.valeur !== null && (
+                        <p className="text-xs tabular-nums text-muted-foreground">
+                          Valeur : {num(m.valeur) > 0 ? '+' : num(m.valeur) < 0 ? MINUS : ''}
+                          {formatCurrency(Math.abs(num(m.valeur)))}
                         </p>
                       )}
                     </div>
@@ -2142,12 +2431,12 @@ function PurchaseInfoDialog({ product, onClose }: { product: InventoryProduct; o
     void load();
   }, [load]);
 
-  const history = info
-    ? [
-        ...(info.purchase_history ?? []).map((item) => ({ ...item, source: 'Facture fournisseur' })),
-        ...(info.order_history ?? []).map((item) => ({ ...item, source: 'Commande fournisseur' })),
-      ].sort((a, b) => new Date(b.date ?? 0).getTime() - new Date(a.date ?? 0).getTime())
-    : [];
+  // Lot 16-A : une commande n'est pas un achat ; l'API rend réceptions et
+  // factures saisies seules, les plus récentes d'abord.
+  const history = (info?.purchase_history ?? []).map((item) => ({
+    ...item,
+    source: item.source === 'reception' ? 'Réception' : 'Facture fournisseur',
+  }));
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -2235,7 +2524,7 @@ function PurchaseInfoDialog({ product, onClose }: { product: InventoryProduct; o
                     compact
                     icon={Package}
                     title="Aucun achat enregistré pour ce produit"
-                    description="Les commandes et factures fournisseur de ce produit apparaîtront ici"
+                    description="Les réceptions et factures fournisseur de ce produit apparaîtront ici"
                   />
                 ) : (
                   <Table aria-label="Derniers achats" containerClassName="rounded-md border">

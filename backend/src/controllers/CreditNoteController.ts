@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { CreditNoteService } from '../services/CreditNoteService';
 import { pdfService } from '../services/PDFService';
 import { AuthRequest } from '../middleware/auth';
-import { businessStatusOf, respondWithError } from '../utils/errors';
+import { businessStatusOf, rejouerSurInterblocage, respondWithError } from '../utils/errors';
 
 const creditNoteService = new CreditNoteService();
 
@@ -64,8 +64,9 @@ export class CreditNoteController {
         return;
       }
 
-      const result = await creditNoteService.createFromRetour(retour_id, req.user!.id, req);
-      res.status(201).json({ success: true, data: result, message: `Avoir ${result.numero_avoir} créé` });
+      const result = await rejouerSurInterblocage(() => creditNoteService.createFromRetour(retour_id, req.user!.id, req));
+      // Lot 05-B : la phrase dit ce qui a été déduit de la facture d'origine.
+      res.status(201).json({ success: true, data: result, message: result.message });
     } catch (error: any) {
       respondWithError(res, error, 'création avoir depuis retour', 'Erreur serveur');
     }
@@ -81,7 +82,7 @@ export class CreditNoteController {
         return;
       }
 
-      const result = await creditNoteService.createManual({
+      const result = await rejouerSurInterblocage(() => creditNoteService.createManual({
         tiers_id: resolvedTiersId,
         facture_origine_id,
         retour_id,
@@ -91,9 +92,9 @@ export class CreditNoteController {
         location_id,
         cree_par: req.user?.id,
         req,
-      });
+      }));
 
-      res.status(201).json({ success: true, data: result });
+      res.status(201).json({ success: true, data: result, message: result.message });
     } catch (error: any) {
       respondWithError(res, error, 'création avoir', 'Erreur lors de la création de l\'avoir');
     }
@@ -106,7 +107,7 @@ export class CreditNoteController {
         res.status(400).json({ success: false, error: 'Choisissez le nouveau statut.' });
         return;
       }
-      await creditNoteService.updateStatut(parseInt(req.params.id), statut, req);
+      await rejouerSurInterblocage(() => creditNoteService.updateStatut(parseInt(req.params.id), statut, req));
       res.json({ success: true, message: 'Statut mis à jour' });
     } catch (error: any) {
       respondWithError(res, error, 'statut avoir', 'Erreur serveur');
@@ -118,20 +119,23 @@ export class CreditNoteController {
       await creditNoteService.delete(parseInt(req.params.id), req);
       res.json({ success: true, message: 'Avoir supprimé' });
     } catch (error: any) {
-      console.error('CreditNoteController:', error);
-      res.status(500).json({ success: false, error: 'Erreur serveur' });
+      // 404, et 409 AVOIR_UTILISE pour un avoir qui a servi (lot 05-A/1).
+      respondWithError(res, error, 'suppression avoir', 'Erreur serveur');
     }
   }
 
   static async applyToFacture(req: AuthRequest, res: Response): Promise<void> {
     try {
       const { id } = req.params;
-      const { facture_id } = req.body;
+      const { facture_id, montant, reste_lu } = req.body;
       if (!facture_id) {
         res.status(400).json({ success: false, error: 'Choisissez la facture sur laquelle imputer l’avoir.' });
         return;
       }
-      const result = await creditNoteService.applyToFacture(parseInt(id), parseInt(facture_id), req);
+      // Lot 05-B (D5) : le montant choisi est déduit, et lui seul.
+      const result = await rejouerSurInterblocage(() =>
+        creditNoteService.applyToFacture(parseInt(id), parseInt(facture_id), { montant, reste_lu }, req)
+      );
       res.json({ success: true, data: result, message: result.message });
     } catch (error: any) {
       respondWithError(res, error, 'application avoir');
@@ -139,20 +143,24 @@ export class CreditNoteController {
   }
 
   /**
-   * POST /api/avoirs/:id/rembourser (admin, manager) — pay a valid, unused
-   * credit note back (E3). 201 with the server sentence in `message`; errors
-   * carry `code` (CAISSE_FERMEE, CAISSE_INTROUVABLE, AVOIR_DEJA_UTILISE,
-   * AVOIR_ANNULE, AVOIR_NON_VALIDE, STALE_CASH_SESSION) for the UI.
+   * POST /api/avoirs/:id/rembourser (admin, manager) — pay a valid credit
+   * note back (E3), at most the money its sale received (lot 05-B). 201 with
+   * the server sentence in `message`; errors carry `code` (CAISSE_FERMEE,
+   * CAISSE_INTROUVABLE, AVOIR_DEJA_UTILISE, AVOIR_ANNULE, AVOIR_NON_VALIDE,
+   * AVOIR_MODIFIE, AVOIR_NON_REMBOURSABLE, REMBOURSEMENT_DEPASSE,
+   * STALE_CASH_SESSION) for the UI.
    */
   static async rembourser(req: AuthRequest, res: Response): Promise<void> {
     try {
-      const result = await creditNoteService.rembourser(parseInt(req.params.id), {
+      const result = await rejouerSurInterblocage(() => creditNoteService.rembourser(parseInt(req.params.id), {
         methode_paiement: req.body.methode_paiement,
+        montant: req.body.montant,
+        reste_lu: req.body.reste_lu,
         notes: req.body.notes,
         reference: req.body.reference,
         userId: req.user?.id ?? null,
         req,
-      });
+      }));
       res.status(201).json({ success: true, data: result, message: result.message });
     } catch (error: any) {
       const status = businessStatusOf(error);

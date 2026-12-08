@@ -1,5 +1,7 @@
 import pool from '../db/connection';
-import { logAudit } from '../middleware/audit';
+import { userLocationIds } from '../middleware/permissions';
+import { boutiquesDeVente } from './StockMagasinService';
+import { AuditService } from './AuditService';
 import { logger } from '../utils/logger';
 import { businessError } from '../utils/errors';
 import { checkPeriodIsOpen } from './PeriodService';
@@ -176,38 +178,15 @@ export class CaisseMagasinService {
     
     if (userRole === 'admin' || userRole === 'manager') return 'admin';
     
-    // Check user_location_roles (graceful fallback if table missing)
-    try {
-      const { rows } = await pool.query(
-        `SELECT role_at_location FROM user_location_roles
-         WHERE utilisateur_id = $1
-         AND location_id = (SELECT location_id FROM magasins WHERE id = $2)`,
-        [userId, magasinId]
-      );
-
-      if (rows.length > 0 && ['magasin_staff', 'both'].includes(rows[0].role_at_location)) {
-        return 'magasin_staff';
-      }
-    } catch (err: any) {
-      // Table probably missing — log and fall through to legacy check
-      logger.warn({ err: err.message }, 'user_location_roles query failed, falling back');
-    }
-
-    // Fallback: check utilisateur_locations
-    const { rows: fallbackRows } = await pool.query(
-      `SELECT ul.location_id 
-       FROM utilisateur_locations ul
-       JOIN magasins m ON m.location_id = ul.location_id
-       WHERE ul.utilisateur_id = $1 AND m.id = $2`,
-      [userId, magasinId]
-    );
-
-    if (fallbackRows.length > 0) {
-      // Check if user has magasin_staff role
-      if (userRole === 'magasin_staff' || userRole === 'caissier') return 'magasin_staff';
-    }
-
-    return 'none';
+    // Lot 13-C : affecté à la boutique de cette caisse (une seule table), et
+    // de métier vendeur ou caissier — un compte dépôt affecté à une boutique
+    // n'y tient pas la caisse. Lot 13-D1 : même règle que la vente (un compte
+    // sans aucune affectation tient la caisse du seul magasin actif).
+    if (userRole !== 'magasin_staff' && userRole !== 'caissier') return 'none';
+    const { rows } = await pool.query('SELECT location_id FROM magasins WHERE id = $1', [magasinId]);
+    if (rows.length === 0) return 'none';
+    const boutiques = await boutiquesDeVente({ id: userId, role: userRole });
+    return boutiques.some((b) => b.id === Number(rows[0].location_id)) ? 'magasin_staff' : 'none';
   }
 
   /**
@@ -253,19 +232,25 @@ export class CaisseMagasinService {
       await client.query('COMMIT');
 
       // Audit log
-      await logAudit({
-        utilisateur_id: input.user_id,
+      await AuditService.noter({
+        userId: input.user_id,
         action: 'create',
-        table_name: 'sessions_caisse',
-        record_id: rows[0].id,
-        new_values: { magasin_id: input.magasin_id, fond_initial: input.fond_initial },
+        table: 'sessions_caisse',
+        recordId: rows[0].id,
+        apres: { magasin_id: input.magasin_id, fond_initial: input.fond_initial },
       });
 
       logger.info({ sessionId: rows[0].id, magasinId: input.magasin_id }, 'Session caisse ouverte');
 
       return rows[0];
-    } catch (error) {
+    } catch (error: any) {
       await client.query('ROLLBACK');
+      // Lot 29-B : deux ouvertures simultanées (le navigateur renvoie seul une
+      // requête coupée) — l'index unique « une ouverte par magasin » arrête la
+      // seconde ; c'est le même refus que la vérification ci-dessus, pas un 500.
+      if (error?.code === '23505' && error?.constraint === 'idx_sessions_une_ouverte_par_magasin') {
+        throw businessError(409, 'Une session est déjà ouverte pour ce magasin. Veuillez la clôturer avant d\'ouvrir une nouvelle session.');
+      }
       throw error;
     } finally {
       client.release();
@@ -328,7 +313,9 @@ export class CaisseMagasinService {
       await client.query('BEGIN');
 
       const { rows: sessionRows } = await client.query(
-        `SELECT * FROM sessions_caisse WHERE id = $1 AND statut = 'ouverte' FOR UPDATE`,
+        // Lot 08-A : NO KEY UPDATE — exclusif entre écritures de la session,
+        // compatible avec le KEY SHARE que pose chaque paiement qui la référence.
+        `SELECT * FROM sessions_caisse WHERE id = $1 AND statut = 'ouverte' FOR NO KEY UPDATE`,
         [input.session_id]
       );
 
@@ -416,12 +403,12 @@ export class CaisseMagasinService {
 
       await client.query('COMMIT');
 
-      await logAudit({
-        utilisateur_id: input.user_id,
+      await AuditService.noter({
+        userId: input.user_id,
         action: 'update',
-        table_name: 'sessions_caisse',
-        record_id: input.session_id,
-        new_values: { statut: 'cloturee', ecart, fond_final_compte: input.fond_final_compte },
+        table: 'sessions_caisse',
+        recordId: input.session_id,
+        apres: { statut: 'cloturee', ecart, fond_final_compte: input.fond_final_compte },
       });
 
       logger.info({ sessionId: input.session_id, ecart, expectedCash }, 'Session caisse clôturée');
@@ -470,9 +457,13 @@ export class CaisseMagasinService {
       if (existing.length > 0) return existing[0];
     }
 
-    // Lock session row to serialize concurrent inserts within same session
+    // Lock session row to serialize concurrent inserts within same session.
+    // Lot 08-A : FOR UPDATE entrait en conflit avec le verrou KEY SHARE que la
+    // clé étrangère `paiements.session_caisse_id` pose sur la même ligne : deux
+    // caissiers qui encaissaient ensemble s'interbloquaient (erreur 500).
+    // NO KEY UPDATE reste exclusif entre mouvements, sans ce conflit.
     const { rows: sessionRows } = await client.query(
-      'SELECT id, magasin_id, fond_initial, statut, date_ouverture FROM sessions_caisse WHERE id = $1 FOR UPDATE',
+      'SELECT id, magasin_id, fond_initial, statut, date_ouverture FROM sessions_caisse WHERE id = $1 FOR NO KEY UPDATE',
       [input.session_caisse_id]
     );
 
@@ -542,6 +533,27 @@ export class CaisseMagasinService {
         input.idempotency_key || null,
       ]
     );
+
+    // Lot 26-A1 : une sortie ou un apport de tiroir sans pièce d'origine n'a
+    // que cette ligne pour preuve (avant : aucune trace). Les mouvements
+    // rattachés à une pièce (paiement, dépense, acompte) sont tracés par elle.
+    if (input.reference_type == null || input.reference_id == null) {
+      await AuditService.trace(client, {
+        userId: input.user_id ?? null,
+        action: input.categorie,
+        table: 'mouvements_caisse',
+        recordId: rows[0].id,
+        montant: input.montant,
+        motif: input.libelle,
+        magasinId: session.magasin_id,
+        apres: {
+          type: input.type,
+          methode_paiement: input.methode_paiement,
+          session_caisse_id: input.session_caisse_id,
+          solde_apres: soldeApres,
+        },
+      });
+    }
 
     // Post the cash movement to the general journal (double-entry).
     await this.postMouvementToGL(client, input);
@@ -732,28 +744,13 @@ export class CaisseMagasinService {
       return rows;
     }
 
-    // Everyone else only sees magasins for locations they are assigned to.
-    // Gather assigned location ids from both assignment tables (graceful if one is missing).
-    const locationIds = new Set<number>();
-    try {
-      const { rows } = await pool.query(
-        'SELECT location_id FROM user_location_roles WHERE utilisateur_id = $1',
-        [userId]
-      );
-      rows.forEach((r) => r.location_id != null && locationIds.add(r.location_id));
-    } catch {
-      /* table may not exist in some environments */
-    }
-    try {
-      const { rows } = await pool.query(
-        'SELECT location_id FROM utilisateur_locations WHERE utilisateur_id = $1',
-        [userId]
-      );
-      rows.forEach((r) => r.location_id != null && locationIds.add(r.location_id));
-    } catch {
-      /* table may not exist in some environments */
-    }
-
+    // Les autres ne voient que les caisses des boutiques où ils sont affectés
+    // (lot 13-C) ; vendeur et caissier : celles où ils vendent (lot 13-D1).
+    const locationIds = new Set(
+      userRole === 'magasin_staff' || userRole === 'caissier'
+        ? (await boutiquesDeVente({ id: userId, role: userRole })).map((b) => b.id)
+        : await userLocationIds({ id: userId, role: userRole }, { type: 'magasin' })
+    );
     if (locationIds.size === 0) return [];
 
     const { rows } = await pool.query(

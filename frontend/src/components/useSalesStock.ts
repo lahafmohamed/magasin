@@ -8,6 +8,8 @@ export interface SalesLocation {
   code: string;
   nom: string;
   est_principal: boolean;
+  /** Lot 13-D1 : boutique par défaut du vendeur (fiche Utilisateurs). */
+  est_defaut?: boolean;
 }
 
 interface StockLevel {
@@ -87,9 +89,12 @@ export function useLocationStock(locationId: number | null | undefined) {
   return { stockMap, state, reload, stockOf };
 }
 
-/** Choix par défaut : l'emplacement courant s'il existe encore, sinon le principal, sinon le premier. */
+/**
+ * Choix par défaut : l'emplacement courant s'il existe encore, sinon la boutique
+ * par défaut du vendeur (lot 13-D1), sinon le principal, sinon le premier.
+ */
 export function defaultLocationId(list: SalesLocation[], current: number | null | undefined): number | null {
   if (current && list.some((l) => l.id === current)) return current;
-  const def = list.find((l) => l.est_principal) ?? list[0];
+  const def = list.find((l) => l.est_defaut) ?? list.find((l) => l.est_principal) ?? list[0];
   return def ? def.id : null;
 }

@@ -182,14 +182,16 @@ describe('E1 — un paiement règle la facture sur laquelle il est enregistré',
     const result = await creditNoteService.applyToFacture(avoirId, b);
 
     expect(result.montant_impute).toBe(10000);
-    expect(result.credit_client).toBe(0);
+    expect(result.reste_avoir).toBe(0);
     expect(result.reste_du).toBe(20000);
-    expect(plain(result.message)).toMatch(/^Avoir AVT-E1-.* imputé sur la facture TEST-FAC-E1-.* : 10 000 FCFA\. Reste dû : 20 000 FCFA\.$/);
+    expect(plain(result.message)).toMatch(/^Avoir AVT-E1-.* déduit de la facture TEST-FAC-E1-.* : 10 000 FCFA\. Reste dû : 20 000 FCFA\.$/);
     expect(await facture(b)).toEqual({ paye: 10000, reste: 20000, statut: 'partielle' });
     expect(await facture(a)).toEqual({ paye: 0, reste: 40000, statut: 'en_attente' });
   });
 
-  it('la part d’un avoir que la facture choisie ne peut pas prendre devient un crédit réparti du plus ancien au plus récent', async () => {
+  // Lot 05-B (D5) : la part que la facture choisie ne prend pas reste sur
+  // l'avoir — elle partait sur les plus vieilles factures du client.
+  it('la part d’un avoir que la facture choisie ne peut pas prendre reste sur l’avoir', async () => {
     const tiersId = await newClient('avoir-reliquat');
     const a = await newFacture(tiersId, 40000, 2);
     const b = await newFacture(tiersId, 5000, 1);
@@ -198,11 +200,11 @@ describe('E1 — un paiement règle la facture sur laquelle il est enregistré',
     const result = await creditNoteService.applyToFacture(avoirId, b);
 
     expect(result.montant_impute).toBe(5000);
-    expect(result.credit_client).toBe(3000);
+    expect(result.reste_avoir).toBe(3000);
     expect(result.statut_facture).toBe('payee');
-    expect(plain(result.message)).toContain('Les 3 000 FCFA restants passent au crédit du client.');
+    expect(plain(result.message)).toContain('L’avoir garde 3 000 FCFA.');
     expect(await facture(b)).toEqual({ paye: 5000, reste: 0, statut: 'payee' });
-    expect(await facture(a)).toEqual({ paye: 3000, reste: 37000, statut: 'partielle' });
+    expect(await facture(a)).toEqual({ paye: 0, reste: 40000, statut: 'en_attente' });
   });
 
   /**

@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { DevisService } from '../services/DevisService';
 import { pdfService } from '../services/PDFService';
 import { AuthRequest } from '../middleware/auth';
-import { businessStatusOf } from '../utils/errors';
+import { respondWithError } from '../utils/errors';
 
 const devisService = new DevisService();
 
@@ -10,7 +10,7 @@ export class DevisController {
 
   static async getAll(req: Request, res: Response): Promise<void> {
     try {
-      const { search, statut, tiers_id, client_id, page, limit, sort, order } = req.query;
+      const { search, statut, tiers_id, client_id, page, limit, sort, order, a_livrer } = req.query;
       const result = await devisService.getAll(
         search as string,
         statut as string,
@@ -18,7 +18,9 @@ export class DevisController {
         page ? parseInt(page as string) : 1,
         Math.min(200, (limit ? parseInt(limit as string) : 20) || 20),
         (sort as string) || 'date_devis',
-        (order as string) || 'DESC'
+        (order as string) || 'DESC',
+        // Lot 02-A : seulement les devis confirmés qui ont encore un reste à livrer.
+        a_livrer === 'true' || a_livrer === '1'
       );
       res.json({ success: true, data: result.data, pagination: result.pagination });
     } catch (error: any) {
@@ -77,6 +79,8 @@ export class DevisController {
         ? 400
         : 500;
       const payload: any = { success: false, error: msg };
+      // Lot 13-D1 : le code métier (HORS_AFFECTATION…) suit le message.
+      if (typeof error?.statusCode === 'number' && typeof error?.code === 'string') payload.code = error.code;
       if (Array.isArray(error?.offending_lines)) {
         payload.offending_lines = error.offending_lines;
       }
@@ -104,6 +108,8 @@ export class DevisController {
         ? 400
         : 500;
       const payload: any = { success: false, error: msg };
+      // Lot 13-D1 : le code métier (HORS_AFFECTATION…) suit le message.
+      if (typeof error?.statusCode === 'number' && typeof error?.code === 'string') payload.code = error.code;
       if (Array.isArray(error?.offending_lines)) {
         payload.offending_lines = error.offending_lines;
       }
@@ -122,46 +128,15 @@ export class DevisController {
         res.status(400).json({ success: false, error: 'Choisissez le nouveau statut.' });
         return;
       }
-      await devisService.updateStatut(parseInt(req.params.id), statut, req);
-      res.json({ success: true, message: 'Statut mis à jour' });
+      // Lot 01-A : `prolonger_jusqu_au` prolonge un devis expiré ; la réponse
+      // porte l'avertissement de crédit d'une confirmation, et un refus porte son
+      // code et ses détails (`DEVIS_EXPIRE` : validité, prix du catalogue changés).
+      const resultat = await devisService.updateStatut(parseInt(req.params.id), statut, req, {
+        prolongerJusquAu: req.body.prolonger_jusqu_au ?? null,
+      });
+      res.json({ success: true, message: 'Statut mis à jour', data: resultat });
     } catch (error: any) {
-      const status = typeof error?.statusCode === 'number' ? error.statusCode : 500;
-      if (status === 500) {
-        console.error('DevisController.updateStatut:', error);
-        res.status(500).json({ success: false, error: 'Erreur serveur' });
-        return;
-      }
-      res.status(status).json({ success: false, error: error.message, code: error?.code });
-    }
-  }
-
-  static async convertToFacture(req: AuthRequest, res: Response): Promise<void> {
-    try {
-      const result = await devisService.convertToFacture(parseInt(req.params.id), req.user!.id, req);
-      res.json({ success: true, data: result });
-    } catch (error: any) {
-      const msg = error?.message || 'Erreur lors de la conversion';
-      const businessStatus = businessStatusOf(error);
-      if (businessStatus) {
-        res.status(businessStatus).json({
-          success: false,
-          error: msg,
-          code: error?.code,
-        });
-        return;
-      }
-      const isBusinessError =
-        msg.includes('Devis non trouvé') ||
-        msg.includes('déjà converti') ||
-        msg.includes('Impossible de convertir') ||
-        msg.includes('must be accepted');
-
-      if (!isBusinessError) {
-        console.error('DevisController.convertToFacture:', error);
-        res.status(500).json({ success: false, error: 'Erreur serveur' });
-        return;
-      }
-      res.status(400).json({ success: false, error: msg });
+      respondWithError(res, error, 'DevisController.updateStatut', 'Erreur serveur');
     }
   }
 
@@ -170,8 +145,8 @@ export class DevisController {
       await devisService.delete(parseInt(req.params.id), req);
       res.json({ success: true, message: 'Devis supprimé' });
     } catch (error: any) {
-      console.error('DevisController:', error);
-      res.status(500).json({ success: false, error: 'Erreur serveur' });
+      // Lot 01-A : 404 et 409 du service arrivent tels quels (avant : tout en 500).
+      respondWithError(res, error, 'DevisController.delete', 'Erreur serveur');
     }
   }
 

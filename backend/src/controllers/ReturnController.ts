@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { consoleError } from '../utils/logError';
 import { returnService } from '../services/ReturnService';
 import { AuthRequest } from '../middleware/auth';
-import { businessStatusOf } from '../utils/errors';
+import { respondWithError } from '../utils/errors';
 
 export class ReturnController {
 
@@ -45,11 +45,15 @@ export class ReturnController {
         cree_par: authReq.user?.id,
         req,
       });
-      res.status(201).json({ success: true, data: result, message: 'Retour créé et stock mis à jour' });
+      // Le stock ne bouge qu'à l'approbation : le message le dit (il annonçait
+      // « stock mis à jour » à la création).
+      res.status(201).json({
+        success: true,
+        data: result,
+        message: `Retour ${result.numero_retour} enregistré : approuvez-le pour remettre les articles en stock.`,
+      });
     } catch (error: any) {
-      const status = businessStatusOf(error);
-      if (!status) consoleError('POST /api/retours', error);
-      res.status(status ?? 500).json({ success: false, error: status ? error.message : 'Erreur serveur' });
+      respondWithError(res, error, 'POST /api/retours', 'Erreur serveur');
     }
   }
 
@@ -70,9 +74,8 @@ export class ReturnController {
 
       res.json({ success: true, message: 'Statut mis à jour' });
     } catch (error: any) {
-      const status = businessStatusOf(error);
-      if (!status) consoleError('PUT /api/retours/:id/statut', error);
-      res.status(status ?? 500).json({ success: false, error: status ? error.message : 'Erreur serveur' });
+      // Code et détails suivent le message (FACTURE_ANNULEE, CREDIT_DEPASSE_FACTURE).
+      respondWithError(res, error, 'PUT /api/retours/:id/statut', 'Erreur serveur');
     }
   }
 

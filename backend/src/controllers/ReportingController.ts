@@ -30,6 +30,22 @@ export class ReportingController {
     }
   }
 
+  /** Lots 15-D et 12-F : « Pertes et écarts » (gérant, admin). Requête validée par `pertesRapportQuerySchema`. */
+  static async getPertes(req: Request, res: Response): Promise<void> {
+    try {
+      const { date_debut, date_fin, location_id } = req.query as Record<string, unknown>;
+      const data = await reportingService.getPertes(
+        String(date_debut),
+        String(date_fin),
+        location_id === undefined || location_id === '' ? null : Number(location_id)
+      );
+      res.json({ success: true, data });
+    } catch (error) {
+      consoleError('GET /api/reports/pertes', error);
+      res.status(500).json({ success: false, error: 'Erreur serveur' });
+    }
+  }
+
   static async getReceivablesAging(req: Request, res: Response): Promise<void> {
     try {
       const { page, limit } = parsePagination(req.query as Record<string, any>, { limit: 20 });

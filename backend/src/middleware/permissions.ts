@@ -1,52 +1,87 @@
+import type { Pool, PoolClient } from 'pg';
 import pool from '../db/connection';
 
 // ============================================
-// Location assignment helper
+// Affectations utilisateur ↔ emplacement (lot 13-C)
 //
-// The former role/permission matrix (ROLE_PERMISSIONS, requireRolePermission,
-// requireLocationAccess, requireDemandeOwnershipOrRole, ...) was removed when RBAC
-// was consolidated onto the single `authorize(roles)` mechanism in middleware/auth.
-// The only survivor is this location-assignment lookup, used by DemandeController to
-// filter demandes by the depot/magasin a user is assigned to. It reads the location
-// assignment tables (`user_location_roles` / `utilisateur_locations`), not the
-// dropped permission tables.
+// Une seule table, `user_location_roles` : où travaille un employé, et son
+// emplacement par défaut (`est_defaut`, un au plus). L'accès se lit dans
+// l'affectation, le métier dans le rôle du compte (`authorize`). L'ancienne
+// seconde table (`utilisateur_locations`, écran « Affectations ») et le rôle
+// par emplacement (`role_at_location`, toujours « both ») sont retirés par la
+// migration 128.
 // ============================================
 
+type Db = Pool | PoolClient;
+
+/** Rôles qui travaillent partout, sans affectation. */
+export const ROLES_TOUS_EMPLACEMENTS = ['admin', 'manager'];
+
+export interface UtilisateurAffecte {
+  id: number;
+  role?: string | null;
+}
+
 /**
- * Resolve a user's role at a specific location.
+ * Les emplacements où l'utilisateur travaille : tous pour l'admin et le
+ * gérant, ses affectations pour les autres. `type` restreint aux boutiques
+ * (`magasin`) ou aux dépôts (`depot`). Prend le client d'une transaction en
+ * cours quand il y en a une.
  */
-export async function getUserLocationRole(
-    userId: number,
-    locationId: number
-): Promise<'depot_staff' | 'magasin_staff' | 'both' | 'none'> {
-    try {
-        // Check user_location_roles first (canonical)
-        const { rows } = await pool.query(
-            `SELECT role_at_location FROM user_location_roles
-             WHERE utilisateur_id = $1 AND location_id = $2`,
-            [userId, locationId]
-        );
+export async function userLocationIds(
+  user: UtilisateurAffecte,
+  options: { type?: 'magasin' | 'depot'; db?: Db } = {}
+): Promise<number[]> {
+  const db = options.db ?? pool;
+  const tous = !!user.role && ROLES_TOUS_EMPLACEMENTS.includes(user.role);
+  const { rows } = await db.query(
+    `SELECT sl.id
+       FROM stock_locations sl
+      WHERE ($1::boolean OR EXISTS (
+              SELECT 1 FROM user_location_roles ulr
+               WHERE ulr.utilisateur_id = $2 AND ulr.location_id = sl.id))
+        AND ($3::text IS NULL OR sl.location_type = $3)
+        -- Lot 05-C/2 : le « Défectueux » d'une boutique n'est le poste de personne.
+        AND sl.location_type IS DISTINCT FROM 'defectueux'
+      ORDER BY sl.id`,
+    [tous, user.id, options.type ?? null]
+  );
+  return rows.map((r) => Number(r.id));
+}
 
-        if (rows.length > 0) {
-            return rows[0].role_at_location;
-        }
+/** L'utilisateur travaille-t-il à cet emplacement ? */
+export async function travailleA(
+  user: UtilisateurAffecte,
+  locationId: number | null | undefined,
+  db: Db = pool
+): Promise<boolean> {
+  if (!locationId) return false;
+  if (user.role && ROLES_TOUS_EMPLACEMENTS.includes(user.role)) return true;
+  const { rows } = await db.query(
+    'SELECT 1 FROM user_location_roles WHERE utilisateur_id = $1 AND location_id = $2',
+    [user.id, locationId]
+  );
+  return rows.length > 0;
+}
 
-        // Fallback: check utilisateur_locations with location_type inference
-        const { rows: fallbackRows } = await pool.query(
-            `SELECT ul.location_id, sl.location_type
-             FROM utilisateur_locations ul
-             JOIN stock_locations sl ON ul.location_id = sl.id
-             WHERE ul.utilisateur_id = $1 AND ul.location_id = $2`,
-            [userId, locationId]
-        );
+export interface Affectation {
+  id: number;
+  code: string | null;
+  nom: string;
+  location_type: string | null;
+  actif: boolean;
+  est_defaut: boolean;
+}
 
-        if (fallbackRows.length > 0) {
-            const locationType = fallbackRows[0].location_type;
-            return locationType === 'depot' ? 'depot_staff' : 'magasin_staff';
-        }
-
-        return 'none';
-    } catch {
-        return 'none';
-    }
+/** Les affectations d'un utilisateur, défaut en tête (fiche, `/auth/me`). */
+export async function affectationsDe(userId: number, db: Db = pool): Promise<Affectation[]> {
+  const { rows } = await db.query(
+    `SELECT sl.id, sl.code, sl.nom, sl.location_type, sl.actif, ulr.est_defaut
+       FROM user_location_roles ulr
+       JOIN stock_locations sl ON sl.id = ulr.location_id
+      WHERE ulr.utilisateur_id = $1
+      ORDER BY ulr.est_defaut DESC, sl.nom`,
+    [userId]
+  );
+  return rows.map((r) => ({ ...r, id: Number(r.id) }));
 }

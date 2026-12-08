@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { AdminUserService } from '../services/AdminUserService';
 import { AuthRequest } from '../middleware/auth';
 import { logger } from '../utils/logger';
+import { businessStatusOf, respondWithError } from '../utils/errors';
 
 export class AdminUserController {
   static async getUsers(req: Request, res: Response): Promise<void> {
@@ -45,9 +46,13 @@ export class AdminUserController {
         return;
       }
 
-      const user = await AdminUserService.createUser(req.body, (req as AuthRequest).user?.id);
+      const user = await AdminUserService.createUser(req.body, (req as AuthRequest).user?.id, req);
       res.status(201).json({ success: true, data: user, message: 'Utilisateur créé avec succès' });
     } catch (error: any) {
+      if (businessStatusOf(error)) {
+        respondWithError(res, error, 'Error creating user');
+        return;
+      }
       logger.error({ err: error }, 'Error creating user');
       if (error.code === '23505') { // unique violation
         res.status(409).json({ success: false, error: "Ce nom d'utilisateur existe déjà" });
@@ -60,9 +65,13 @@ export class AdminUserController {
   static async updateUser(req: Request, res: Response): Promise<void> {
     try {
       const id = parseInt(req.params.id);
-      await AdminUserService.updateUser(id, req.body, (req as AuthRequest).user?.id);
+      await AdminUserService.updateUser(id, req.body, (req as AuthRequest).user?.id, req);
       res.json({ success: true, message: 'Utilisateur mis à jour avec succès' });
     } catch (error) {
+      if (businessStatusOf(error)) {
+        respondWithError(res, error, 'Error updating user');
+        return;
+      }
       logger.error({ err: error }, 'Error updating user');
       res.status(500).json({ success: false, error: "Erreur lors de la mise à jour de l'utilisateur" });
     }

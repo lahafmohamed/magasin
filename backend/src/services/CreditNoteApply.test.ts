@@ -8,6 +8,9 @@ import { TestDB } from '../test/helpers';
  * l'acompte intermédiaire était inséré sans `montant_restant`, colonne NOT NULL
  * sans défaut depuis la migration 048 — la requête partait en 500 avant que le
  * moteur FIFO ne puisse répartir le crédit.
+ *
+ * Lot 05-B : la déduction est un paiement d'origine « avoir » sur la facture
+ * choisie (plus d'acompte intermédiaire, plus de répartition FIFO).
  */
 describe('CreditNoteService.applyToFacture', () => {
   let tiersId: number;
@@ -32,6 +35,7 @@ describe('CreditNoteService.applyToFacture', () => {
   });
 
   afterAll(async () => {
+    await pool.query('DELETE FROM paiements WHERE avoir_id = $1', [avoirId]);
     await pool.query('UPDATE factures_avoir SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1', [avoirId]);
     await pool.query('UPDATE factures SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1', [factureId]);
     await pool.query('UPDATE tiers SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1', [tiersId]);
@@ -41,11 +45,18 @@ describe('CreditNoteService.applyToFacture', () => {
     await creditNoteService.applyToFacture(avoirId, factureId);
 
     const { rows: [avoir] } = await pool.query(
-      'SELECT statut, facture_appliquee_id FROM factures_avoir WHERE id = $1',
+      'SELECT statut, montant_impute FROM factures_avoir WHERE id = $1',
       [avoirId]
     );
     expect(avoir.statut).toBe('utilise');
-    expect(avoir.facture_appliquee_id).toBe(factureId);
+    expect(Number(avoir.montant_impute)).toBe(20000);
+    const { rows: deductions } = await pool.query(
+      'SELECT facture_id, montant, methode_paiement, source FROM paiements WHERE avoir_id = $1',
+      [avoirId]
+    );
+    expect(deductions.map((d) => [d.facture_id, Number(d.montant), d.methode_paiement, d.source])).toEqual([
+      [factureId, 20000, 'avoir', 'avoir'],
+    ]);
 
     const { rows: [facture] } = await pool.query(
       'SELECT remaining_due, statut FROM factures WHERE id = $1',

@@ -1,5 +1,5 @@
 import pool from '../db/connection';
-import { logAudit } from '../middleware/audit';
+import { AuditService } from './AuditService';
 import { businessError } from '../utils/errors';
 import { nextInternalBarcode } from './NumberingService';
 
@@ -68,13 +68,13 @@ export class CodeBarreService {
       await client.query('COMMIT');
 
       for (const c of crees) {
-        await logAudit({
-          utilisateur_id: userId,
+        await AuditService.noter({
+          userId: userId,
           action: 'update',
-          table_name: 'produits',
-          record_id: c.produit_id,
-          old_values: { code_barre: null },
-          new_values: { code_barre: c.code_barre, origine: 'code-barres interne' },
+          table: 'produits',
+          recordId: c.produit_id,
+          avant: { code_barre: null },
+          apres: { code_barre: c.code_barre, origine: 'code-barres interne' },
         });
       }
       return resultat;

@@ -1,6 +1,6 @@
 import pool from '../db/connection';
 import { logger } from '../utils/logger';
-import { AuditService } from './AuditService';
+import { AuditService, champsChanges } from './AuditService';
 
 export interface CompanySettings {
   id: number;
@@ -36,42 +36,15 @@ export class CompanySettingsService {
   private readonly CACHE_TTL = 60_000; // 60 seconds
 
   /**
-   * Helper to ensure the company_settings table exists and is populated.
-   * Runs dynamically so no manual database migrations are required for the application to work.
+   * La ligne unique des paramètres existe (base restaurée ou vidée à la main).
+   *
+   * Lot 28-I : plus de CREATE TABLE ni d'ALTER TABLE ici. L'API n'est plus
+   * propriétaire de sa base, elle ne crée ni ne modifie aucune table ; la
+   * table et ses colonnes viennent des migrations (098, 109, 112, 114) et de
+   * ci-baseline.sql.
    */
   private async ensureTable(): Promise<void> {
     try {
-      await pool.query(`
-        CREATE TABLE IF NOT EXISTS company_settings (
-          id INTEGER PRIMARY KEY DEFAULT 1,
-          nom VARCHAR(100) NOT NULL DEFAULT 'Mon entreprise',
-          adresse TEXT DEFAULT '',
-          telephone VARCHAR(50) DEFAULT '',
-          email VARCHAR(100) DEFAULT '',
-          site_web VARCHAR(100) DEFAULT '',
-          nif VARCHAR(50) DEFAULT '',
-          rc VARCHAR(50) DEFAULT '',
-          ai VARCHAR(50) DEFAULT '',
-          cb VARCHAR(100) DEFAULT '',
-          devise VARCHAR(10) DEFAULT 'FCFA',
-          logo_url TEXT DEFAULT '/logo.png',
-          taux_conversion NUMERIC(10,4) DEFAULT 1.0000,
-          modules_desactives JSONB NOT NULL DEFAULT '[]'::jsonb,
-          type_activite VARCHAR(30) NOT NULL DEFAULT 'general',
-          ticket_message TEXT,
-          CONSTRAINT one_row CHECK (id = 1)
-        );
-      `);
-
-      // Bases créées avant la 098 : la table existe déjà, seul le CREATE ci-dessus
-      // est sauté. Sans cet ALTER, `modules_desactives` resterait absente.
-      await pool.query(`
-        ALTER TABLE company_settings
-          ADD COLUMN IF NOT EXISTS modules_desactives JSONB NOT NULL DEFAULT '[]'::jsonb,
-          ADD COLUMN IF NOT EXISTS type_activite VARCHAR(30) NOT NULL DEFAULT 'general',
-          ADD COLUMN IF NOT EXISTS ticket_message TEXT;
-      `);
-
       await pool.query(`
         INSERT INTO company_settings (id, nom, adresse, telephone, email, devise)
         VALUES (1, 'Mon entreprise', '', '', '', 'FCFA')
@@ -145,7 +118,23 @@ export class CompanySettingsService {
     this.cachedSettings = rows[0];
     this.cacheTimestamp = Date.now();
 
-    AuditService.log('company_settings', 1, 'UPDATE', oldSettings, rows[0]);
+    // Lot 26-A2 : seuls les champs changés, et jamais le logo lui-même (une
+    // image entière à chaque enregistrement) — seulement le fait qu'il a changé.
+    // Sans auteur : le service ne le reçoit pas encore (lot 25-F).
+    const champs = ['nom', 'adresse', 'telephone', 'email', 'site_web', 'nif', 'rc', 'ai', 'cb', 'devise',
+      'taux_conversion', 'modules_desactives', 'type_activite', 'ticket_message'];
+    const diff = champsChanges(oldSettings ?? {}, rows[0], champs);
+    const logoChange = (oldSettings?.logo_url ?? null) !== (rows[0].logo_url ?? null);
+    if (diff || logoChange) {
+      await AuditService.noter({
+        userId: null,
+        action: 'update',
+        table: 'company_settings',
+        recordId: 1,
+        avant: diff?.avant ?? {},
+        apres: { ...(diff?.apres ?? {}), ...(logoChange ? { logo_change: true } : {}) },
+      });
+    }
 
     return rows[0];
   }

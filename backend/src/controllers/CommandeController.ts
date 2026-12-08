@@ -15,12 +15,14 @@ export class CommandeController {
 
   static async getAll(req: Request, res: Response): Promise<void> {
     try {
+      // E2 : trier par montant révélerait l'ordre des montants au dépôt.
+      const sort = req.query.sort as string | undefined;
       const { data, total, page, limit } = await commandeService.getAll({
         statut: req.query.statut as string | undefined,
         search: req.query.search as string | undefined,
         page: parseInt(req.query.page as string) || undefined,
         limit: parseInt(req.query.limit as string) || undefined,
-        sort: req.query.sort as string | undefined,
+        sort: sort === 'montant' && !seesAmounts((req as AuthRequest).user?.role) ? undefined : sort,
         order: req.query.order as string | undefined,
       });
 
@@ -51,6 +53,7 @@ export class CommandeController {
 
   static async create(req: Request, res: Response): Promise<void> {
     try {
+      // Lot 16-A : la commande seule (brouillon), sans facture ni dette.
       const result = await commandeService.create({
         tiersId: req.body.tiers_id ?? req.body.fournisseur_id,
         lignes: req.body.lignes,
@@ -62,18 +65,31 @@ export class CommandeController {
     } catch (error: any) {
       console.error('Erreur POST /api/commandes:', error);
       const status = businessStatusOf(error);
-      res.status(status ?? 500).json({ success: false, error: status ? error.message : 'Erreur serveur' });
+      res.status(status ?? 500).json({
+        success: false,
+        error: status ? error.message : 'Erreur serveur',
+        ...(status && error.code ? { code: error.code } : {}),
+      });
     }
   }
 
   static async updateStatut(req: Request, res: Response): Promise<void> {
     try {
-      await commandeService.updateStatut(Number(req.params.id), req.body.statut);
-      successResponse(res, null, 'Statut mis à jour');
+      // Lot 16-B : sens unique ; un passage refusé répond 409 avec sa raison.
+      const result = await commandeService.updateStatut(Number(req.params.id), req.body.statut, {
+        motif: req.body.motif ?? null,
+        userId: (req as AuthRequest).user?.id ?? null,
+        req,
+      });
+      successResponse(res, result, result.inchange ? 'Statut inchangé' : 'Statut mis à jour');
     } catch (error: any) {
       console.error('Erreur PUT /api/commandes/:id/statut:', error);
       const status = businessStatusOf(error);
-      res.status(status ?? 500).json({ success: false, error: status ? error.message : 'Erreur serveur' });
+      res.status(status ?? 500).json({
+        success: false,
+        error: status ? error.message : 'Erreur serveur',
+        ...(status && error.code ? { code: error.code } : {}),
+      });
     }
   }
 
@@ -89,7 +105,11 @@ export class CommandeController {
     } catch (error: any) {
       console.error('Erreur PUT /api/commandes/:id:', error);
       const status = businessStatusOf(error);
-      res.status(status ?? 500).json({ success: false, error: status ? error.message : 'Erreur serveur lors de la mise à jour' });
+      res.status(status ?? 500).json({
+        success: false,
+        error: status ? error.message : 'Erreur serveur lors de la mise à jour',
+        ...(status && error.code ? { code: error.code } : {}),
+      });
     }
   }
 
@@ -100,7 +120,11 @@ export class CommandeController {
     } catch (error: any) {
       console.error('Erreur DELETE /api/commandes/:id:', error);
       const status = businessStatusOf(error);
-      res.status(status ?? 500).json({ success: false, error: status ? error.message : 'Erreur serveur' });
+      res.status(status ?? 500).json({
+        success: false,
+        error: status ? error.message : 'Erreur serveur',
+        ...(status && error.code ? { code: error.code } : {}),
+      });
     }
   }
 
@@ -132,6 +156,7 @@ export class CommandeController {
         numero_commande: header.numero_commande,
         statut: header.statut,
         fournisseur_nom: header.fournisseur_nom,
+        nb_factures: match.nb_factures,
         coherent: match.coherent,
         within_tolerance: match.within_tolerance,
         config: match.config,

@@ -14,8 +14,10 @@ export function seesAmounts(role?: string | null): boolean {
 
 /** Money fields of products and stock rows. */
 export const PRODUCT_MONEY_KEYS = [
-  'prix_achat', 'prix_vente', 'cmp', 'valeur_stock',
+  'prix_achat', 'prix_vente', 'cmp', 'valeur_stock', 'cout_moyen',
   'valeur_achat', 'valeur_vente', 'marge_potentielle',
+  // Lot 15-C : valeur des mouvements de stock (historique d'un produit).
+  'valeur', 'cout_unitaire', 'cmp_apres',
 ] as const;
 
 /**
@@ -27,6 +29,8 @@ export const PURCHASE_MONEY_KEYS = [
   'sous_total', 'tva', 'total_ht', 'total_ttc',
   'prix_unitaire', 'total_ligne', 'cout_unitaire', 'valeur_totale',
   'prix_commande', 'prix_facture', 'ecart_prix', 'ecart_prix_pct',
+  // Lot 17-B : coût moyen de l'emplacement de destination d'une réception.
+  'cmp_emplacement',
   ...PRODUCT_MONEY_KEYS,
 ] as const;
 

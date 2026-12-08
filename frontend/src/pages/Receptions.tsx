@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useSearchParamsPatch } from '@/hooks/useUrlState';
 import { toast } from 'sonner';
@@ -47,6 +47,8 @@ interface OrderDetail {
   fournisseur_nom: string | null;
   date_commande: string;
   statut: string;
+  /** Lot 17-A : la plus récente réception connue, renvoyée à la validation. */
+  derniere_reception_id?: number | null;
   lignes: ReceptionOrderLine[];
 }
 
@@ -67,8 +69,26 @@ interface ReceptionDraft {
 
 type OrderSortKey = 'numero_commande' | 'fournisseur_nom' | 'date_commande' | 'sous_total';
 
-/** Seules les commandes validées ou expédiées se réceptionnent (`/receptions/pending`). */
-const RECEIVABLE = new Set(['validee', 'expediee']);
+/** Lot 16-B : seules les commandes envoyées ou reçues en partie se réceptionnent (`/receptions/pending`). */
+const RECEIVABLE = new Set(['envoyee', 'recue_partiel']);
+
+/**
+ * Lot 17-A : clé d'une saisie de réception, créée à l'ouverture du
+ * formulaire et gardée après une erreur — un renvoi (double clic, coupure,
+ * Chrome qui rejoue) rend la réception déjà enregistrée au lieu d'en créer une
+ * seconde.
+ */
+function nouvelleCleReception(): string {
+  const c = typeof crypto !== 'undefined' ? crypto : undefined;
+  return c?.randomUUID ? `rec-${c.randomUUID()}` : `rec-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/** Saisie d'un coût → nombre ≥ 0 (virgule acceptée), `null` sinon. */
+function parseCout(raw: string | undefined): number | null {
+  if (raw === undefined || raw.trim() === '') return null;
+  const n = Number(raw.replace(/\s/g, '').replace(',', '.'));
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
 
 const plural = (n: number, one: string, many: string) => `${formatNumber(n)} ${n > 1 ? many : one}`;
 
@@ -124,6 +144,49 @@ const FOCUS_CLEARANCE =
 /** Soumission neutre des états de chargement (même racine `<form>` que le formulaire). */
 const ignoreSubmit = (event: React.FormEvent) => event.preventDefault();
 
+/**
+ * Lot 17-B : coût unitaire d'une ligne reçue (gérant, admin) et aperçu du coût
+ * moyen de l'emplacement. Prérempli au prix de la commande ; 0 = article offert.
+ */
+function CoutCell({
+  inputId,
+  value,
+  onChange,
+  error,
+  apercu,
+  compact = false,
+}: {
+  inputId: string;
+  value: string;
+  onChange: (v: string) => void;
+  error?: string;
+  apercu?: { avant: number; apres: number };
+  compact?: boolean;
+}) {
+  return (
+    <div className={compact ? 'space-y-1' : 'flex flex-col items-end gap-1'}>
+      <Input
+        id={inputId}
+        type="text"
+        inputMode="decimal"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className={compact ? 'h-11 text-right tabular-nums' : 'h-9 w-32 text-right tabular-nums'}
+        {...fieldErrorProps(inputId, error)}
+      />
+      <FieldError id={inputId} className={compact ? undefined : 'whitespace-normal text-right'}>
+        {error}
+      </FieldError>
+      {apercu && !error && (
+        <p className="text-xs text-muted-foreground">
+          Coût moyen <span className="tabular-nums">{formatCurrency(apercu.avant)}</span> →{' '}
+          <span className="tabular-nums text-foreground">{formatCurrency(Math.round(apercu.apres * 100) / 100)}</span>
+        </p>
+      )}
+    </div>
+  );
+}
+
 function ReceptionForm({
   orderId,
   showValues,
@@ -146,14 +209,27 @@ function ReceptionForm({
   const [dirty, setDirty] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  // Lot 17-B : coût unitaire de chaque ligne (gérant, admin), prérempli au prix de la commande.
+  const [couts, setCouts] = useState<Record<string, string>>({});
+  // Lot 17-A : une clé par saisie, gardée tant que la réception n'est pas enregistrée.
+  const cleSaisie = useRef(nouvelleCleReception());
 
   const loadOrder = useCallback(
-    async (opts: { keepInput?: boolean } = {}) => {
+    async (opts: { keepInput?: boolean; location?: string } = {}) => {
       setLoading(true);
       setError(null);
       try {
-        const detail = (await receptionService.getOrderDetails(orderId)) as OrderDetail;
+        const destination = Number(opts.location ?? '') || null;
+        const detail = (await receptionService.getOrderDetails(orderId, destination)) as OrderDetail;
         setOrder(detail);
+        setCouts((prev) => {
+          const next: Record<string, string> = {};
+          for (const l of detail.lignes) {
+            const prix = toNumber(l.prix_unitaire);
+            next[l.id] = opts.keepInput && prev[l.id] !== undefined ? prev[l.id] : prix !== null ? String(prix) : '';
+          }
+          return next;
+        });
         setQuantities((prev) => {
           const next: Record<string, string> = {};
           for (const l of detail.lignes) {
@@ -192,6 +268,12 @@ function ReceptionForm({
     if (target) setLocationId(String(target.id));
   }, [locations, locationId]);
 
+  // Lot 17-B : le coût moyen de l'emplacement choisi sert à l'aperçu (gérant, admin).
+  useEffect(() => {
+    if (!showValues || !locationId) return;
+    void loadOrder({ keepInput: true, location: locationId });
+  }, [showValues, locationId, loadOrder]);
+
   // La saisie survit à un retour arrière ou à un rafraîchissement.
   useEffect(() => {
     if (order && dirty) save({ quantities, notes, locationId });
@@ -209,10 +291,50 @@ function ReceptionForm({
   }, [openLines, quantities]);
 
   const receivedUnits = openLines.reduce((s, l) => s + Math.max(0, parseQty(quantities[l.id]) ?? 0), 0);
+  // Lot 17-B : le coût saisi (0 = article offert), sinon le prix de la commande.
+  const coutOf = (l: ReceptionOrderLine) => parseCout(couts[l.id]) ?? toNumber(l.prix_unitaire) ?? 0;
+  const coutErrors = useMemo(() => {
+    const out: Record<number, string> = {};
+    if (!showValues) return out;
+    for (const l of openLines) {
+      const raw = couts[l.id];
+      if (raw === undefined || raw.trim() === '' || parseCout(raw) === null) {
+        out[l.id] = 'Saisissez un coût (0 pour un article offert).';
+      }
+    }
+    return out;
+  }, [showValues, openLines, couts]);
   const receivedValue = openLines.reduce(
-    (s, l) => s + Math.max(0, parseQty(quantities[l.id]) ?? 0) * (toNumber(l.prix_unitaire) ?? 0),
+    (s, l) => s + Math.max(0, parseQty(quantities[l.id]) ?? 0) * coutOf(l),
     0
   );
+  /**
+   * Lot 17-B : coût moyen de chaque produit à l'emplacement, avant → après
+   * cette réception (même calcul que le serveur : moyenne pondérée par la
+   * quantité, stock négatif compté pour 0).
+   */
+  const cmpApercu = useMemo(() => {
+    const out = new Map<number, { avant: number; apres: number }>();
+    if (!showValues) return out;
+    const parProduit = new Map<number, { q0: number; c0: number; q: number; v: number }>();
+    for (const l of openLines) {
+      const qte = Math.max(0, parseQty(quantities[l.id]) ?? 0);
+      const cur = parProduit.get(l.produit_id) ?? {
+        q0: Math.max(0, Number(l.stock_emplacement) || 0),
+        c0: toNumber(l.cmp_emplacement ?? null) ?? 0,
+        q: 0,
+        v: 0,
+      };
+      cur.q += qte;
+      cur.v += qte * (parseCout(couts[l.id]) ?? toNumber(l.prix_unitaire) ?? 0);
+      parProduit.set(l.produit_id, cur);
+    }
+    for (const [pid, x] of parProduit) {
+      if (x.q === 0) continue;
+      out.set(pid, { avant: x.c0, apres: (x.q0 * x.c0 + x.v) / (x.q0 + x.q) });
+    }
+    return out;
+  }, [showValues, openLines, quantities, couts]);
   const completesOrder = openLines.every((l) => (parseQty(quantities[l.id]) ?? 0) >= resteOf(l));
   const location = locations.find((l) => String(l.id) === locationId);
   const locationError = submitted && !locationId ? 'Choisissez où ranger la marchandise reçue.' : undefined;
@@ -220,6 +342,10 @@ function ReceptionForm({
   const setQty = (lineId: number, value: string) => {
     setDirty(true);
     setQuantities((prev) => ({ ...prev, [lineId]: value }));
+  };
+  const setCout = (lineId: number, value: string) => {
+    setDirty(true);
+    setCouts((prev) => ({ ...prev, [lineId]: value }));
   };
   const step = (l: ReceptionOrderLine, delta: number) => {
     const current = Math.max(0, parseQty(quantities[l.id]) ?? 0);
@@ -260,6 +386,11 @@ function ReceptionForm({
       document.getElementById(`reception-qty-${firstError.id}`)?.focus();
       return;
     }
+    const firstCoutError = openLines.find((l) => coutErrors[l.id]);
+    if (firstCoutError) {
+      document.getElementById(`reception-cout-${firstCoutError.id}`)?.focus();
+      return;
+    }
     if (receivedUnits === 0) {
       toast.error('Saisissez au moins une quantité reçue.');
       return;
@@ -282,7 +413,7 @@ function ReceptionForm({
 
     setSubmitting(true);
     try {
-      await receptionService.create({
+      const created = await receptionService.create({
         commande_id: order.id,
         location_id: Number(locationId),
         // Les lignes déjà entièrement reçues ne font pas partie de cette livraison.
@@ -290,24 +421,36 @@ function ReceptionForm({
           produit_id: l.produit_id,
           quantite_commandee: Number(l.quantite) || 0,
           quantite_recue: parseQty(quantities[l.id]) ?? 0,
-          // E2 : le dépôt ne reçoit plus le prix de la commande. Sans prix, le
-          // serveur reprend celui de la ligne de commande — envoyer 0 fausserait
-          // le coût de la réception.
-          ...(toNumber(l.prix_unitaire) !== null ? { cout_unitaire: toNumber(l.prix_unitaire) ?? 0 } : {}),
+          // E2 : le dépôt ne voit pas de prix et n'en envoie pas — le serveur
+          // reprend celui de la commande. Lot 17-B : le gérant envoie le coût
+          // de sa colonne, 0 compris (article offert).
+          ...(showValues ? { cout_unitaire: coutOf(l) } : {}),
         })),
         notes: notes.trim() || undefined,
+        cle_saisie: cleSaisie.current,
+        derniere_reception_id: order.derniere_reception_id ?? null,
       });
       clear();
-      toast.success(
-        completesOrder
-          ? `Réception enregistrée : stock mis à jour à ${location?.nom ?? 'l’emplacement'}. Commande ${order.numero_commande} entièrement reçue.`
-          : `Réception enregistrée : stock mis à jour à ${location?.nom ?? 'l’emplacement'}. La commande ${order.numero_commande} attend le reliquat.`
-      );
+      cleSaisie.current = nouvelleCleReception();
+      if (created?.deja_enregistree) {
+        toast.success(`Réception ${created.numero_reception} déjà enregistrée : rien n’entre une seconde fois.`);
+      } else {
+        toast.success(
+          completesOrder
+            ? `Réception enregistrée : stock mis à jour à ${location?.nom ?? 'l’emplacement'}. Commande ${order.numero_commande} entièrement reçue.`
+            : `Réception enregistrée : stock mis à jour à ${location?.nom ?? 'l’emplacement'}. La commande ${order.numero_commande} attend le reliquat.`
+        );
+      }
       onDone();
     } catch (err) {
       toast.error(getErrorMessage(err, 'Impossible d’enregistrer la réception. Réessayez.'));
-      // Un autre poste a peut-être réceptionné entre-temps : on relit « Déjà reçu ».
-      if (getErrorCode(err) === 'OVER_RECEIPT') void loadOrder({ keepInput: true });
+      // Lot 17-A : un autre poste a réceptionné entre-temps, ou la commande a
+      // changé (soldée, annulée) : on relit « Déjà reçu » en gardant la saisie.
+      // La clé reste la même : rien n'a été écrit avec elle.
+      const code = getErrorCode(err);
+      if (code === 'OVER_RECEIPT' || code === 'RECEPTION_MODIFIEE' || code === 'COMMANDE_NON_RECEVABLE') {
+        void loadOrder({ keepInput: true, location: locationId });
+      }
     } finally {
       setSubmitting(false);
     }
@@ -372,7 +515,9 @@ function ReceptionForm({
             <p className="text-sm text-muted-foreground">
               {openLines.length === 0
                 ? 'Tous les produits commandés ont déjà été reçus'
-                : 'Seule une commande validée ou expédiée par le fournisseur se réceptionne'}
+                : order.statut === 'brouillon'
+                  ? 'Cette commande est un brouillon : marquez-la comme envoyée avant de la réceptionner'
+                  : 'Seule une commande envoyée ou reçue en partie se réceptionne'}
             </p>
           </CardContent>
         </Card>
@@ -461,6 +606,7 @@ function ReceptionForm({
                     <TableHead numeric>Déjà reçu</TableHead>
                     <TableHead numeric>Reste</TableHead>
                     <TableHead numeric>Reçu maintenant</TableHead>
+                    {showValues && <TableHead numeric>Coût unitaire</TableHead>}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -512,6 +658,26 @@ function ReceptionForm({
                             </div>
                           )}
                         </TableCell>
+                        {showValues && (
+                          <TableCell numeric className="w-48 align-top">
+                            {reste === 0 ? (
+                              <span className="text-muted-foreground">—</span>
+                            ) : (
+                              <>
+                                <Label htmlFor={`reception-cout-${l.id}`} className="sr-only">
+                                  Coût unitaire — {l.produit_nom}
+                                </Label>
+                                <CoutCell
+                                  inputId={`reception-cout-${l.id}`}
+                                  value={couts[l.id] ?? ''}
+                                  onChange={(v) => setCout(l.id, v)}
+                                  error={submitted ? coutErrors[l.id] : undefined}
+                                  apercu={cmpApercu.get(l.produit_id)}
+                                />
+                              </>
+                            )}
+                          </TableCell>
+                        )}
                       </TableRow>
                     );
                   })}
@@ -579,6 +745,19 @@ function ReceptionForm({
                         </Button>
                       </div>
                       <FieldError id={inputId}>{err}</FieldError>
+                    </div>
+                  )}
+                  {showValues && reste > 0 && (
+                    <div className="mt-3 space-y-1">
+                      <Label htmlFor={`reception-cout-card-${l.id}`}>Coût unitaire</Label>
+                      <CoutCell
+                        compact
+                        inputId={`reception-cout-card-${l.id}`}
+                        value={couts[l.id] ?? ''}
+                        onChange={(v) => setCout(l.id, v)}
+                        error={submitted ? coutErrors[l.id] : undefined}
+                        apercu={cmpApercu.get(l.produit_id)}
+                      />
                     </div>
                   )}
                 </DataCard>

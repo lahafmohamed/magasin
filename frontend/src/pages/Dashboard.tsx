@@ -926,28 +926,32 @@ interface InvoiceRow {
   location_id?: number | null;
 }
 
-/** Factures lues pour reconstituer « aujourd’hui » (l'API n'a pas de filtre par date). */
-const INVOICE_SCAN_LIMIT = 100;
+/** Factures non soldées montrées dans la file (le résumé vient du serveur). */
+const UNPAID_QUEUE_SIZE = 6;
 
 const resteDu = (f: InvoiceRow) =>
   f.remaining_due !== undefined && f.remaining_due !== null ? num(f.remaining_due) : num(f.total) - num(f.montant_paye);
 
-function summarizeToday(page: unknown, magasins: Magasin[] | undefined) {
-  const rows = rowsOf<InvoiceRow>(page);
-  const shopIds = new Set(
-    (magasins ?? []).map((m) => m.location_id).filter((id): id is number => typeof id === 'number')
-  );
-  // Factures sans emplacement (anciennes données) : gardées, plutôt que cachées.
-  const inShop = (f: InvoiceRow) => shopIds.size === 0 || f.location_id == null || shopIds.has(f.location_id);
-  const todays = rows.filter((f) => isSameLocalDay(f.date_facture) && f.statut !== 'annulee' && inShop(f));
-  const unpaid = todays.filter((f) => f.statut === 'en_attente' || f.statut === 'partielle');
+/**
+ * Lot 23-B : le résumé de la journée, compté par le serveur (`GET /factures`
+ * avec `du`, `au`, `location_id`) — plus aucune addition dans le navigateur,
+ * qui se trompait au-delà de 100 factures.
+ */
+export interface DaySummary {
+  nombre: number;
+  total: number;
+  nonSoldees: number;
+  resteDu: number;
+}
+
+export function daySummaryOf(page: unknown): DaySummary | null {
+  const summary = (page as { summary?: Record<string, unknown> } | null | undefined)?.summary;
+  if (!summary) return null;
   return {
-    // Toutes les lignes lues datent d'aujourd'hui : il peut y en avoir d'autres.
-    truncated: rows.length >= INVOICE_SCAN_LIMIT && rows.every((f) => isSameLocalDay(f.date_facture)),
-    count: todays.length,
-    total: todays.reduce((s, f) => s + num(f.total), 0),
-    unpaid,
-    due: unpaid.reduce((s, f) => s + resteDu(f), 0),
+    nombre: num(summary.nombre),
+    total: num(summary.total),
+    nonSoldees: num(summary.non_soldees),
+    resteDu: num(summary.reste_du),
   };
 }
 
@@ -957,12 +961,25 @@ function CaissierHub() {
   const todayId = useId();
   const [refreshKey, setRefreshKey] = useState(0);
   const { magasins, tills, unchecked } = useTills(refreshKey);
-  const invoices = useQuery(`factures-du-jour#${refreshKey}`, () =>
-    factureService.getAll(undefined, undefined, 1, INVOICE_SCAN_LIMIT, 'date_facture', 'desc')
+  // Les boutiques de la caisse ; sans boutique affectée, toutes (comme avant).
+  const locationIds = (magasins.data ?? [])
+    .map((m) => m.location_id)
+    .filter((id): id is number => typeof id === 'number');
+  const jour = localDateParam(0);
+  const invoices = useQuery(
+    `factures-du-jour#${jour}#${locationIds.join(',')}#${refreshKey}`,
+    () =>
+      factureService.getAll(undefined, 'en_attente,partielle', 1, UNPAID_QUEUE_SIZE, 'date_facture', 'desc', {
+        du: jour,
+        au: jour,
+        locationIds,
+      }),
+    magasins.data !== undefined || !!magasins.error
   );
   const busy = anyLoading(magasins, tills, invoices);
   const lastUpdated = useLastUpdated(busy);
-  const today = useMemo(() => summarizeToday(invoices.data, magasins.data), [invoices.data, magasins.data]);
+  const today = daySummaryOf(invoices.data);
+  const unpaidRows = rowsOf<InvoiceRow>(invoices.data);
 
   // Caisse fermée partout (et vérifiée) : l'action du moment est de l'ouvrir.
   const tillList = tills.data ?? [];
@@ -988,13 +1005,15 @@ function CaissierHub() {
     ) : undefined;
 
   const invoicesLoading = invoices.data === undefined && !invoices.error;
-  const countHint = today.truncated
-    ? `Au moins ${formatNumber(INVOICE_SCAN_LIMIT)} factures`
-    : today.count === 0
+  // Une réponse sans résumé (serveur trop ancien) se dit indisponible, jamais 0.
+  const summaryMissing = invoices.data !== undefined && today === null;
+  const countHint = !today
+    ? undefined
+    : today.nombre === 0
       ? 'Aucune facture pour le moment'
-      : plural(today.count, 'facture', 'factures');
+      : plural(today.nombre, 'facture', 'factures');
 
-  const unpaidItems: WorkItem[] = today.unpaid.slice(0, 6).map((f) => ({
+  const unpaidItems: WorkItem[] = unpaidRows.map((f) => ({
     key: f.id,
     to: `/factures/${f.id}`,
     title: f.numero_facture || `Facture n° ${f.id}`,
@@ -1025,26 +1044,26 @@ function CaissierHub() {
             <StatGrid>
               <StatTile
                 label="Ventes du jour"
-                value={today.total}
+                value={today?.total}
                 format="money"
                 hint={countHint}
                 loading={invoicesLoading}
-                unavailable={!!invoices.error}
+                unavailable={!!invoices.error || summaryMissing}
               />
               <StatTile
                 label="Reste à encaisser"
-                value={today.due}
+                value={today?.resteDu}
                 format="money"
                 // Aucune facture : « Ventes du jour » et la file ci-dessous le disent déjà.
                 hint={
-                  today.count === 0
+                  !today || today.nombre === 0
                     ? undefined
-                    : today.unpaid.length === 0
+                    : today.nonSoldees === 0
                     ? 'Toutes les factures du jour sont soldées'
-                    : `Sur ${plural(today.unpaid.length, 'facture du jour non soldée', 'factures du jour non soldées')}`
+                    : `Sur ${plural(today.nonSoldees, 'facture du jour non soldée', 'factures du jour non soldées')}`
                 }
                 loading={invoicesLoading}
-                unavailable={!!invoices.error}
+                unavailable={!!invoices.error || summaryMissing}
               />
             </StatGrid>
           </section>
@@ -1057,7 +1076,7 @@ function CaissierHub() {
             items={unpaidItems}
             errorTitle="Impossible de charger les factures du jour"
             emptyTitle={
-              today.count === 0 ? 'Aucune facture aujourd’hui' : 'Toutes les factures du jour sont soldées'
+              !today || today.nombre === 0 ? 'Aucune facture aujourd’hui' : 'Toutes les factures du jour sont soldées'
             }
             emptyDescription="Les factures du jour qui attendent un paiement apparaîtront ici"
           />
@@ -1235,7 +1254,9 @@ function MagasinHub() {
           <QueueCard
             title="Devis à confirmer"
             count={devisCount}
-            description="Brouillons et devis envoyés : confirmez-en un pour créer son bon de livraison"
+            // Lot 01-A : un devis expiré n'y est plus (il se prolonge depuis sa fiche) ;
+            // lot 02-A : confirmer ne crée plus de bon, on livre ensuite.
+            description="Brouillons et devis envoyés encore valables : confirmez-en un pour le livrer"
             action={<SeeAllLink to="/devis" context="devis" />}
             query={devis}
             items={devisItems}
@@ -1614,11 +1635,12 @@ const MAX_CATEGORY_SLICES = 6;
 /** Mois complets comparés à l'an dernier (`/reports/yoy`), qui finissent le mois dernier. */
 const YOY_MONTHS = 3;
 
+// Lot 16-B : le parcours d'une commande fournisseur (soldées et annulées hors du suivi).
 const PIPELINE = [
-  { key: 'en_attente', label: 'En attente' },
-  { key: 'validee', label: 'Validées' },
-  { key: 'expediee', label: 'Expédiées' },
-  { key: 'livree', label: 'Reçues' },
+  { key: 'brouillon', label: 'Brouillons' },
+  { key: 'envoyee', label: 'Envoyées' },
+  { key: 'recue_partiel', label: 'Reçues en partie' },
+  { key: 'recue', label: 'Reçues' },
 ] as const;
 
 /**
@@ -1650,7 +1672,10 @@ interface ClosureRow { id: number; date_cloture?: string | null; ecart?: Num | n
 interface YoYRow { mois_num: string; chiffre_affaires: Num }
 interface YoYData { current_year?: YoYRow[]; previous_year?: YoYRow[]; variation_pct?: number }
 interface ForecastData {
+  /** Lot 23-A : mois complets seulement. */
   historique?: { mois: string; chiffre_affaires: Num }[];
+  /** Mois en cours, partiel : montré sur le graphique, jamais compté dans la moyenne. */
+  en_cours?: { mois: string; chiffre_affaires: Num };
   forecast?: { mois: string; prevision: Num; min: Num; max: Num };
 }
 
@@ -2111,13 +2136,19 @@ function ManagerHub() {
   const forecastLowConfidence =
     forecastMax > 0 && (forecastValue <= 0 || (forecastMax - forecastMin) / forecastValue > 1);
   const currentMonthKey = `${thisYear}-${String(thisMonth).padStart(2, '0')}`;
+  const forecastEnCours = forecastData?.en_cours;
   const forecastChart = [
     ...forecastHistory.map((h) => {
       const label = formatMonthShort(Number(h.mois.slice(5, 7)));
-      // Le mois en cours est inclus par le SQL : sans mention, sa chute apparente
-      // ressemblait à un effondrement des ventes.
+      // Lot 23-A : le serveur ne compte plus que des mois complets ; un ancien
+      // serveur incluait le mois en cours, d'où la mention gardée par prudence.
       return { mois: h.mois === currentMonthKey ? `${label} (en cours)` : label, value: num(h.chiffre_affaires) };
     }),
+    // Le mois en cours, partiel, est dit tel : sans mention, sa chute apparente
+    // ressemblait à un effondrement des ventes. Il n'entre pas dans la moyenne.
+    ...(forecastEnCours?.mois && !forecastHistory.some((h) => h.mois === forecastEnCours.mois)
+      ? [{ mois: `${formatMonthShort(Number(forecastEnCours.mois.slice(5, 7)))} (en cours)`, value: num(forecastEnCours.chiffre_affaires) }]
+      : []),
     ...(forecastData?.forecast?.mois
       ? [{ mois: `${formatMonthShort(Number(forecastData.forecast.mois.slice(5, 7)))} (prév.)`, value: forecastValue }]
       : []),
@@ -2199,7 +2230,7 @@ function ManagerHub() {
         <GroupHeading
           id={activityId}
           title="Activité commerciale"
-          description="Factures émises sur la période, hors factures annulées"
+          description="Ventes de la période, avoirs déduits, hors factures annulées"
         >
           <ChoiceGroup
             label="Période analysée"
@@ -2410,11 +2441,11 @@ function ManagerHub() {
         />
       </div>
 
-      {/* Classements — toutes périodes confondues : la période choisie ne s'y applique pas. */}
+      {/* Classements : produits sur 30 jours (lot 23-A), clients toutes périodes confondues ; la période choisie ne s'y applique pas. */}
       <div className="grid gap-4 sm:gap-6 lg:grid-cols-2">
         <SectionCard
           title="5 produits les plus vendus"
-          description="Par quantité vendue, toutes périodes confondues"
+          description="Par quantité vendue sur les 30 derniers jours, retours déduits"
         >
           {topProducts.error ? (
             <SectionError title="Impossible de charger le classement" error={topProducts.error} onRetry={topProducts.reload} />
@@ -2503,7 +2534,7 @@ function ManagerHub() {
       {/* Stock par catégorie + jours de la semaine */}
       <div className="grid gap-4 sm:gap-6 lg:grid-cols-2">
         {(categories.error || categories.data === undefined || categorySlices.length > 0) && (
-          <SectionCard title="Valeur du stock par catégorie" description="Stock actuel, estimé au prix de vente">
+          <SectionCard title="Stock au prix de vente" description="Par catégorie : ce que le stock rapporterait vendu au prix affiché">
             {categories.error ? (
               <SectionError title="Impossible de charger le stock par catégorie" error={categories.error} onRetry={categories.reload} />
             ) : categories.data === undefined ? (
@@ -2663,7 +2694,7 @@ function ManagerHub() {
 
       <SectionCard
         title="Prévision du mois prochain"
-        description="Moyenne mobile sur trois mois, fourchette indicative"
+        description="Moyenne des trois derniers mois complets, fourchette indicative"
       >
         {forecast.error ? (
           <SectionError title="Impossible de charger la prévision" error={forecast.error} onRetry={forecast.reload} />
@@ -2671,7 +2702,7 @@ function ManagerHub() {
           <ListSkeleton rows={2} />
         ) : forecastHistory.length < 3 ? (
           <p className="text-sm text-muted-foreground">
-            Historique insuffisant : il faut au moins trois mois de ventes pour estimer le mois prochain
+            Historique insuffisant : il faut au moins trois mois complets de ventes pour estimer le mois prochain
           </p>
         ) : forecastLowConfidence ? (
           <div className="flex items-start gap-3 rounded-md border border-warning-200 bg-warning-50 p-4">

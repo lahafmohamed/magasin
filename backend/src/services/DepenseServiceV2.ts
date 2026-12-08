@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import pool from '../db/connection';
-import { logAudit } from '../middleware/audit';
+import { AuditService } from './AuditService';
 import { logger } from '../utils/logger';
 import { businessError } from '../utils/errors';
 import { caisseMagasinService } from './CaisseMagasinService';
@@ -18,7 +19,20 @@ export interface CreateDepenseInputV2 {
   fournisseur_id?: number;
   justificatif_url?: string;
   cree_par?: number;
+  /** Lot 09-A : clé créée à l'ouverture du formulaire, gardée après une erreur réseau. */
+  cle_saisie?: string;
   req?: any;
+}
+
+/** Empreinte du contenu d'une dépense (lot 09-A) : même clé + même contenu = même geste. */
+function empreinteDepense(input: CreateDepenseInputV2): string {
+  return createHash('sha256')
+    .update(JSON.stringify([
+      input.magasin_id, input.categorie_id, Number(input.montant), input.methode_paiement,
+      input.date_depense || null, (input.description || '').trim(), (input.beneficiaire_libre || '').trim() || null,
+      input.fournisseur_id || null,
+    ]))
+    .digest('hex');
 }
 
 export interface UpdateDepenseInputV2 {
@@ -31,6 +45,23 @@ export interface UpdateDepenseInputV2 {
   fournisseur_id?: number;
   justificatif_url?: string;
   modifie_par?: number;
+}
+
+/**
+ * Lot 21-A (absorbe 09-D) : une dépense se saisit le jour où l'argent sort.
+ * Une date future en ferait une « dépense prévue » que rien ne paie : refusée,
+ * jugée sur la date de la base (le fuseau du serveur ne décale rien).
+ */
+async function refuserDateFuture(client: { query: (t: string, p?: any[]) => Promise<{ rows: any[] }> }, date?: string | null) {
+  if (!date) return;
+  const { rows } = await client.query('SELECT $1::date > CURRENT_DATE AS future', [date]);
+  if (rows[0]?.future) {
+    throw businessError(
+      422,
+      'Une dépense se saisit le jour où l’argent sort : sa date ne peut pas être dans le futur.',
+      'DATE_DEPENSE_FUTURE'
+    );
+  }
 }
 
 export class DepenseServiceV2 {
@@ -62,17 +93,47 @@ export class DepenseServiceV2 {
   /**
    * Create a new expense with cash register integration
    */
-  async create(input: CreateDepenseInputV2): Promise<{ id: number; numero_depense: string; mouvement_caisse_id?: number }> {
+  async create(input: CreateDepenseInputV2): Promise<{ id: number; numero_depense: string; mouvement_caisse_id?: number; idempotent?: boolean }> {
     const client = await pool.connect();
+    const cle = input.cle_saisie?.trim() || null;
+    const empreinte = cle ? empreinteDepense(input) : null;
 
     try {
       await client.query('BEGIN');
+
+      // Lot 09-A : même clé = même dépense. Verrou par clé dans la transaction :
+      // un renvoi arrivé pendant le premier envoi attend, puis le retrouve.
+      if (cle) {
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 9))', [`depense:${cle}`]);
+        const { rows: deja } = await client.query(
+          'SELECT id, numero_depense, mouvement_caisse_id, empreinte_saisie, montant FROM depenses WHERE cle_saisie = $1',
+          [cle]
+        );
+        if (deja[0]) {
+          await client.query('ROLLBACK');
+          if (deja[0].empreinte_saisie && deja[0].empreinte_saisie !== empreinte) {
+            throw businessError(
+              409,
+              `La dépense ${deja[0].numero_depense} est déjà enregistrée avec cette saisie, pour un autre contenu. Rouvrez le formulaire pour une nouvelle dépense.`,
+              'DEPENSE_CLE_AUTRE_CONTENU'
+            );
+          }
+          return {
+            id: deja[0].id,
+            numero_depense: deja[0].numero_depense,
+            mouvement_caisse_id: deja[0].mouvement_caisse_id || undefined,
+            idempotent: true,
+          };
+        }
+      }
 
       const {
         magasin_id, categorie_id, montant, methode_paiement,
         date_depense, description, beneficiaire_libre, fournisseur_id,
         justificatif_url, cree_par
       } = input;
+
+      await refuserDateFuture(client, date_depense);
 
       // Reject postings into a closed accounting period
       await checkPeriodIsOpen(date_depense ? new Date(date_depense) : new Date(), client);
@@ -88,36 +149,42 @@ export class DepenseServiceV2 {
       }
       const categorieNom = catRows[0].nom;
 
-      // Generate expense number
-      const { rows: seqRows } = await client.query("SELECT nextval('depense_seq') as num");
-      const numeroDepense = `DEP-${new Date().getFullYear()}-${String(seqRows[0].num).padStart(5, '0')}`;
-
       let sessionCaisseId: number | null = null;
       let mouvementCaisseId: number | null = null;
 
-      // If cash payment, verify cash register is open (check only, movement created after)
+      // Espèces : la session ouverte est lue ET verrouillée dans la transaction,
+      // avant l'insertion (lot 09-A ; elle était lue hors transaction, et deux
+      // écrans pouvaient sortir l'argent d'une caisse qu'on clôturait).
       if (methode_paiement === 'espece') {
-        const session = await caisseMagasinService.getSessionActive(magasin_id);
-        if (!session) {
+        const { rows: sessions } = await client.query(
+          `SELECT id FROM sessions_caisse WHERE magasin_id = $1 AND statut = 'ouverte'
+            ORDER BY date_ouverture DESC LIMIT 1 FOR NO KEY UPDATE`,
+          [magasin_id]
+        );
+        if (!sessions[0]) {
           throw businessError(422, 'Caisse fermée — ouvrez la caisse du magasin avant d\'enregistrer cette dépense.', 'CAISSE_FERMEE');
         }
-        sessionCaisseId = session.id;
+        sessionCaisseId = sessions[0].id;
       }
+
+      // Numéro pris après les contrôles : une dépense refusée ne brûle plus de numéro.
+      const { rows: seqRows } = await client.query("SELECT nextval('depense_seq') as num");
+      const numeroDepense = `DEP-${new Date().getFullYear()}-${String(seqRows[0].num).padStart(5, '0')}`;
 
       // Insert expense first to get its real ID
       const { rows: depResult } = await client.query(
         `INSERT INTO depenses (
           numero_depense, magasin_id, session_caisse_id, mouvement_caisse_id,
           categorie_id, montant, methode_paiement, date_depense, description,
-          beneficiaire_libre, tiers_id, justificatif_url, cree_par
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+          beneficiaire_libre, tiers_id, justificatif_url, cree_par, cle_saisie, empreinte_saisie
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
         RETURNING id`,
         [
           numeroDepense, magasin_id, sessionCaisseId, null,
           categorie_id, montant, methode_paiement,
           date_depense || new Date().toISOString().split('T')[0],
           description, beneficiaire_libre || null, fournisseur_id || null,
-          justificatif_url || null, cree_par || null
+          justificatif_url || null, cree_par || null, cle, empreinte
         ]
       );
 
@@ -150,13 +217,13 @@ export class DepenseServiceV2 {
 
       // Audit log
       if (cree_par) {
-        await logAudit({
-          utilisateur_id: cree_par,
+        await AuditService.noter({
+          userId: cree_par,
           action: 'create',
-          table_name: 'depenses',
-          record_id: depenseId,
+          table: 'depenses',
+          recordId: depenseId,
           req: input.req,
-          new_values: { numero_depense: numeroDepense, montant, categorie_id, magasin_id },
+          apres: { numero_depense: numeroDepense, montant, categorie_id, magasin_id },
         });
       }
 
@@ -190,7 +257,8 @@ export class DepenseServiceV2 {
         `SELECT d.*, s.statut as session_statut 
          FROM depenses d
          LEFT JOIN sessions_caisse s ON d.session_caisse_id = s.id
-         WHERE d.id = $1 AND d.deleted_at IS NULL`,
+         WHERE d.id = $1 AND d.deleted_at IS NULL
+         FOR UPDATE OF d`,
         [id]
       );
 
@@ -199,6 +267,7 @@ export class DepenseServiceV2 {
       }
 
       const existing = existingRows[0];
+      await refuserDateFuture(client, input.date_depense);
 
       // Check permission
       const canAccess = await this.canAccessMagasin(userId, userRole, existing.magasin_id);
@@ -348,12 +417,12 @@ export class DepenseServiceV2 {
 
       // Audit log
       if (input.modifie_par) {
-        await logAudit({
-          utilisateur_id: input.modifie_par,
+        await AuditService.noter({
+          userId: input.modifie_par,
           action: 'update',
-          table_name: 'depenses',
-          record_id: id,
-          new_values: input,
+          table: 'depenses',
+          recordId: id,
+          apres: input,
         });
       }
 
@@ -382,7 +451,8 @@ export class DepenseServiceV2 {
         `SELECT d.*, s.statut as session_statut 
          FROM depenses d
          LEFT JOIN sessions_caisse s ON d.session_caisse_id = s.id
-         WHERE d.id = $1 AND d.deleted_at IS NULL`,
+         WHERE d.id = $1 AND d.deleted_at IS NULL
+         FOR UPDATE OF d`,
         [id]
       );
 
@@ -427,11 +497,11 @@ export class DepenseServiceV2 {
       await client.query('COMMIT');
 
       // Audit log
-      await logAudit({
-        utilisateur_id: userId,
+      await AuditService.noter({
+        userId: userId,
         action: 'delete',
-        table_name: 'depenses',
-        record_id: id,
+        table: 'depenses',
+        recordId: id,
         req,
       });
 

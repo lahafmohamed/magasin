@@ -195,6 +195,26 @@ describe('FactureDetail', () => {
     expect(screen.queryByRole('menuitem', { name: 'Annuler la facture' })).not.toBeInTheDocument();
   });
 
+  it('lot 05-A/1 : ne propose plus « Créer un avoir » sur une facture déjà entièrement créditée', async () => {
+    const user = userEvent.setup();
+    (factureService.getById as ReturnType<typeof vi.fn>).mockResolvedValue(
+      facture({
+        statut: 'partielle',
+        montant_paye: '50000',
+        remaining_due: '128000',
+        paiements: [paiement],
+        montant_credite: '178000',
+        reste_creditable: '0',
+      })
+    );
+    renderAt();
+
+    await screen.findByRole('heading', { level: 1 });
+    await user.click(screen.getByRole('button', { name: 'Plus d’actions' }));
+    await screen.findByRole('menuitem', { name: 'Télécharger le PDF' });
+    expect(screen.queryByRole('menuitem', { name: 'Créer un avoir' })).not.toBeInTheDocument();
+  });
+
   it('shows the delete-payment action to an admin only (U-13)', async () => {
     (factureService.getById as ReturnType<typeof vi.fn>).mockResolvedValue(
       facture({ statut: 'partielle', montant_paye: '50000', remaining_due: '128000', paiements: [paiement] })
@@ -280,6 +300,63 @@ describe('FactureDetail', () => {
     renderAt();
     expect(await screen.findByRole('button', { name: 'Enregistrer un paiement' })).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Nouvelle vente' })).not.toBeInTheDocument();
+  });
+
+  it('lot 03-B : montre prix, remise et net de chaque ligne, et des totaux qui tombent juste', async () => {
+    (factureService.getById as ReturnType<typeof vi.fn>).mockResolvedValue(
+      facture({
+        sous_total: '7004',
+        total: '7004',
+        remaining_due: '7004',
+        lignes: [
+          {
+            id: 1,
+            facture_id: 110,
+            produit_id: 5,
+            produit_nom: 'Acer V227Q',
+            produit_reference: 'INF-MON-004',
+            quantite: 3,
+            prix_unitaire: '3500.00',
+            remise_pct: '33.30',
+            remise_montant: '0.00',
+            total_ligne: '7004.00',
+          },
+        ],
+      })
+    );
+    renderAt();
+    const table = await screen.findByRole('table', { name: 'Produits de la facture FAC-2026-00110' });
+    const headers = within(table)
+      .getAllByRole('columnheader')
+      .map((h) => textOf(h));
+    expect(headers).toEqual(['Produit', 'Quantité', 'Prix unitaire', 'Remise', 'Net']);
+    const cells = within(table)
+      .getAllByRole('cell')
+      .map((c) => textOf(c));
+    expect(cells).toContain('3 500 FCFA');
+    expect(cells).toContain('−3 496 FCFA33,3 %');
+    expect(cells).toContain('7 004 FCFA');
+
+    const totaux = within(screen.getByLabelText('Totaux de la facture'));
+    expect(totaux.getByText('Sous-total')).toBeInTheDocument();
+    expect(totaux.getByText('Remises')).toBeInTheDocument();
+    expect(textOf(screen.getByLabelText('Totaux de la facture'))).toMatch(/10 500 FCFA.*−3 496 FCFA.*7 004 FCFA/);
+  });
+
+  it('lot 03-B : une facture sans remise garde ses colonnes, une facture arrondie par la migration 130 dit pourquoi', async () => {
+    (factureService.getById as ReturnType<typeof vi.fn>).mockResolvedValue(
+      facture({ sous_total: '22503.50', total: '22503.00', remaining_due: '22503.00', remise_globale: '0.50' })
+    );
+    renderAt();
+    const table = await screen.findByRole('table', { name: 'Produits de la facture FAC-2026-00110' });
+    expect(
+      within(table)
+        .getAllByRole('columnheader')
+        .map((h) => textOf(h))
+    ).toEqual(['Produit', 'Quantité', 'Prix unitaire', 'Total']);
+    const totaux = within(screen.getByLabelText('Totaux de la facture'));
+    expect(totaux.getByText('Remise sur le total')).toBeInTheDocument();
+    expect(textOf(screen.getByLabelText('Totaux de la facture'))).toBe('Sous-total22 504 FCFARemise sur le total−1 FCFATotal22 503 FCFA');
   });
 
   it('shows a load failure with a retry instead of an empty invoice', async () => {

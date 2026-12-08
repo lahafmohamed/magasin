@@ -16,16 +16,32 @@ export const SALES_MESSAGES = {
   quantityInteger: 'Saisissez un nombre entier.',
   price: 'Saisissez un prix supérieur à 0.',
   discount: 'Saisissez une remise entre 0 et 100 %.',
+  globalDiscount: 'Saisissez une remise en francs entiers : 0 pour aucune.',
+  globalDiscountTooLarge: 'La remise dépasse le montant des lignes.',
   devisRequired: 'Choisissez le devis confirmé à livrer.',
   factureRequired: 'Choisissez la facture d’origine.',
   description: 'Décrivez la ligne : produit ou motif.',
   deliveredQuantity: 'Saisissez la quantité livrée : 0 ou plus.',
   deliveredOverOrdered: 'La quantité livrée dépasse la quantité commandée.',
+  nothingDelivered: 'Indiquez au moins une quantité livrée : un bon tout à 0 ne livre rien.',
 } as const;
 
 /** « 1 produit », « 3 produits » — le français met le singulier à 0 et à 1. */
 export function plural(count: number, one: string, many: string): string {
   return `${formatNumber(count)} ${Math.abs(count) > 1 ? many : one}`;
+}
+
+/** Lot 02-A : livré au-delà de ce que le devis laisse à livrer. */
+export function remainingExceededMessage(reste: number): string {
+  const n = Math.max(0, Math.floor(Number.isFinite(reste) ? reste : 0));
+  return n > 0
+    ? `Le devis n’en laisse que ${formatNumber(n)} à livrer.`
+    : 'Tout est déjà sur d’autres bons : rien de plus à livrer.';
+}
+
+/** Lot 02-A : commandé au-delà de la quantité du devis. */
+export function orderedOverQuoteMessage(quantiteDevis: number): string {
+  return `Le devis n’en prévoit que ${formatNumber(quantiteDevis)}.`;
 }
 
 /** Message de stock insuffisant d'une ligne de facture. */

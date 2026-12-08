@@ -45,11 +45,13 @@ describe('FactureService', () => {
   });
 
   afterAll(async () => {
-    // Cleanup: soft-delete test invoices, products, and client.
-    // Invoices created through FactureService are numbered FAC-YYYY-##### and so
-    // are invisible to cleanupInvoices' TEST-FAC% pattern — delete them by id or
-    // they leak into every later suite as unsettled receivables.
-    await TestDB.cleanupInvoices();
+    // Cleanup: invoices, products, and client.
+    // Invoices created through FactureService are numbered FAC-YYYY-##### —
+    // delete them by id or they leak into every later suite as unsettled
+    // receivables. No TestDB.cleanupInvoices() here: this file writes no
+    // TEST-FAC% invoice, and that global sweep deleted other files' invoices —
+    // failing on their acompte_applications (FK RESTRICT) whenever
+    // AvoirRembourser.test.ts happened to run first.
     await TestDB.deleteInvoicesByIds(createdInvoiceIds);
     await TestDB.cleanupProducts();
     await TestDB.cleanupClients();

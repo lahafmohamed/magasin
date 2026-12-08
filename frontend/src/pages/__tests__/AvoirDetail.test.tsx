@@ -20,16 +20,36 @@ vi.mock('../../services/api', () => ({
     getById: vi.fn(),
     applyToFacture: vi.fn(),
     refund: vi.fn(),
-    downloadPdf: vi.fn(),
+    downloadPdf: vi.fn().mockResolvedValue(undefined),
   },
   factureService: { getAll: vi.fn() },
   caisseService: { getMagasins: vi.fn(), getSessionActive: vi.fn() },
-  companySettingsService: { get: vi.fn() },
+  companySettingsService: { get: vi.fn().mockResolvedValue({}) },
 }));
 
 import { toast } from 'sonner';
 import { caisseService, creditNoteService, factureService } from '../../services/api';
 
+const mocked = <T,>(fn: T) => fn as unknown as ReturnType<typeof vi.fn>;
+
+/** Espaces insécables (U+00A0, U+202F) ramenées à une espace ordinaire. */
+const sansInsecables = (t: string) => t.replace(/[\u00A0\u202F]/g, ' ');
+/** Texte d'un nœud, espaces insécables normalisés. */
+const textOf = (el: Element | null) => sansInsecables(el?.textContent ?? '');
+/** Texte d'un nœud, espaces insécables normalisés et espaces répétées réduites. */
+const lu = (el: Element | null) => textOf(el).replace(/\s+/g, ' ').trim();
+/** Valeur d'un champ montant (`MoneyInput` sépare les milliers par une espace fine insécable). */
+const valeur = (el: HTMLElement) => sansInsecables((el as HTMLInputElement).value).replace(/\s+/g, ' ').trim();
+/** Lignes d'une liste de définitions : « libellé : valeur ». */
+const paires = (zone: HTMLElement) => {
+  const valeurs = within(zone).getAllByRole('definition');
+  return within(zone).getAllByRole('term').map((dt, i) => `${lu(dt)} : ${lu(valeurs[i])}`);
+};
+
+/**
+ * Avoir de retour de 40 000 sur une vente payée : rien n'a été déduit de sa
+ * facture (elle était soldée), les 40 000 restent et se remboursent tous.
+ */
 const avoir = (overrides: Record<string, unknown> = {}) => ({
   id: 4,
   numero_avoir: 'AVOIR-2026-00004',
@@ -55,21 +75,92 @@ const avoir = (overrides: Record<string, unknown> = {}) => ({
       total_ligne: '40000',
     },
   ],
+  montant_impute: '0',
+  montant_rembourse: '0',
+  reste: 40000,
+  remboursable: 40000,
+  argent_recu_vente: 40000,
+  deja_rembourse_vente: 0,
+  imputations: [],
+  remboursements: [],
   remboursement: null,
   ...overrides,
 });
 
-const renderPage = () =>
+/**
+ * Lot 05-B (D5) : un avoir de 45 000 sur une vente de 45 000 payée 25 500 —
+ * 19 500 déduits d'office de sa facture, 25 500 restent, tous remboursables
+ * (la vente a reçu 25 500).
+ */
+const avoirEntame = (overrides: Record<string, unknown> = {}) => ({
+  id: 9,
+  numero_avoir: 'AVOIR-2026-00009',
+  tiers_id: 7,
+  client_id: 7,
+  client_nom: 'CompuServices SARL',
+  client_prenom: null,
+  date_avoir: '2026-12-06',
+  total: '45000',
+  statut: 'valide',
+  notes: null,
+  avoir_type: 'remise_commerciale',
+  facture_origine_id: 209,
+  facture_origine_numero: 'FAC-2026-00209',
+  location_id: 1,
+  montant_impute: '19500',
+  montant_rembourse: '0',
+  reste: 25500,
+  remboursable: 25500,
+  argent_recu_vente: 25500,
+  deja_rembourse_vente: 0,
+  lignes: [
+    {
+      id: 1,
+      document_id: 9,
+      produit_id: null,
+      produit_nom: null,
+      produit_reference: null,
+      description: 'Remise commerciale',
+      quantite: 1,
+      prix_unitaire: 45000,
+      total_ligne: 45000,
+    },
+  ],
+  imputations: [
+    {
+      paiement_id: 77,
+      facture_id: 209,
+      numero_facture: 'FAC-2026-00209',
+      montant: 19500,
+      date: '2026-12-06T09:00:00',
+      ancienne: false,
+    },
+  ],
+  remboursements: [],
+  ...overrides,
+});
+
+const facturesDuClient = {
+  data: [
+    { id: 210, numero_facture: 'FAC-2026-00210', tiers_id: 7, client_nom: 'CompuServices SARL', remaining_due: '10000', total: '10000', statut: 'en_attente', date_facture: '2026-12-01' },
+    { id: 211, numero_facture: 'FAC-2026-00211', tiers_id: 8, client_nom: 'Autre client', remaining_due: '5000', total: '5000', statut: 'en_attente', date_facture: '2026-12-01' },
+    { id: 212, numero_facture: 'FAC-2026-00212', tiers_id: 7, client_nom: 'CompuServices SARL', remaining_due: '0', total: '8000', statut: 'payee', date_facture: '2026-12-02' },
+  ],
+};
+
+const renderPage = (path = '/avoirs/4') =>
   render(
-    <MemoryRouter initialEntries={['/avoirs/4']}>
+    <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route path="/avoirs/:id" element={<AvoirDetail />} />
       </Routes>
     </MemoryRouter>
   );
 
-/** Texte d'un nœud, espaces insécables normalisés. */
-const textOf = (el: Element | null) => (el?.textContent ?? '').replace(/[\u00A0\u202F]/g, ' ');
+const erreurServeur = (status: number, error: string, code: string) => ({
+  isAxiosError: true,
+  response: { status, data: { success: false, error, code } },
+});
 
 /** « Rembourser l’avoir » est rangé dans « Plus d’actions » : ouvre le menu et renvoie l'entrée, ou null. */
 async function refundMenuItem(user: ReturnType<typeof userEvent.setup>) {
@@ -87,11 +178,20 @@ async function openRefund() {
   return screen.findByRole('dialog');
 }
 
+/** Ouvre « Déduire d’une facture » sur l'avoir entamé et choisit la facture FAC-2026-00210. */
+async function ouvrirDeduction(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole('button', { name: 'Déduire d’une facture' }));
+  const dialog = await screen.findByRole('dialog', { name: /Déduire l’avoir AVOIR-2026-00009/ });
+  await user.type(within(dialog).getByRole('combobox', { name: 'Facture' }), 'FAC');
+  await user.click(await within(dialog).findByRole('option', { name: /FAC-2026-00210/ }));
+  return dialog;
+}
+
 describe('AvoirDetail — en-tête et informations (T2)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     auth.user = { id: 2, role: 'manager' };
-    vi.mocked(creditNoteService.getById).mockResolvedValue(avoir());
+    mocked(creditNoteService.getById).mockResolvedValue(avoir());
   });
 
   it('says client and date once, in the header, and keeps only the facts said nowhere else', async () => {
@@ -112,7 +212,7 @@ describe('AvoirDetail — en-tête et informations (T2)', () => {
   });
 
   it('shows no details card when there is nothing beyond the header and the lifecycle', async () => {
-    vi.mocked(creditNoteService.getById).mockResolvedValue(avoir({ avoir_type: null }));
+    mocked(creditNoteService.getById).mockResolvedValue(avoir({ avoir_type: null }));
     renderPage();
     await screen.findByRole('heading', { level: 1, name: /AVOIR-2026-00004/ });
     // Ni motif, ni retour, ni imputation, ni remboursement : pas de carte vide.
@@ -121,69 +221,85 @@ describe('AvoirDetail — en-tête et informations (T2)', () => {
       expect(terms).not.toContain(label);
     }
     expect(document.querySelector('dl.grid')).toBeNull();
+    // Un avoir jamais utilisé n'a pas de carte « Utilisation ».
+    expect(screen.queryByRole('list', { name: /Utilisation de l’avoir/ })).not.toBeInTheDocument();
   });
 });
 
-describe('AvoirDetail — rembourser l’avoir (E3)', () => {
+describe('AvoirDetail — rembourser l’avoir (E3, partiel depuis le lot 05-B)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     auth.user = { id: 2, role: 'manager' };
-    vi.mocked(creditNoteService.getById).mockResolvedValue(avoir());
-    vi.mocked(caisseService.getMagasins).mockResolvedValue([{ id: 3, nom: 'Hitek Plateau', location_id: 1 }]);
-    vi.mocked(caisseService.getSessionActive).mockResolvedValue({ id: 9 });
+    mocked(creditNoteService.getById).mockResolvedValue(avoir());
+    mocked(caisseService.getMagasins).mockResolvedValue([{ id: 3, nom: 'Hitek Plateau', location_id: 1 }]);
+    mocked(caisseService.getSessionActive).mockResolvedValue({ id: 9 });
   });
 
-  it('offers the imputation as the action and the refund in « Plus d’actions » on a valid credit note', async () => {
+  it('offers the deduction as the action and the refund in « Plus d’actions » on a valid credit note', async () => {
     const user = userEvent.setup();
     renderPage();
-    expect(await screen.findByRole('button', { name: /Imputer sur une facture/ })).toBeInTheDocument();
-    // L'en-tête ne porte plus le remboursement en bouton : il rejoint le PDF dans le menu.
+    expect(await screen.findByRole('button', { name: 'Déduire d’une facture' })).toBeInTheDocument();
+    // L'en-tête ne porte pas le remboursement en bouton : il rejoint le PDF dans le menu.
     expect(screen.queryByRole('button', { name: /Rembourser l’avoir/ })).not.toBeInTheDocument();
     expect(await refundMenuItem(user)).toBeInTheDocument();
   });
 
-  it('hides both actions once the credit note is used, and says how it was refunded', async () => {
-    vi.mocked(creditNoteService.getById).mockResolvedValue(
+  it('hides both actions once the credit note is used, and lists how it was refunded', async () => {
+    mocked(creditNoteService.getById).mockResolvedValue(
       avoir({
         statut: 'utilise',
-        remboursement: {
-          date: '2026-10-24T08:15:00',
-          montant: 40000,
-          methode_paiement: 'espece',
-          reference: null,
-          rembourse_par_nom: 'Moussa Koné',
-        },
+        montant_rembourse: '40000',
+        reste: 0,
+        remboursable: 0,
+        deja_rembourse_vente: 40000,
+        remboursements: [
+          {
+            date: '2026-10-24T08:15:00',
+            montant: 40000,
+            methode_paiement: 'espece',
+            reference: null,
+            rembourse_par_nom: 'Moussa Koné',
+          },
+        ],
       })
     );
     renderPage();
-    const label = await screen.findByText('Remboursé au client');
-    const value = label.closest('div');
-    expect(textOf(value)).toMatch(/40 000 FCFA en espèces/);
-    expect(textOf(value)).toContain('par Moussa Koné');
-    expect(screen.queryByRole('button', { name: /Imputer sur une facture/ })).not.toBeInTheDocument();
+    const utilisation = await screen.findByRole('list', { name: 'Utilisation de l’avoir AVOIR-2026-00004' });
+    const lignes = within(utilisation).getAllByRole('listitem');
+    expect(lignes.map(lu)).toEqual([expect.stringMatching(/^Remboursé en espèces.*par Moussa Koné40 000 FCFA$/)]);
+    expect(paires(screen.getByLabelText('Montant de l’avoir'))).toEqual([
+      'Montant de l’avoir : 40 000 FCFA',
+      'Remboursé au client : 40 000 FCFA',
+      'Reste sur l’avoir : 0 FCFA',
+    ]);
+    expect(screen.queryByRole('button', { name: 'Déduire d’une facture' })).not.toBeInTheDocument();
     expect(await refundMenuItem(userEvent.setup())).toBeNull();
   });
 
-  it('never offers the refund to a role the API refuses', async () => {
+  it('never offers the deduction nor the refund to a role the API refuses', async () => {
     auth.user = { id: 5, role: 'magasin_staff' };
     renderPage();
     await screen.findByRole('heading', { level: 1, name: /AVOIR-2026-00004/ });
+    expect(screen.queryByRole('button', { name: 'Déduire d’une facture' })).not.toBeInTheDocument();
     expect(await refundMenuItem(userEvent.setup())).toBeNull();
   });
 
   it('refunds in cash from the open till, naming amount and method, and shows the server sentence', async () => {
-    vi.mocked(creditNoteService.refund).mockResolvedValue({
+    mocked(creditNoteService.refund).mockResolvedValue({
       avoir_id: 4,
       numero_avoir: 'AVOIR-2026-00004',
       montant: 40000,
       methode_paiement: 'espece',
       mouvement_caisse_id: 77,
+      reste: 0,
       message: 'Avoir AVOIR-2026-00004 remboursé : 40 000 FCFA en espèces.',
     });
     renderPage();
     const dialog = await openRefund();
     expect(within(dialog).getByRole('radio', { name: 'Espèces' })).toHaveAttribute('aria-checked', 'true');
     expect(await within(dialog).findByText(/Les espèces sortent de la caisse ouverte de Hitek Plateau/)).toBeInTheDocument();
+    // Tout le reste se rembourse : proposé en entier.
+    expect(valeur(within(dialog).getByLabelText('Montant à rembourser'))).toBe('40 000');
 
     const submit = within(dialog).getByRole('button', { name: /Rembourser 40\s000\sFCFA en espèces/ });
     fireEvent.click(submit);
@@ -191,6 +307,8 @@ describe('AvoirDetail — rembourser l’avoir (E3)', () => {
     await waitFor(() =>
       expect(creditNoteService.refund).toHaveBeenCalledWith(4, {
         methode_paiement: 'espece',
+        montant: 40000,
+        reste_lu: 40000,
         reference: undefined,
         notes: undefined,
       })
@@ -200,8 +318,8 @@ describe('AvoirDetail — rembourser l’avoir (E3)', () => {
   });
 
   it('warns that the till is closed for cash, links to it, and lets another method through', async () => {
-    vi.mocked(caisseService.getSessionActive).mockResolvedValue(null);
-    vi.mocked(creditNoteService.refund).mockResolvedValue({
+    mocked(caisseService.getSessionActive).mockResolvedValue(null);
+    mocked(creditNoteService.refund).mockResolvedValue({
       avoir_id: 4,
       numero_avoir: 'AVOIR-2026-00004',
       montant: 40000,
@@ -224,13 +342,13 @@ describe('AvoirDetail — rembourser l’avoir (E3)', () => {
       expect(creditNoteService.refund).toHaveBeenCalledWith(4, expect.objectContaining({ methode_paiement: 'virement' }))
     );
     // Sans phrase du serveur : le toast nomme quand même l'avoir, le montant et le mode.
-    expect(vi.mocked(toast.success).mock.calls[0][0]).toMatch(/AVOIR-2026-00004 remboursé : 40\s000\sFCFA par virement/);
+    expect(mocked(toast.success).mock.calls[0][0]).toMatch(/AVOIR-2026-00004 remboursé : 40\s000\sFCFA par virement/);
   });
 
   it('turns a CAISSE_FERMEE refusal into the closed-till guidance, never a success', async () => {
     // Magasin non affecté à ce gérant : seule la réponse du serveur le nomme.
-    vi.mocked(caisseService.getMagasins).mockResolvedValue([]);
-    vi.mocked(creditNoteService.refund).mockRejectedValue({
+    mocked(caisseService.getMagasins).mockResolvedValue([]);
+    mocked(creditNoteService.refund).mockRejectedValue({
       response: {
         status: 409,
         data: {
@@ -252,32 +370,294 @@ describe('AvoirDetail — rembourser l’avoir (E3)', () => {
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
 
-  it('imputes on the chosen invoice — a paid one included — and toasts what the server booked (E1)', async () => {
-    vi.mocked(factureService.getAll).mockResolvedValue({
+  it('proposes only the client’s invoices still due — never a paid one, as the old imputation did (E1)', async () => {
+    mocked(factureService.getAll).mockResolvedValue({
       data: [
         { id: 109, numero_facture: 'FAC-2026-00109', tiers_id: 7, statut: 'payee', remaining_due: '0', total: '32000' },
         { id: 110, numero_facture: 'FAC-2026-00110', tiers_id: 8, statut: 'en_attente', remaining_due: '5000' },
         { id: 111, numero_facture: 'FAC-2026-00111', tiers_id: 7, statut: 'annulee', remaining_due: '0' },
+        { id: 112, numero_facture: 'FAC-2026-00112', tiers_id: 7, statut: 'partielle', remaining_due: '12000', total: '30000' },
       ],
     });
-    vi.mocked(creditNoteService.applyToFacture).mockResolvedValue({
-      message: 'La facture FAC-2026-00109 est déjà soldée : les 40 000 FCFA de l’avoir AVOIR-2026-00004 passent au crédit du client.',
+    mocked(creditNoteService.applyToFacture).mockResolvedValue({
+      message: 'Avoir AVOIR-2026-00004 déduit de la facture FAC-2026-00112 : 12 000 FCFA. Reste dû : 0 FCFA. L’avoir garde 28 000 FCFA.',
     });
     renderPage();
-    fireEvent.click(await screen.findByRole('button', { name: /Imputer sur une facture/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Déduire d’une facture' }));
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText(/tout le montant si la facture est déjà payée/)).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/Seules les factures encore dues de Pharmacie de l’Indénié sont proposées/)
+    ).toBeInTheDocument();
 
     fireEvent.change(within(dialog).getByLabelText('Facture'), { target: { value: 'FAC' } });
     const options = await within(dialog).findAllByRole('option');
-    // Même client, payée comprise ; ni l'autre client ni la facture annulée.
-    expect(options.map((o) => o.textContent)).toEqual([expect.stringContaining('FAC-2026-00109')]);
+    // Même client et encore due ; ni l'autre client, ni la facture payée, ni l'annulée.
+    expect(options.map((o) => o.textContent)).toEqual([expect.stringContaining('FAC-2026-00112')]);
     fireEvent.click(options[0]);
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Imputer l’avoir' }));
+    // Proposé : ce que la facture doit (12 000), sous le reste de l'avoir (40 000).
+    expect(valeur(within(dialog).getByLabelText('Montant à déduire'))).toBe('12 000');
+    fireEvent.click(within(dialog).getByRole('button', { name: /Déduire 12\s000\sFCFA/ }));
 
-    await waitFor(() => expect(creditNoteService.applyToFacture).toHaveBeenCalledWith(4, 109));
-    expect(toast.success).toHaveBeenCalledWith(
-      'La facture FAC-2026-00109 est déjà soldée : les 40 000 FCFA de l’avoir AVOIR-2026-00004 passent au crédit du client.'
+    await waitFor(() =>
+      expect(creditNoteService.applyToFacture).toHaveBeenCalledWith(4, 112, { montant: 12000, reste_lu: 40000 })
     );
+    expect(toast.success).toHaveBeenCalledWith(
+      'Avoir AVOIR-2026-00004 déduit de la facture FAC-2026-00112 : 12 000 FCFA. Reste dû : 0 FCFA. L’avoir garde 28 000 FCFA.'
+    );
+  });
+});
+
+describe('AvoirDetail — utiliser un avoir entamé (lot 05-B)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    auth.user = { id: 2, role: 'manager' };
+    mocked(creditNoteService.getById).mockResolvedValue(avoirEntame());
+    mocked(factureService.getAll).mockResolvedValue(facturesDuClient);
+    mocked(caisseService.getMagasins).mockResolvedValue([{ id: 3, nom: 'Plateau', location_id: 1 }]);
+    mocked(caisseService.getSessionActive).mockResolvedValue({ id: 5 });
+  });
+
+  it('montre ce qui a été déduit, ce qui reste et ce qu’on peut en faire', async () => {
+    renderPage('/avoirs/9');
+
+    const zoneTotaux = await screen.findByLabelText('Montant de l’avoir');
+    expect(paires(zoneTotaux)).toEqual([
+      'Montant de l’avoir : 45 000 FCFA',
+      'Déduit des factures : 19 500 FCFA',
+      'Reste sur l’avoir : 25 500 FCFA',
+    ]);
+
+    const utilisation = screen.getByRole('list', { name: 'Utilisation de l’avoir AVOIR-2026-00009' });
+    const lignes = within(utilisation).getAllByRole('listitem');
+    expect(lignes).toHaveLength(1);
+    expect(lu(lignes[0])).toContain('Déduit de la facture FAC-2026-00209');
+    expect(lu(lignes[0])).toContain('19 500 FCFA');
+    expect(within(lignes[0]).getByRole('link', { name: 'FAC-2026-00209' })).toHaveAttribute('href', '/factures/209');
+    expect(
+      screen.getByText('Les 25 500 FCFA restants se déduisent d’une facture du client ou se remboursent.', {
+        normalizer: sansInsecables,
+      })
+    ).toBeInTheDocument();
+  });
+
+  it('déduit le montant choisi de la facture choisie, avec le reste lu (D5)', async () => {
+    const user = userEvent.setup();
+    mocked(creditNoteService.applyToFacture).mockResolvedValue({
+      message: 'Avoir AVOIR-2026-00009 déduit de la facture FAC-2026-00210 : 8 000 FCFA. Reste dû : 2 000 FCFA. L’avoir garde 17 500 FCFA.',
+    });
+    renderPage('/avoirs/9');
+
+    const dialog = await ouvrirDeduction(user);
+    // Seules les factures encore dues du client : ni l'autre client, ni la facture soldée.
+    expect(factureService.getAll).toHaveBeenCalledWith('FAC', 'en_attente,partielle', 1, 20);
+
+    const montant = within(dialog).getByLabelText('Montant à déduire');
+    // Proposé : tout ce que la facture doit (10 000), sous le reste de l'avoir (25 500).
+    expect(valeur(montant)).toBe('10 000');
+    await user.clear(montant);
+    await user.type(montant, '8000');
+    await user.click(within(dialog).getByRole('button', { name: /Déduire 8\s000\sFCFA/ }));
+
+    await waitFor(() =>
+      expect(creditNoteService.applyToFacture).toHaveBeenCalledWith(9, 210, { montant: 8000, reste_lu: 25500 })
+    );
+    expect(toast.success).toHaveBeenCalledWith(
+      'Avoir AVOIR-2026-00009 déduit de la facture FAC-2026-00210 : 8 000 FCFA. Reste dû : 2 000 FCFA. L’avoir garde 17 500 FCFA.'
+    );
+    // La fiche se relit.
+    await waitFor(() => expect(creditNoteService.getById).toHaveBeenCalledTimes(2));
+  });
+
+  it('refuse sans envoi un montant au-delà de ce que doit la facture', async () => {
+    const user = userEvent.setup();
+    renderPage('/avoirs/9');
+
+    const dialog = await ouvrirDeduction(user);
+    const montant = within(dialog).getByLabelText('Montant à déduire');
+    await user.clear(montant);
+    await user.type(montant, '12000');
+    await user.click(within(dialog).getByRole('button', { name: /Déduire 12\s000\sFCFA/ }));
+
+    expect(
+      await within(dialog).findByText('Saisissez un montant entre 1 et 10 000 FCFA.', { normalizer: sansInsecables })
+    ).toBeInTheDocument();
+    expect(montant).toHaveAttribute('aria-invalid', 'true');
+    expect(creditNoteService.applyToFacture).not.toHaveBeenCalled();
+  });
+
+  it('un avoir changé entre-temps : le refus du serveur s’affiche et la fiche se relit', async () => {
+    const user = userEvent.setup();
+    mocked(creditNoteService.applyToFacture).mockRejectedValue(
+      erreurServeur(
+        409,
+        'L’avoir AVOIR-2026-00009 a changé depuis votre lecture : il lui reste 5 500 FCFA. Relisez-le avant de le déduire.',
+        'AVOIR_MODIFIE'
+      )
+    );
+    renderPage('/avoirs/9');
+
+    const dialog = await ouvrirDeduction(user);
+    await user.click(within(dialog).getByRole('button', { name: /Déduire 10\s000\sFCFA/ }));
+
+    const alerte = await within(dialog).findByRole('alert');
+    expect(lu(alerte)).toBe(
+      'L’avoir AVOIR-2026-00009 a changé depuis votre lecture : il lui reste 5 500 FCFA. Relisez-le avant de le déduire.'
+    );
+    await waitFor(() => expect(creditNoteService.getById).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole('dialog', { name: /Déduire l’avoir/ })).toBeInTheDocument();
+  });
+
+  it('rembourse une partie, au mode choisi, avec le reste lu', async () => {
+    const user = userEvent.setup();
+    mocked(creditNoteService.refund).mockResolvedValue({
+      avoir_id: 9,
+      numero_avoir: 'AVOIR-2026-00009',
+      montant: 20000,
+      methode_paiement: 'virement',
+      message: 'Avoir AVOIR-2026-00009 remboursé : 20 000 FCFA par virement. Il reste 5 500 FCFA sur l’avoir.',
+    });
+    renderPage('/avoirs/9');
+
+    await user.click(await screen.findByRole('button', { name: 'Plus d’actions' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Rembourser l’avoir' }));
+    const dialog = await screen.findByRole('dialog', { name: /Rembourser l’avoir AVOIR-2026-00009/ });
+
+    const montant = within(dialog).getByLabelText('Montant à rembourser');
+    expect(valeur(montant)).toBe('25 500');
+    await user.clear(montant);
+    await user.type(montant, '20000');
+    await user.click(within(dialog).getByRole('radio', { name: /Virement/ }));
+    await user.click(within(dialog).getByRole('button', { name: /Rembourser 20\s000\sFCFA par virement/ }));
+
+    await waitFor(() =>
+      expect(creditNoteService.refund).toHaveBeenCalledWith(9, {
+        methode_paiement: 'virement',
+        montant: 20000,
+        reste_lu: 25500,
+        reference: undefined,
+        notes: undefined,
+      })
+    );
+    expect(toast.success).toHaveBeenCalledWith(
+      'Avoir AVOIR-2026-00009 remboursé : 20 000 FCFA par virement. Il reste 5 500 FCFA sur l’avoir.'
+    );
+  });
+
+  it('refuse sans envoi un remboursement au-delà de l’argent reçu pour la vente', async () => {
+    const user = userEvent.setup();
+    // 60 000 restent, la vente n'a reçu que 40 000.
+    mocked(creditNoteService.getById).mockResolvedValue(
+      avoirEntame({ total: '60000', montant_impute: '0', reste: 60000, remboursable: 40000, argent_recu_vente: 40000, imputations: [] })
+    );
+    renderPage('/avoirs/9');
+
+    expect(
+      await screen.findByText(
+        'Les 60 000 FCFA restants se déduisent d’une facture du client ; 40 000 FCFA au plus se remboursent : la facture FAC-2026-00209 a reçu 40 000 FCFA.',
+        { normalizer: sansInsecables }
+      )
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Plus d’actions' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Rembourser l’avoir' }));
+    const dialog = await screen.findByRole('dialog', { name: /Rembourser l’avoir/ });
+    const montant = within(dialog).getByLabelText('Montant à rembourser');
+    expect(valeur(montant)).toBe('40 000');
+    await user.clear(montant);
+    await user.type(montant, '45000');
+    await user.click(within(dialog).getByRole('button', { name: /Rembourser 45\s000\sFCFA/ }));
+
+    expect(
+      await within(dialog).findByText('Saisissez un montant entre 1 et 40 000 FCFA.', { normalizer: sansInsecables })
+    ).toBeInTheDocument();
+    expect(creditNoteService.refund).not.toHaveBeenCalled();
+  });
+
+  it('vente jamais payée : pas de « Rembourser », la raison est écrite (D1)', async () => {
+    const user = userEvent.setup();
+    mocked(creditNoteService.getById).mockResolvedValue(
+      avoirEntame({
+        total: '60000',
+        montant_impute: '0',
+        reste: 60000,
+        remboursable: 0,
+        argent_recu_vente: 0,
+        facture_origine_id: 204,
+        facture_origine_numero: 'FAC-2026-00204',
+        imputations: [],
+      })
+    );
+    renderPage('/avoirs/9');
+
+    expect(
+      await screen.findByText(
+        'Les 60 000 FCFA restants se déduisent d’une facture du client : la facture FAC-2026-00204 n’a reçu aucun paiement, l’avoir ne se rembourse pas.',
+        { normalizer: sansInsecables }
+      )
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Déduire d’une facture' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Plus d’actions' }));
+    expect(await screen.findByRole('menuitem', { name: 'Télécharger le PDF' })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: 'Rembourser l’avoir' })).not.toBeInTheDocument();
+  });
+
+  it('avoir sans facture d’origine : il se déduit, ne se rembourse pas, et le dit', async () => {
+    mocked(creditNoteService.getById).mockResolvedValue(
+      avoirEntame({
+        total: '15000',
+        montant_impute: '0',
+        reste: 15000,
+        remboursable: 0,
+        argent_recu_vente: 0,
+        facture_origine_id: null,
+        facture_origine_numero: null,
+        imputations: [],
+      })
+    );
+    renderPage('/avoirs/9');
+
+    expect(
+      await screen.findByText(
+        'Les 15 000 FCFA restants se déduisent d’une facture du client : sans facture d’origine, l’avoir ne se rembourse pas.',
+        { normalizer: sansInsecables }
+      )
+    ).toBeInTheDocument();
+    expect(await refundMenuItem(userEvent.setup())).toBeNull();
+  });
+
+  it('avoir tout utilisé : ni déduire ni rembourser, chaque usage listé', async () => {
+    const user = userEvent.setup();
+    mocked(creditNoteService.getById).mockResolvedValue(
+      avoirEntame({
+        statut: 'utilise',
+        montant_rembourse: '25500',
+        reste: 0,
+        remboursable: 0,
+        deja_rembourse_vente: 25500,
+        remboursements: [
+          {
+            date: '2026-12-06T10:00:00',
+            montant: 25500,
+            methode_paiement: 'espece',
+            reference: null,
+            mouvement_caisse_id: 12,
+            rembourse_par_nom: 'Awa Koné',
+          },
+        ],
+      })
+    );
+    renderPage('/avoirs/9');
+
+    const utilisation = await screen.findByRole('list', { name: 'Utilisation de l’avoir AVOIR-2026-00009' });
+    const lignes = within(utilisation).getAllByRole('listitem');
+    expect(lignes.map(lu)).toEqual([
+      expect.stringContaining('Déduit de la facture FAC-2026-00209'),
+      expect.stringMatching(/^Remboursé en espèces.*par Awa Koné25 500 FCFA$/),
+    ]);
+    expect(paires(screen.getByLabelText('Montant de l’avoir'))).toContain('Reste sur l’avoir : 0 FCFA');
+    expect(screen.queryByRole('button', { name: 'Déduire d’une facture' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Plus d’actions' }));
+    await screen.findByRole('menuitem', { name: 'Télécharger le PDF' });
+    expect(screen.queryByRole('menuitem', { name: 'Rembourser l’avoir' })).not.toBeInTheDocument();
   });
 });

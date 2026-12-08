@@ -34,12 +34,10 @@ const Receptions = lazy(() => import('./pages/Receptions'));
 const Reporting = lazy(() => import('./pages/Reporting'));
 const StockLocations = lazy(() => import('./pages/StockLocations'));
 const StockTransfers = lazy(() => import('./pages/StockTransfers'));
-const AffectationsLocations = lazy(() => import('./pages/AffectationsLocations'));
 const DemandesList = lazy(() => import('./pages/DemandesList'));
 const DemandeDetail = lazy(() => import('./pages/DemandeDetail'));
 const DemandeForm = lazy(() => import('./pages/DemandeForm'));
 const FacturesFournisseur = lazy(() => import('./pages/FacturesFournisseur'));
-const GeneralLedger = lazy(() => import('./pages/GeneralLedger'));
 const Employes = lazy(() => import('./pages/Employes'));
 const Payroll = lazy(() => import('./pages/Payroll'));
 const UserManagement = lazy(() => import('./pages/UserManagement'));
@@ -120,10 +118,8 @@ const PAGES: Record<AppRoutePath, ReactNode> = {
   '/employes': <Employes />,
   '/paie': <Payroll />,
   '/tresorerie': <Tresorerie />,
-  '/general-ledger': <GeneralLedger />,
   '/reporting': <Reporting />,
   '/admin/users': <UserManagement />,
-  '/affectations-locations': <AffectationsLocations />,
   '/settings': <CompanySettings />,
   '/admin/parametres-finance': <ParametresFinance />,
   '/admin/audit': <AuditLog />,
@@ -248,10 +244,12 @@ function AppWithShortcuts() {
           <Route key={route.path} path={route.path} element={protectedPage(route, PAGES[route.path])} />
         ))}
 
-        {/* « Saisie comptable » a fusionné avec le grand livre le 2026-09-07 :
-            même table, mêmes onglets Balance et Plan comptable en double. La
-            redirection garde vivants les favoris et les anciens liens. */}
-        <Route path="/comptabilite" element={<Navigate to="/general-ledger" replace />} />
+        {/* Lot 22-A : la comptabilité est retirée au commerçant (journal faux,
+            fiche 22). Les favoris et anciens liens mènent aux Rapports. */}
+        <Route path="/general-ledger" element={<Navigate to="/reporting" replace />} />
+        <Route path="/comptabilite" element={<Navigate to="/reporting" replace />} />
+        {/* Lot 13-C : les affectations se font sur la fiche de l'utilisateur. */}
+        <Route path="/affectations-locations" element={<Navigate to="/admin/users" replace />} />
 
         <Route
           path="*"

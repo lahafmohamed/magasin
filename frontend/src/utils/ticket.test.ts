@@ -81,3 +81,103 @@ describe('loadTicketData', () => {
     expect(data.caissier).toBe('Awa');
   });
 });
+
+describe('ticket — le papier dit le bon montant (lot 27-A)', () => {
+  const remisee: TicketData = {
+    ...base,
+    lignes: [
+      { nom: 'Écran', quantite: 2, prixUnitaire: 10000, total: 18000, remise: 2000, remisePct: 10 },
+      { nom: 'Câble HDMI', quantite: 1, prixUnitaire: 2000, total: 2000 },
+    ],
+    sousTotal: 22000,
+    remise: 2500,
+    remisesLignes: 2000,
+    remiseGlobale: 500,
+    total: 19500,
+    paiements: [{ methode: 'wave', montant: 10000, reference: 'WV-778' }],
+    especesRecues: null,
+    monnaieRendue: null,
+    paye: 10000,
+    resteDu: 9500,
+  };
+
+  it('une ligne remisée se lit quantité × prix au brut, puis la remise ; les totaux détaillent les remises', () => {
+    const html = plain(buildTicketHtml(remisee));
+    expect(html).toContain('<span>2 × 10 000 FCFA</span><span class="num">20 000 FCFA</span>');
+    expect(html).toContain('<span>Remise 10 %</span><span class="num">−2 000 FCFA</span>');
+    expect(html).toContain('<span>1 × 2 000 FCFA</span><span class="num">2 000 FCFA</span>');
+    expect(html).toContain('<span>Sous-total</span><span class="num">22 000 FCFA</span>');
+    expect(html).toContain('<span>Remises</span><span class="num">−2 000 FCFA</span>');
+    expect(html).toContain('<span>Remise sur le total</span><span class="num">−500 FCFA</span>');
+    expect(html).toContain('<strong>Total</strong><strong class="num">19 500 FCFA</strong>');
+    // Le détail remplace la ligne « Remise » unique d'avant.
+    expect(html).not.toContain('<span>Remise</span>');
+  });
+
+  it('payée en partie : la référence du paiement, déjà payé et reste dû', () => {
+    const html = plain(buildTicketHtml(remisee));
+    expect(html).toContain('· réf. WV-778</span><span class="num">10 000 FCFA</span>');
+    expect(html).toContain('<span>Déjà payé</span><span class="num">10 000 FCFA</span>');
+    expect(html).toContain('<strong>Reste dû</strong><strong class="num">9 500 FCFA</strong>');
+  });
+
+  it('annulée : bandeau en tête, plus de reste dû', () => {
+    const html = plain(buildTicketHtml({ ...remisee, annulee: true }));
+    expect(html).toContain('<p class="annulee">FACTURE ANNULÉE – NE PAS PAYER</p>');
+    expect(html.indexOf('FACTURE ANNULÉE')).toBeLessThan(html.indexOf('Sous-total'));
+    expect(html).not.toContain('Reste dû');
+  });
+
+  it('sans détail connu (ancien appel), la remise reste sur une ligne', () => {
+    const html = plain(buildTicketHtml({ ...base, sousTotal: 5000, remise: 500, total: 4500 }));
+    expect(html).toContain('<span>Remise</span><span class="num">−500 FCFA</span>');
+    expect(html).not.toContain('Reste dû');
+  });
+
+  it('loadTicketData : remise de ligne reconstituée, remise sur le total, référence, payé, reste, annulée', async () => {
+    mocked(companySettingsService.get).mockResolvedValue({ nom: 'Boutique Awa' });
+    mocked(factureService.getById).mockResolvedValue({
+      numero_facture: 'FAC-2',
+      date_facture: '2026-11-09T10:30:00',
+      client_nom: 'Koffi',
+      statut: 'partiellement_payee',
+      total: '19500.00',
+      sous_total: '20000.00',
+      remise_globale: '500.00',
+      montant_paye: '10000.00',
+      remaining_due: '9500.00',
+      lignes: [
+        { produit_nom: 'Écran', quantite: '2', prix_unitaire: '10000.00', remise_pct: '10.00', total_ligne: '18000.00' },
+        { produit_nom: 'Câble HDMI', quantite: '1', prix_unitaire: '2000.00', remise_pct: '0.00', total_ligne: '2000.00' },
+      ],
+      paiements: [{ methode_paiement: 'wave', montant: '10000.00', reference: ' WV-778 ' }],
+    });
+    const data = await loadTicketData(2);
+    expect(data.lignes[0]).toMatchObject({ total: 18000, remise: 2000, remisePct: 10 });
+    expect(data.lignes[1]).toMatchObject({ total: 2000, remise: 0 });
+    expect(data.lignes[1].remisePct).toBeUndefined();
+    expect(data).toMatchObject({
+      sousTotal: 22000,
+      remise: 2500,
+      remisesLignes: 2000,
+      remiseGlobale: 500,
+      total: 19500,
+      paye: 10000,
+      resteDu: 9500,
+      annulee: false,
+    });
+    expect(data.paiements).toEqual([{ methode: 'wave', montant: 10000, reference: 'WV-778' }]);
+
+    mocked(factureService.getById).mockResolvedValue({
+      numero_facture: 'FAC-3',
+      date_facture: '2026-11-09T10:30:00',
+      statut: 'annulee',
+      total: '9000.00',
+      sous_total: '9000.00',
+      remaining_due: '0.00',
+      lignes: [{ produit_nom: 'Clé USB', quantite: '1', prix_unitaire: '9000.00', total_ligne: '9000.00' }],
+      paiements: [],
+    });
+    expect((await loadTicketData(3)).annulee).toBe(true);
+  });
+});

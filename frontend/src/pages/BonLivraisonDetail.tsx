@@ -3,7 +3,8 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Download, FileCheck, FileText, Printer, Truck } from 'lucide-react';
 import { bonLivraisonService } from '@/services/api';
-import { formatCurrency, formatDate, formatNumber, toNumber } from '@/utils/format';
+import { formatCurrency, formatDate, formatNumber, formatPercent, toNumber } from '@/utils/format';
+import { lineGross } from '@/utils/salesPrice';
 import { getErrorMessage } from '@/utils/errors';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -36,6 +37,8 @@ interface BonLigne {
   quantite_livree?: number | string | null;
   prix_unitaire: number | string;
   total_ligne?: number | string | null;
+  remise_pct?: number | string | null;
+  remise_montant?: number | string | null;
 }
 
 interface BonDetailData {
@@ -76,9 +79,20 @@ const HEADER_LINK_CLASS =
 /** U-46 : la quantité commandée vient de `quantite` (« 0 » s'affichait sur chaque ligne). */
 const qteCommandee = (l: BonLigne) => toNumber(l.quantite_commandee) ?? toNumber(l.quantite) ?? 0;
 const qteLivree = (l: BonLigne) => toNumber(l.quantite_livree) ?? 0;
-/** Ce qui sort du stock à la livraison : la quantité livrée, à défaut la quantité commandée (BonLivraisonService). */
-const qteSortie = (l: BonLigne) => qteLivree(l) || qteCommandee(l);
+/**
+ * Ce qui sort du stock à la livraison : la quantité livrée, la quantité
+ * commandée seulement quand la livrée manque (BonLivraisonService). Lot 03-A :
+ * une ligne livrée à 0 ne sort rien (`||` la comptait en entier).
+ */
+const qteSortie = (l: BonLigne) => toNumber(l.quantite_livree) ?? qteCommandee(l);
 const totalLigne = (l: BonLigne) => toNumber(l.total_ligne) ?? qteSortie(l) * (toNumber(l.prix_unitaire) ?? 0);
+/** Lot 03-A : remise reprise du devis = livré × prix (au franc) − total de la ligne. */
+function remiseDeLigne(l: BonLigne): number {
+  const pct = toNumber(l.remise_pct) ?? 0;
+  const montant = toNumber(l.remise_montant) ?? 0;
+  if (pct <= 0 && montant <= 0) return 0;
+  return Math.max(0, lineGross({ quantite: qteSortie(l), prix_unitaire: toNumber(l.prix_unitaire) ?? 0 }) - totalLigne(l));
+}
 
 export default function BonLivraisonDetail() {
   const { id } = useParams();
@@ -120,6 +134,9 @@ export default function BonLivraisonDetail() {
   const numero = bon?.numero_bl || (bon ? `n° ${bon.id}` : '');
   const clientNom = bon ? `${bon.client_nom ?? ''} ${bon.client_prenom ?? ''}`.trim() || '—' : '—';
   const lignes = Array.isArray(bon?.lignes) ? bon.lignes : [];
+  // Lot 03-A : remises reprises du devis, ligne par ligne (le total du bon les compte déjà).
+  const remisesLignes = lignes.map(remiseDeLigne);
+  const aDesRemises = remisesLignes.some((r) => r > 0);
 
   const handleMarkDelivered = async () => {
     if (!bon) return;
@@ -279,7 +296,8 @@ export default function BonLivraisonDetail() {
           <TableHead numeric>Qté commandée</TableHead>
           <TableHead numeric>Qté livrée</TableHead>
           <TableHead numeric>Prix unitaire</TableHead>
-          <TableHead numeric>Total</TableHead>
+          {aDesRemises && <TableHead numeric>Remise</TableHead>}
+          <TableHead numeric>{aDesRemises ? 'Net' : 'Total'}</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -298,6 +316,22 @@ export default function BonLivraisonDetail() {
             <TableCell numeric>
               <Money value={ligne.prix_unitaire} />
             </TableCell>
+            {aDesRemises && (
+              <TableCell numeric>
+                {remisesLignes[idx] > 0 ? (
+                  <>
+                    <Money value={-remisesLignes[idx]} />
+                    {(toNumber(ligne.remise_pct) ?? 0) > 0 && (
+                      <span className="block text-xs text-muted-foreground">
+                        {formatPercent(toNumber(ligne.remise_pct) ?? 0, 2)}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">—</span>
+                )}
+              </TableCell>
+            )}
             <TableCell numeric className="font-medium">
               <Money value={totalLigne(ligne)} />
             </TableCell>
@@ -320,7 +354,22 @@ export default function BonLivraisonDetail() {
       <DataCardRow label="Qté commandée" value={formatNumber(qteCommandee(ligne))} numeric />
       <DataCardRow label="Qté livrée" value={formatNumber(qteLivree(ligne))} numeric />
       <DataCardRow label="Prix unitaire" value={<Money value={ligne.prix_unitaire} />} numeric />
-      <DataCardRow label="Total" value={<Money value={totalLigne(ligne)} className="font-medium" />} numeric />
+      {remisesLignes[idx] > 0 && (
+        <DataCardRow
+          label={
+            (toNumber(ligne.remise_pct) ?? 0) > 0
+              ? `Remise (${formatPercent(toNumber(ligne.remise_pct) ?? 0, 2)})`
+              : 'Remise'
+          }
+          value={<Money value={-remisesLignes[idx]} />}
+          numeric
+        />
+      )}
+      <DataCardRow
+        label={aDesRemises ? 'Net' : 'Total'}
+        value={<Money value={totalLigne(ligne)} className="font-medium" />}
+        numeric
+      />
     </DataCard>
   ));
 
@@ -417,7 +466,11 @@ export default function BonLivraisonDetail() {
             quantite: qteCommandee(l),
             quantite_livree: l.quantite_livree ?? undefined,
             prix_unitaire: l.prix_unitaire,
+            total_ligne: l.total_ligne,
+            remise_pct: l.remise_pct,
           }))}
+          total={bon.total}
+          annule={bon.statut === 'annule'}
         />
       </PrintPreview>
     </PageShell>

@@ -4,6 +4,7 @@ import { logger } from '../utils/logger';
 import { formatMontantFcfa } from '../utils/money';
 import { toPaiementMethod } from '../utils/paymentMethods';
 import { roundMoney } from './PricingService';
+import { AuditService } from './AuditService';
 
 export interface AllocationResult {
   clientId: number;
@@ -161,6 +162,8 @@ interface PaymentRow {
   date_paiement: string;
   source: string;
   methode_paiement?: string;
+  /** Lot 05-B : avoir déduit de la facture (paiement sans argent, origine « avoir »). */
+  avoir_id?: number | null;
   /** Number and status of the invoice the payment was recorded on. */
   numero_facture?: string;
   facture_statut?: string;
@@ -431,7 +434,7 @@ export class ClientAllocationService {
    */
   private static async loadPayments(client: any, clientId: number): Promise<PaymentRow[]> {
     const { rows } = await client.query(
-      `SELECT p.id, p.facture_id, p.montant, p.date_paiement, p.source, p.methode_paiement,
+      `SELECT p.id, p.facture_id, p.montant, p.date_paiement, p.source, p.methode_paiement, p.avoir_id,
               f.numero_facture, f.statut AS facture_statut
        FROM paiements p
        JOIN factures f ON f.id = p.facture_id
@@ -486,9 +489,11 @@ export class ClientAllocationService {
       const factureId = Number(p.facture_id);
       const montant = roundMoney(parseFloat(String(p.montant)) || 0);
       if (montant <= 0) continue;
-      if (p.source === 'acompte_application') {
+      if (p.source === 'acompte_application' || p.avoir_id != null) {
         // Pinned to its invoice; on a cancelled invoice it settles nothing
-        // (the acompte balance it consumed stays consumed).
+        // (the acompte balance it consumed stays consumed). Lot 05-B : the
+        // deduction of a credit note is pinned the same way — it is that
+        // invoice's, never untargeted money.
         if (liveIds.has(factureId)) {
           acompteAppliedByFacture.set(factureId, roundMoney((acompteAppliedByFacture.get(factureId) ?? 0) + montant));
         }
@@ -857,25 +862,24 @@ export class ClientAllocationService {
       const writes = options.apply === true && statut !== 'inchange' && (statut === 'modifie' || options.acceptEcart === true);
 
       if (writes) {
-        await conn.query(
-          `INSERT INTO audit_log (user_id, action, table_name, record_id, old_values, new_values)
-           VALUES ($1, 'reimputation_paiements', 'tiers', $2, $3, $4)`,
-          [
-            options.userId ?? null,
-            clientId,
-            JSON.stringify({
-              total_paye: before.totalPaye,
-              acomptes_disponibles: before.acomptesDisponibles,
-              factures: factures.map((f) => ({ facture_id: f.facture_id, numero_facture: f.numero_facture, montant_paye: f.montant_paye_avant, statut: f.statut_avant })),
-            }),
-            JSON.stringify({
-              regle: 'E1 — un paiement règle la facture sur laquelle il a été enregistré',
-              total_paye: after.totalPaye,
-              acomptes_disponibles: after.acomptesDisponibles,
-              factures: factures.map((f) => ({ facture_id: f.facture_id, numero_facture: f.numero_facture, montant_paye: f.montant_paye_apres, statut: f.statut_apres })),
-            }),
-          ]
-        );
+        await AuditService.trace(conn, {
+          userId: options.userId ?? null,
+          action: 'reimputation_paiements',
+          table: 'tiers',
+          recordId: clientId,
+          source: 'systeme',
+          avant: {
+            total_paye: before.totalPaye,
+            acomptes_disponibles: before.acomptesDisponibles,
+            factures: factures.map((f) => ({ facture_id: f.facture_id, numero_facture: f.numero_facture, montant_paye: f.montant_paye_avant, statut: f.statut_avant })),
+          },
+          apres: {
+            regle: 'E1 — un paiement règle la facture sur laquelle il a été enregistré',
+            total_paye: after.totalPaye,
+            acomptes_disponibles: after.acomptesDisponibles,
+            factures: factures.map((f) => ({ facture_id: f.facture_id, numero_facture: f.numero_facture, montant_paye: f.montant_paye_apres, statut: f.statut_apres })),
+          },
+        });
         await conn.query('COMMIT');
       } else {
         await conn.query('ROLLBACK');

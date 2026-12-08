@@ -1,125 +1,30 @@
 import pool from '../db/connection';
-import { logAudit } from '../middleware/audit';
-import { checkPeriodIsOpen } from './PeriodService';
-import { businessError } from '../utils/errors';
 import { roundMoney } from './PricingService';
 
-interface PieceInput {
-  journal: string;
-  date_ecriture: string;
-  libelle: string;
-  lignes: { compte_numero: string; debit: number; credit: number; tiers_id?: number }[];
-  reference_type?: string;
-  reference_id?: number;
-  cree_par?: number;
+/** Une ligne de la prévision : une pièce, son jour et ce qu'elle fera bouger. */
+export interface LignePrevision {
+  type: 'facture' | 'facture_fournisseur' | 'commande' | 'paie';
+  document_id: number;
+  reference: string;
+  tiers_nom: string | null;
+  /** Échéance (facture), livraison prévue (commande), fin de période (paie). */
+  echeance: string | null;
+  /** Jours depuis aujourd'hui ; une pièce en retard ou sans date tombe au jour 0. */
+  jour: number;
+  en_retard: boolean;
+  /** Reste dû de la pièce. */
+  montant_brut: number;
+  /** Part couverte par les acomptes ou avoirs déjà en main (plus anciennes échéances d'abord). */
+  deduit: number;
+  /** Ce qui entrera ou sortira vraiment : brut − déduit. */
+  montant: number;
 }
 
 export class ComptabiliteService {
-  // ========== ÉCRITURES ==========
-
-  /**
-   * Enregistre une pièce comptable (ensemble d'écritures équilibré)
-   * Vérifie que total débit = total crédit avant insertion
-   */
-  async enregistrerPiece(input: PieceInput): Promise<{ id: number; numero_piece: string }> {
-    // 'OD' (opérations diverses) — the only valid default under the ecritures_comptables
-    // journal CHECK (ACHATS/VENTES/TRESORERIE/OD). Callers may override.
-    const { journal = 'OD', date_ecriture, libelle, lignes, reference_type, reference_id, cree_par } = input;
-
-    if (!lignes || lignes.length < 2) {
-      throw businessError(422, 'Une pièce doit contenir au moins 2 lignes');
-    }
-
-    const totalDebit = lignes.reduce((s, l) => s + l.debit, 0);
-    const totalCredit = lignes.reduce((s, l) => s + l.credit, 0);
-
-    if (Math.abs(totalDebit - totalCredit) > 0.01) {
-      throw businessError(422, `Écriture non équilibrée: débit ${totalDebit} ≠ crédit ${totalCredit}`);
-    }
-
-    const { rows: seqRows } = await pool.query("SELECT nextval('piece_comptable_seq') as num");
-    const numeroPiece = `PC-${new Date().getFullYear()}-${String(seqRows[0].num).padStart(5, '0')}`;
-
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-
-      // Refuse posting into a closed accounting period (nice 422 before the DB trigger fires).
-      await checkPeriodIsOpen(new Date(date_ecriture), client);
-
-      // Comptes inconnus : sans ce contrôle, l'INSERT viole
-      // fk_ecritures_compte_numero et l'utilisateur reçoit un 500 opaque au lieu
-      // du numéro de compte fautif. C'est la régression que couvrait l'ancien
-      // /general-ledger/manual-entry, supprimé le 2026-09-07.
-      const numeros = [...new Set(lignes.map((l) => l.compte_numero))];
-      const { rows: connus } = await client.query(
-        'SELECT numero FROM plan_comptable WHERE numero = ANY($1::varchar[])',
-        [numeros]
-      );
-      const trouves = new Set(connus.map((r) => r.numero));
-      const inconnus = numeros.filter((n) => !trouves.has(n));
-      if (inconnus.length > 0) {
-        throw businessError(404, `Compte introuvable au plan comptable : ${inconnus.join(', ')}`);
-      }
-
-      for (const ligne of lignes) {
-        await client.query(
-          `INSERT INTO ecritures_comptables
-             (journal, numero_piece, date_ecriture, compte_numero, tiers_id, libelle, debit, credit,
-              reference_type, reference_id, cree_par)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-          [
-            journal, numeroPiece, date_ecriture, ligne.compte_numero,
-            ligne.tiers_id || null, libelle, ligne.debit, ligne.credit,
-            reference_type || null, reference_id || null, cree_par || null,
-          ]
-        );
-      }
-
-      await client.query('COMMIT');
-
-      await logAudit({
-        utilisateur_id: cree_par ?? null,
-        action: 'create',
-        table_name: 'ecritures_comptables',
-        record_id: seqRows[0].num,
-        new_values: { numero_piece: numeroPiece, journal, libelle, lignes: lignes.length },
-      });
-
-      return { id: seqRows[0].num, numero_piece: numeroPiece };
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
-    }
-  }
-
-  /**
-   * Grand-livre : toutes les écritures d'un compte sur une période
-   */
-  async getGrandLivre(compteNumero: string, dateDebut?: string, dateFin?: string): Promise<any[]> {
-    let query = `SELECT e.*, pc.intitule as compte_intitule
-                 FROM ecritures_comptables e
-                 LEFT JOIN plan_comptable pc ON e.compte_numero = pc.numero
-                 WHERE e.compte_numero = $1`;
-    const params: any[] = [compteNumero];
-    let paramIdx = 2;
-
-    if (dateDebut) {
-      query += ` AND e.date_ecriture >= $${paramIdx++}`;
-      params.push(dateDebut);
-    }
-    if (dateFin) {
-      query += ` AND e.date_ecriture <= $${paramIdx++}`;
-      params.push(dateFin);
-    }
-
-    query += ' ORDER BY e.date_ecriture ASC, e.id ASC';
-
-    const { rows } = await pool.query(query, params);
-    return rows;
-  }
+  // Lot 22-A : la saisie libre d'une pièce (`enregistrerPiece`) et le
+  // grand-livre par compte (`getGrandLivre`) sont retirés avec l'écran
+  // Comptabilité. Le journal sera recalculé (22-C à 22-E) puis exporté pour le
+  // cabinet (22-H).
 
   // NOTE: the former app-level auto-posting helpers (ecrituresFromFacture/
   // Paiement/Depense) were removed — they had zero callers and duplicated the
@@ -128,93 +33,192 @@ export class ComptabiliteService {
   // ========== TRÉSORERIE PRÉVISIONNELLE ==========
 
   /**
-   * Forecast over `jours` days starting today (day 0 … jours − 1), plus a
-   * weekly schedule (`echeancier`) whose weeks sum exactly to the totals.
+   * Lot 21-A — les prévisions disent vrai. Sur `jours` jours à partir
+   * d'aujourd'hui, **jour N compris** (« 30 jours » contient l'échéance J+30) :
    *
-   * Each item carries `jour` = days from today, computed by PostgreSQL. The
-   * previous version compared pg DATE values (JS `Date`) with 'YYYY-MM-DD'
-   * strings — always false — so every week summed to 0 and the chart was
-   * empty (VB-TRE-00). Dates are anchored on the database's CURRENT_DATE so
-   * the server's time zone cannot shift an item into the wrong week.
+   * À encaisser : chaque facture client vivante qui reste due. Une facture en
+   * retard (échéance passée, ou sans échéance et facturée avant aujourd'hui)
+   * tombe au jour 0 et porte `en_retard`. Les acomptes et avoirs que le client
+   * a déjà en main (`soldes_clients`) sont déduits de ses échéances, plus
+   * anciennes d'abord : avec un horizon qui couvre toutes ses factures, le
+   * total est le « Reste à encaisser » de l'accueil et de « Crédit clients ».
+   *
+   * À payer : factures fournisseur vivantes qui restent dues (même règle),
+   * commandes envoyées ou reçues en partie qui n'ont encore aucune facture
+   * (lot 16-A : une commande n'est pas une dette, mais elle en annonce une —
+   * comptée une fois, par sa facture dès qu'elle existe), paies validées pas
+   * encore payées (à la fin de leur période). Les acomptes fournisseur
+   * disponibles sont déduits, plus anciennes échéances d'abord. Une commande
+   * en brouillon n'est pas comptée.
+   *
+   * Les dépenses n'y sont plus (lot 09-D absorbé) : une dépense est saisie le
+   * jour où l'argent sort, elle n'est jamais « prévue ».
+   *
+   * `echeancier` : semaines de 7 jours à partir d'aujourd'hui (la dernière
+   * peut être plus courte) ; elles somment exactement aux totaux. Les jours
+   * viennent de PostgreSQL (CURRENT_DATE) : le fuseau du serveur ne déplace
+   * pas une pièce d'une semaine à l'autre.
    */
-  async getTresoreriePrevisionnelle(jours: number = 90): Promise<any> {
-    // Clamped: `jours` comes straight from the query string.
+  async getTresoreriePrevisionnelle(jours: number = 90): Promise<{
+    horizon: number;
+    aujourd_hui: string;
+    echeancier: {
+      debut: string; fin: string; date_debut: string; date_fin: string;
+      encaissements: number; decaissements: number; solde: number;
+    }[];
+    encaissements: LignePrevision[];
+    decaissements: LignePrevision[];
+    total_encaissements: number;
+    total_decaissements: number;
+    retard_encaissements: number;
+    retard_decaissements: number;
+    a_deduire_encaissements: number;
+    a_deduire_decaissements: number;
+  }> {
     const horizon = Math.min(366, Math.max(1, Math.trunc(Number(jours) || 90)));
 
     const { rows: [{ today }] } = await pool.query(
       `SELECT to_char(CURRENT_DATE, 'YYYY-MM-DD') AS today`
     );
 
-    const { rows: encaissements } = await pool.query(
-      `SELECT
-         f.date_echeance as echeance,
-         (f.date_echeance - CURRENT_DATE) AS jour,
-         f.remaining_due as montant,
-         f.numero_facture as reference,
-         t.raison_sociale as tiers_nom
-       FROM factures f
-       LEFT JOIN tiers t ON f.tiers_id = t.id
-       WHERE f.statut IN ('en_attente', 'partielle')
-         AND f.deleted_at IS NULL
-         AND f.date_echeance >= CURRENT_DATE
-         AND f.date_echeance < CURRENT_DATE + $1::int
-       ORDER BY f.date_echeance ASC`,
+    // Déduction des avances, plus anciennes échéances d'abord, par contact :
+    // part couverte = min(reste, max(avance − déjà couvert avant, 0)).
+    const DEDUCTION = `
+      LEAST(p.brut, GREATEST(p.avance - p.avant, 0))`;
+
+    const { rows: encRows } = await pool.query(
+      `WITH dues AS (
+         SELECT f.id, f.numero_facture AS reference, f.tiers_id, t.raison_sociale AS tiers_nom,
+                f.date_echeance AS echeance, f.date_facture,
+                f.remaining_due::numeric AS brut,
+                COALESCE(f.date_echeance, f.date_facture::date) < CURRENT_DATE AS en_retard,
+                GREATEST(COALESCE(f.date_echeance, f.date_facture::date) - CURRENT_DATE, 0) AS jour
+           FROM factures f
+           LEFT JOIN tiers t ON t.id = f.tiers_id
+          WHERE f.statut <> 'annulee'
+            AND f.deleted_at IS NULL
+            AND f.remaining_due > 0
+            AND COALESCE(f.date_echeance, f.date_facture::date) <= CURRENT_DATE + $1::int
+       ),
+       p AS (
+         SELECT d.*,
+                COALESCE(SUM(d.brut) OVER (
+                  PARTITION BY d.tiers_id ORDER BY d.jour, d.date_facture, d.id
+                  ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS avant,
+                GREATEST(COALESCE(s.acomptes_disponibles, 0) + COALESCE(s.avoirs_disponibles, 0), 0) AS avance
+           FROM dues d
+           LEFT JOIN soldes_clients s ON s.tiers_id = d.tiers_id
+       )
+       SELECT 'facture' AS type, p.id AS document_id, p.reference, p.tiers_nom,
+              to_char(p.echeance, 'YYYY-MM-DD') AS echeance, p.jour::int AS jour, p.en_retard,
+              p.brut AS montant_brut, ${DEDUCTION} AS deduit, p.brut - ${DEDUCTION} AS montant
+         FROM p
+        ORDER BY p.jour, p.date_facture, p.id`,
       [horizon]
     );
 
-    const { rows: decaissements } = await pool.query(
-      `SELECT
-         c.date_livraison_prevue as echeance,
-         (c.date_livraison_prevue - CURRENT_DATE) AS jour,
-         c.sous_total as montant,
-         c.numero_commande as reference,
-         t.raison_sociale as tiers_nom
-       FROM commandes_fournisseur c
-       LEFT JOIN tiers t ON c.tiers_id = t.id
-       WHERE c.statut NOT IN ('livree', 'annulee')
-         AND c.deleted_at IS NULL
-         AND c.date_livraison_prevue >= CURRENT_DATE
-         AND c.date_livraison_prevue < CURRENT_DATE + $1::int
-       ORDER BY c.date_livraison_prevue ASC`,
+    const { rows: decRows } = await pool.query(
+      `WITH items AS (
+         SELECT 'facture_fournisseur'::text AS type, ff.id AS document_id,
+                ff.numero_facture_interne AS reference, ff.tiers_id, t.raison_sociale AS tiers_nom,
+                ff.date_echeance AS echeance,
+                GREATEST(ff.total - COALESCE(ff.montant_paye, 0), 0)::numeric AS brut,
+                COALESCE(ff.date_echeance, ff.date_facture) < CURRENT_DATE AS en_retard,
+                GREATEST(COALESCE(ff.date_echeance, ff.date_facture) - CURRENT_DATE, 0) AS jour,
+                ff.date_facture::timestamp AS ordre
+           FROM factures_fournisseur ff
+           LEFT JOIN tiers t ON t.id = ff.tiers_id
+          WHERE ff.statut <> 'annulee'
+            AND ff.total - COALESCE(ff.montant_paye, 0) > 0
+            AND COALESCE(ff.date_echeance, ff.date_facture) <= CURRENT_DATE + $1::int
+         UNION ALL
+         SELECT 'commande', c.id, c.numero_commande, c.tiers_id, t.raison_sociale,
+                c.date_livraison_prevue,
+                COALESCE(c.sous_total, 0)::numeric,
+                COALESCE(c.date_livraison_prevue < CURRENT_DATE, false),
+                GREATEST(COALESCE(c.date_livraison_prevue - CURRENT_DATE, 0), 0),
+                c.date_commande
+           FROM commandes_fournisseur c
+           LEFT JOIN tiers t ON t.id = c.tiers_id
+          WHERE c.statut IN ('envoyee', 'recue_partiel')
+            AND c.deleted_at IS NULL
+            AND COALESCE(c.sous_total, 0) > 0
+            AND NOT EXISTS (SELECT 1 FROM factures_fournisseur ff
+                             WHERE ff.commande_id = c.id AND ff.statut <> 'annulee')
+            AND COALESCE(c.date_livraison_prevue, CURRENT_DATE) <= CURRENT_DATE + $1::int
+         UNION ALL
+         SELECT 'paie', pr.id, pr.numero, NULL::int, 'Paie ' || pr.periode,
+                pr.date_fin, COALESCE(pr.total_net, 0)::numeric,
+                pr.date_fin < CURRENT_DATE,
+                GREATEST(pr.date_fin - CURRENT_DATE, 0),
+                pr.date_fin::timestamp
+           FROM payroll_runs pr
+          WHERE pr.statut = 'valide'
+            AND COALESCE(pr.total_net, 0) > 0
+            AND pr.date_fin <= CURRENT_DATE + $1::int
+       ),
+       avances AS (
+         SELECT af.tiers_id, SUM(af.montant_restant) AS avance
+           FROM acomptes_fournisseur af
+          WHERE af.statut IN ('disponible', 'partiellement_utilise')
+            AND af.deleted_at IS NULL
+            AND af.montant_restant > 0
+          GROUP BY af.tiers_id
+       ),
+       p AS (
+         SELECT i.*,
+                CASE WHEN i.tiers_id IS NULL THEN 0 ELSE COALESCE(SUM(i.brut) OVER (
+                  PARTITION BY i.tiers_id ORDER BY i.jour, i.ordre, i.type, i.document_id
+                  ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) END AS avant,
+                CASE WHEN i.tiers_id IS NULL THEN 0 ELSE COALESCE(a.avance, 0) END AS avance
+           FROM items i
+           LEFT JOIN avances a ON a.tiers_id = i.tiers_id
+       )
+       SELECT p.type, p.document_id, p.reference, p.tiers_nom,
+              to_char(p.echeance, 'YYYY-MM-DD') AS echeance, p.jour::int AS jour, p.en_retard,
+              p.brut AS montant_brut, ${DEDUCTION} AS deduit, p.brut - ${DEDUCTION} AS montant
+         FROM p
+        ORDER BY p.jour, p.ordre, p.type, p.document_id`,
       [horizon]
     );
 
-    const { rows: depenses } = await pool.query(
-      `SELECT
-         d.date_depense as echeance,
-         (d.date_depense - CURRENT_DATE) AS jour,
-         d.montant,
-         d.numero_depense as reference,
-         d.description
-       FROM depenses d
-       WHERE d.deleted_at IS NULL
-         AND d.date_depense >= CURRENT_DATE
-         AND d.date_depense < CURRENT_DATE + $1::int
-       ORDER BY d.date_depense ASC`,
-      [horizon]
-    );
+    const versLigne = (r: any): LignePrevision => ({
+      type: r.type,
+      document_id: Number(r.document_id),
+      reference: r.reference,
+      tiers_nom: r.tiers_nom ?? null,
+      echeance: r.echeance ?? null,
+      jour: Number(r.jour),
+      en_retard: r.en_retard === true,
+      montant_brut: roundMoney(Number(r.montant_brut)),
+      deduit: roundMoney(Number(r.deduit)),
+      montant: roundMoney(Number(r.montant)),
+    });
+    const toutesEnc = encRows.map(versLigne);
+    const toutesDec = decRows.map(versLigne);
+    // Une pièce que les avances couvrent en entier n'apporte ni ne coûte
+    // d'argent : elle ne figure que dans « à déduire ».
+    const encaissements = toutesEnc.filter((l) => l.montant > 0);
+    const decaissements = toutesDec.filter((l) => l.montant > 0);
 
-    // Aggregate per 7-day period (the last one may be shorter).
-    const weeks = Math.ceil(horizon / 7);
+    // Semaines de 7 jours, jours 0 à horizon compris.
+    const nbJours = horizon + 1;
+    const weeks = Math.ceil(nbJours / 7);
     const enc = new Array<number>(weeks).fill(0);
     const dec = new Array<number>(weeks).fill(0);
-    const weekOf = (row: any) => Math.min(weeks - 1, Math.floor(Number(row.jour) / 7));
-    for (const e of encaissements) enc[weekOf(e)] += parseFloat(e.montant || 0);
-    for (const e of decaissements) dec[weekOf(e)] += parseFloat(e.montant || 0);
-    for (const e of depenses) dec[weekOf(e)] += parseFloat(e.montant || 0);
+    const weekOf = (l: LignePrevision) => Math.min(weeks - 1, Math.floor(l.jour / 7));
+    for (const l of encaissements) enc[weekOf(l)] += l.montant;
+    for (const l of decaissements) dec[weekOf(l)] += l.montant;
 
     const [y, m, d] = String(today).split('-').map(Number);
     const dayUtc = (offset: number) => new Date(Date.UTC(y, m - 1, d + offset));
     const iso = (date: Date) => date.toISOString().slice(0, 10);
     const label = (date: Date) => date.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', timeZone: 'UTC' });
 
-    const echeancier: {
-      debut: string; fin: string; date_debut: string; date_fin: string;
-      encaissements: number; decaissements: number; solde: number;
-    }[] = [];
+    const echeancier = [];
     for (let w = 0; w < weeks; w++) {
       const debut = dayUtc(w * 7);
-      const fin = dayUtc(Math.min(w * 7 + 6, horizon - 1));
+      const fin = dayUtc(Math.min(w * 7 + 6, horizon));
       const e = roundMoney(enc[w]);
       const s = roundMoney(dec[w]);
       echeancier.push({
@@ -228,15 +232,21 @@ export class ComptabiliteService {
       });
     }
 
-    const total = (rows: any[]) => rows.reduce((s: number, r: any) => s + parseFloat(r.montant || 0), 0);
+    const somme = (rows: LignePrevision[], key: 'montant' | 'deduit') =>
+      roundMoney(rows.reduce((t, r) => t + r[key], 0));
 
     return {
+      horizon,
+      aujourd_hui: String(today),
       echeancier,
       encaissements,
       decaissements,
-      depenses,
-      total_encaissements: roundMoney(total(encaissements)),
-      total_decaissements: roundMoney(total(decaissements) + total(depenses)),
+      total_encaissements: somme(encaissements, 'montant'),
+      total_decaissements: somme(decaissements, 'montant'),
+      retard_encaissements: somme(encaissements.filter((l) => l.en_retard), 'montant'),
+      retard_decaissements: somme(decaissements.filter((l) => l.en_retard), 'montant'),
+      a_deduire_encaissements: somme(toutesEnc, 'deduit'),
+      a_deduire_decaissements: somme(toutesDec, 'deduit'),
     };
   }
 }

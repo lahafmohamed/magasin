@@ -39,6 +39,9 @@ jobs:
       NODE_ENV: test
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Lot 28-E : le baseline de la version précédente sert de témoin.
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -57,6 +60,21 @@ jobs:
         run: npm run lint
       - name: Set up database (baseline + ref data + admin user + migration baseline)
         run: node scripts/ci-db-setup.mjs
+      # Lot 28-E — contrôle du schéma. Une migration absente du baseline était
+      # marquée faite chez tout client neuf sans jamais tourner (incident 101/102).
+      - name: Baseline contains every migration
+        run: node scripts/schema-check.mjs baseline-a-jour
+      - name: Fresh database matches the committed schema fingerprint
+        run: node scripts/schema-check.mjs comparer
+      - name: Previous baseline + new migrations = current baseline
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE_SHA" ] || ! git cat-file -e "$BASE_SHA" 2>/dev/null; then
+            echo "Pas de version précédente disponible : vérification sautée."; exit 0
+          fi
+          git show "$BASE_SHA:backend/src/db/ci-baseline.sql" > "$RUNNER_TEMP/baseline-precedent.sql"
+          node scripts/schema-check.mjs verifier-baseline --precedente "$RUNNER_TEMP/baseline-precedent.sql"
       # Exercise the provisioning path (deploy/provision-client.sh) on a second
       # fresh DB: the ADMIN_*/MAGASIN_* overrides otherwise only run on a real
       # client provision, where a typo would surface far too late.

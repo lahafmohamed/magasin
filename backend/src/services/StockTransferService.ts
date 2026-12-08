@@ -1,9 +1,32 @@
 import pool from '../db/connection';
 import { BaseService } from './BaseService';
-import { logAudit } from '../middleware/audit';
+import { AuditService, magasinDeLocation } from './AuditService';
 import { logger } from '../utils/logger';
 import { businessError } from '../utils/errors';
-import { costedStockIn } from './StockCostingService';
+import { costedStockIn, declarerActeur } from './StockCostingService';
+import { acteurDe, boutiquesDeVente } from './StockMagasinService';
+import { ROLES_TOUS_EMPLACEMENTS, userLocationIds } from '../middleware/permissions';
+
+/** Qui lit ou agit (lot 13-E) : le rôle décide de ce qu'il voit et reçoit. */
+export interface LecteurTransfert {
+  id: number;
+  role?: string | null;
+}
+
+/** Réception d'une ligne : la quantité réellement arrivée (lot 13-E). */
+export interface LigneRecue {
+  produit_id: number;
+  quantite_recue: number;
+}
+
+export interface ManquantTransfert {
+  produit_id: number;
+  produit_nom: string;
+  quantite: number;
+}
+
+const VENDEURS = ['magasin_staff', 'caissier'];
+const partout = (l?: LecteurTransfert | null) => !l || !l.role || ROLES_TOUS_EMPLACEMENTS.includes(l.role);
 
 export interface TransferLigneInput {
   produit_id: number;
@@ -33,7 +56,9 @@ export interface TransferRecord {
 
 export class StockTransferService extends BaseService<TransferRecord> {
   protected tableName = 'stock_transfers';
-  protected selectColumns = 'st.id, st.numero_transfer, st.location_source_id, st.location_destination_id, st.date_transfer, st.statut, st.notes, st.cree_par, st.created_at, ls.nom as source_nom, ld.nom as destination_nom';
+  protected selectColumns =
+    'st.id, st.numero_transfer, st.location_source_id, st.location_destination_id, st.date_transfer, st.statut, st.notes, st.cree_par, st.created_at, ls.nom as source_nom, ld.nom as destination_nom, ' +
+    'st.expedie_le, st.recu_le, ue.nom_complet AS expedie_par_nom, ur.nom_complet AS recu_par_nom';
   protected defaultSortColumn = 'created_at';
   protected allowedSortColumns = ['created_at', 'date_transfer', 'statut'];
 
@@ -47,6 +72,8 @@ export class StockTransferService extends BaseService<TransferRecord> {
       FROM stock_transfers st
       LEFT JOIN stock_locations ls ON st.location_source_id = ls.id
       LEFT JOIN stock_locations ld ON st.location_destination_id = ld.id
+      LEFT JOIN utilisateurs ue ON ue.id = st.expedie_par
+      LEFT JOIN utilisateurs ur ON ur.id = st.recu_par
       LEFT JOIN LATERAL (
         SELECT d.id, d.numero
         FROM demandes_reapprovisionnement d
@@ -62,13 +89,24 @@ export class StockTransferService extends BaseService<TransferRecord> {
    * transfer number, the source or destination (name or code) and the linked
    * demande number.
    */
-  async getAll(options?: { search?: string; statut?: string; page?: number; limit?: number }): Promise<{ data: any[]; total: number }> {
+  async getAll(
+    options?: { search?: string; statut?: string; page?: number; limit?: number },
+    lecteur?: LecteurTransfert | null
+  ): Promise<{ data: any[]; total: number }> {
     const page = options?.page || 1;
     const limit = options?.limit || 20;
     const offset = (page - 1) * limit;
 
     let where = ' WHERE 1=1';
     const params: any[] = [];
+
+    // Lot 13-E : vendeur et caissier voient les transferts de leurs boutiques
+    // (départ ou arrivée) ; les autres rôles, comme avant (le dépôt chez soi : 13-D2).
+    const visibles = await this.emplacementsVisibles(lecteur);
+    if (visibles) {
+      where += ` AND (st.location_source_id = ANY($${params.length + 1}::int[]) OR st.location_destination_id = ANY($${params.length + 1}::int[]))`;
+      params.push(visibles);
+    }
 
     if (options?.statut) {
       where += ` AND st.statut::text = $${params.length + 1}`;
@@ -98,13 +136,37 @@ export class StockTransferService extends BaseService<TransferRecord> {
     ]);
     const total = parseInt(countRows[0].total);
 
-    return { data: rows, total };
+    const recevables = await this.emplacementsRecevables(lecteur);
+    return { data: rows.map((r: any) => ({ ...r, peut_recevoir: this.peutRecevoir(r, recevables) })), total };
+  }
+
+  /** Emplacements dont le lecteur voit les transferts ; null = tous. */
+  private async emplacementsVisibles(lecteur?: LecteurTransfert | null, db?: any): Promise<number[] | null> {
+    if (partout(lecteur) || !VENDEURS.includes(lecteur!.role!)) return null;
+    return (await boutiquesDeVente({ id: lecteur!.id, role: lecteur!.role }, db)).map((b) => b.id);
+  }
+
+  /**
+   * Emplacements où le lecteur réceptionne ; null = partout (admin, gérant).
+   * Vendeur et caissier : leurs boutiques de vente (13-D1) ; dépôt : ses
+   * emplacements affectés ; lecteur : nulle part.
+   */
+  private async emplacementsRecevables(lecteur?: LecteurTransfert | null, db?: any): Promise<number[] | null> {
+    if (partout(lecteur)) return null;
+    if (VENDEURS.includes(lecteur!.role!)) return (await boutiquesDeVente({ id: lecteur!.id, role: lecteur!.role }, db)).map((b) => b.id);
+    if (lecteur!.role === 'depot_staff') return userLocationIds({ id: lecteur!.id, role: lecteur!.role }, { db });
+    return [];
+  }
+
+  private peutRecevoir(t: any, recevables: number[] | null): boolean {
+    if (t.statut !== 'en_cours' || !t.expedie_le) return false;
+    return recevables === null || recevables.includes(Number(t.location_destination_id));
   }
 
   /**
    * Get transfer with line items
    */
-  async getById(id: number): Promise<any | null> {
+  async getById(id: number, lecteur?: LecteurTransfert | null): Promise<any | null> {
     const { rows: transferRows } = await pool.query(
       `SELECT ${this.selectColumns}, ${this.demandeColumns}
        ${this.fromClause}
@@ -113,17 +175,33 @@ export class StockTransferService extends BaseService<TransferRecord> {
     );
 
     if (transferRows.length === 0) return null;
+    const transfert = transferRows[0];
+    const visibles = await this.emplacementsVisibles(lecteur);
+    if (
+      visibles &&
+      !visibles.includes(Number(transfert.location_source_id)) &&
+      !visibles.includes(Number(transfert.location_destination_id))
+    ) {
+      return null;
+    }
 
+    // Colonnes nommées : le coût figé à l'expédition ne va qu'à l'admin et au
+    // gérant (le dépôt et la boutique ne voient que des quantités).
     const { rows: lignesRows } = await pool.query(
-      `SELECT stl.*, p.nom as produit_nom, p.reference
+      `SELECT stl.id, stl.transfer_id, stl.produit_id, stl.quantite_demandee, stl.quantite_transferee,
+              stl.quantite_recue, stl.demande_ligne_id, stl.created_at,
+              ${partout(lecteur) ? 'stl.cout_unitaire,' : ''}
+              p.nom as produit_nom, p.reference
        FROM stock_transfer_lignes stl
        LEFT JOIN produits p ON stl.produit_id = p.id
-       WHERE stl.transfer_id = $1`,
+       WHERE stl.transfer_id = $1
+       ORDER BY stl.id`,
       [id]
     );
 
     return {
-      ...transferRows[0],
+      ...transfert,
+      peut_recevoir: this.peutRecevoir(transfert, await this.emplacementsRecevables(lecteur)),
       lignes: lignesRows,
     };
   }
@@ -168,11 +246,41 @@ export class StockTransferService extends BaseService<TransferRecord> {
         throw businessError(422, 'Ajoutez au moins un produit au transfert.');
       }
 
-      // Generate transfer number
+      // Lot 13-A : un produit une seule fois par transfert (deux lignes du
+      // même produit faisaient deux sorties contrôlées séparément).
+      if (new Set(lignes.map((l) => Number(l.produit_id))).size !== lignes.length) {
+        throw businessError(422, 'Un même produit apparaît deux fois : regroupez ses quantités sur une seule ligne.');
+      }
+
+      // Lot 13-A : sites existants et actifs (un site inconnu finissait en 500).
+      const { rows: sites } = await client.query(
+        'SELECT id FROM stock_locations WHERE id = ANY($1::int[]) AND actif = true',
+        [[location_source_id, location_destination_id]]
+      );
+      const actifs = new Set(sites.map((r: { id: number }) => Number(r.id)));
+      if (!actifs.has(Number(location_source_id))) {
+        throw businessError(422, 'L’emplacement de départ n’existe pas ou n’est plus actif.');
+      }
+      if (!actifs.has(Number(location_destination_id))) {
+        throw businessError(422, 'L’emplacement d’arrivée n’existe pas ou n’est plus actif.');
+      }
+
+      // Stock disponible au départ, lignes verrouillées contre une sortie concurrente.
+      for (const ligne of lignes) {
+        const { rows: stockRows } = await client.query(
+          'SELECT quantite FROM stock_par_location WHERE produit_id = $1 AND location_id = $2 FOR UPDATE',
+          [ligne.produit_id, location_source_id]
+        );
+        const availableStock = stockRows.length > 0 ? parseInt(stockRows[0].quantite) : 0;
+        if (ligne.quantite_demandee > availableStock) {
+          throw businessError(409, await this.insufficientStockMessage(client, ligne.produit_id, location_source_id, availableStock, ligne.quantite_demandee));
+        }
+      }
+
+      // Numéro pris après les contrôles : un transfert refusé ne brûle plus de numéro.
       const { rows: seqRows } = await client.query("SELECT nextval('transfer_numero_seq') as num");
       const numeroTransfer = `TRF-${new Date().getFullYear()}-${String(seqRows[0].num).padStart(5, '0')}`;
 
-      // Insert transfer
       const { rows: transferResult } = await client.query(
         'INSERT INTO stock_transfers (numero_transfer, location_source_id, location_destination_id, notes, cree_par) VALUES ($1, $2, $3, $4, $5) RETURNING id',
         [numeroTransfer, location_source_id, location_destination_id, notes || null, cree_par || null]
@@ -180,36 +288,24 @@ export class StockTransferService extends BaseService<TransferRecord> {
 
       const transferId = transferResult[0].id;
 
-      // Insert line items
       for (const ligne of lignes) {
-        // Check source stock availability, locking the row to prevent concurrent overdraw
-        const { rows: stockRows } = await client.query(
-          'SELECT quantite FROM stock_par_location WHERE produit_id = $1 AND location_id = $2 FOR UPDATE',
-          [ligne.produit_id, location_source_id]
-        );
-
-        const availableStock = stockRows.length > 0 ? parseInt(stockRows[0].quantite) : 0;
-
-        if (ligne.quantite_demandee > availableStock) {
-          throw businessError(409, await this.insufficientStockMessage(client, ligne.produit_id, location_source_id, availableStock, ligne.quantite_demandee));
-        }
-
         await client.query(
           'INSERT INTO stock_transfer_lignes (transfer_id, produit_id, quantite_demandee) VALUES ($1, $2, $3)',
           [transferId, ligne.produit_id, ligne.quantite_demandee]
         );
       }
 
-      await client.query('COMMIT');
-
-      await logAudit({
-        utilisateur_id: cree_par || (req?.user?.id),
+      await AuditService.trace(client, {
+        userId: cree_par || (req?.user?.id),
         action: 'create',
-        table_name: 'stock_transfers',
-        record_id: transferId,
+        table: 'stock_transfers',
+        recordId: transferId,
+        documentNumero: numeroTransfer,
         req,
-        new_values: { numero_transfer: numeroTransfer, location_source_id, location_destination_id },
+        apres: { location_source_id, location_destination_id, lignes },
       });
+
+      await client.query('COMMIT');
 
       logger.info({ transferId, numeroTransfer }, 'Stock transfer created');
 
@@ -223,134 +319,373 @@ export class StockTransferService extends BaseService<TransferRecord> {
     }
   }
 
-  /**
-   * Complete transfer (move stock)
-   */
-  async complete(transferId: number, userId?: number, req?: any): Promise<void> {
-    const client = await pool.connect();
+  // -------------------------------------------------------------------------
+  // Lot 13-E : expédier, puis réceptionner.
+  //
+  //   en_preparation ─ expédier ─▶ en_cours ─ réceptionner ─▶ livre
+  //         │                          └──── annuler ─────▶ retourne (stock revenu au départ)
+  //         └────────── annuler ─────────────────────────▶ annule
+  //
+  // Chaque geste verrouille la ligne du transfert, relit son état et refuse
+  // (409) ce qui n'est plus possible : deux « Réceptionner » simultanés ne
+  // font entrer le stock qu'une fois. Chaque variation de stock est faite
+  // avant son mouvement, dans la même transaction (valeur du mouvement, 15-C).
+  // -------------------------------------------------------------------------
 
+  private async verrouiller(client: any, transferId: number): Promise<any> {
+    const { rows } = await client.query('SELECT * FROM stock_transfers WHERE id = $1 FOR UPDATE', [transferId]);
+    if (rows.length === 0) throw businessError(404, 'Transfert introuvable.');
+    return rows[0];
+  }
+
+  /**
+   * Lot 26-A2 : la trace d'un geste de transfert, dans sa transaction —
+   * numéro, état avant → après, valeur au coût figé (ce qui est parti, arrivé
+   * ou revenu), boutique concernée.
+   */
+  private async tracer(
+    client: any,
+    t: any,
+    action: string,
+    statutApres: string,
+    userId: number | null | undefined,
+    req: any,
+    lieu: 'source' | 'destination',
+    apres: Record<string, unknown> = {}
+  ): Promise<void> {
+    const { rows: [v] } = await client.query(
+      `SELECT COALESCE(SUM(quantite_transferee * COALESCE(cout_unitaire, 0)), 0)::float AS valeur
+         FROM stock_transfer_lignes WHERE transfer_id = $1`,
+      [t.id]
+    );
+    await AuditService.trace(client, {
+      userId: userId ?? null,
+      action,
+      table: 'stock_transfers',
+      recordId: Number(t.id),
+      documentNumero: t.numero_transfer,
+      montant: v?.valeur ?? null,
+      magasinId: await magasinDeLocation(client, lieu === 'source' ? t.location_source_id : t.location_destination_id),
+      avant: { statut: t.statut },
+      apres: { statut: statutApres, ...apres },
+      req,
+    });
+  }
+
+  /** « Ce transfert est déjà réceptionné. » — l'état réel, jamais un code. */
+  private etatDeja(t: any): string {
+    switch (t.statut) {
+      case 'en_cours':
+        return t.expedie_le
+          ? 'Ce transfert est déjà expédié : il attend sa réception.'
+          : 'Ce transfert date d’avant l’expédition en deux temps : il ne se réceptionne pas ici.';
+      case 'livre':
+        return 'Ce transfert est déjà réceptionné.';
+      case 'annule':
+        return 'Ce transfert a été annulé.';
+      case 'retourne':
+        return 'Ce transfert est revenu à son départ.';
+      default:
+        return 'Ce transfert n’est pas encore expédié.';
+    }
+  }
+
+  private async ecrireMouvement(
+    client: any,
+    m: {
+      produitId: number;
+      type: 'transfert' | 'perte';
+      quantite: number;
+      avant: number;
+      apres: number;
+      raison: string;
+      reference: string;
+      locationId: number;
+      transferId: number;
+      motif?: string | null;
+    }
+  ): Promise<void> {
+    await client.query(
+      `INSERT INTO mouvements_stock
+         (produit_id, type_mouvement, quantite, stock_avant, stock_apres, raison, reference_liee, location_id, transfer_id, motif_code)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [m.produitId, m.type, m.quantite, m.avant, m.apres, m.raison, m.reference, m.locationId, m.transferId, m.motif ?? null]
+    );
+  }
+
+  /** Sortie du départ au coût moyen, figé sur la ligne. */
+  private async expedierDans(client: any, t: any, userId?: number | null): Promise<void> {
+    const { rows: lignes } = await client.query(
+      'SELECT id, produit_id, quantite_demandee FROM stock_transfer_lignes WHERE transfer_id = $1 ORDER BY produit_id',
+      [t.id]
+    );
+    if (lignes.length === 0) throw businessError(422, 'Ce transfert n’a aucun produit.');
+
+    for (const ligne of lignes) {
+      const quantite = Number(ligne.quantite_demandee);
+      // Lignes du départ verrouillées dans l'ordre des produits : pas d'interblocage.
+      const { rows: src } = await client.query(
+        `SELECT quantite, COALESCE(cmp, 0) AS cmp FROM stock_par_location
+         WHERE produit_id = $1 AND location_id = $2 FOR UPDATE`,
+        [ligne.produit_id, t.location_source_id]
+      );
+      const avant = src.length > 0 ? Number(src[0].quantite) : 0;
+      const cmp = src.length > 0 ? Number(src[0].cmp) : 0;
+      if (quantite > avant) {
+        throw businessError(409, await this.insufficientStockMessage(client, ligne.produit_id, t.location_source_id, avant, quantite));
+      }
+
+      await client.query(
+        'UPDATE stock_par_location SET quantite = quantite - $1, updated_at = CURRENT_TIMESTAMP WHERE produit_id = $2 AND location_id = $3',
+        [quantite, ligne.produit_id, t.location_source_id]
+      );
+      await this.ecrireMouvement(client, {
+        produitId: ligne.produit_id,
+        type: 'transfert',
+        quantite: -quantite,
+        avant,
+        apres: avant - quantite,
+        raison: `Transfert ${t.numero_transfer} — expédié`,
+        reference: t.numero_transfer,
+        locationId: t.location_source_id,
+        transferId: t.id,
+      });
+      await client.query(
+        'UPDATE stock_transfer_lignes SET quantite_transferee = $1, cout_unitaire = $2 WHERE id = $3',
+        [quantite, cmp > 0 ? cmp : null, ligne.id]
+      );
+    }
+
+    await client.query(
+      `UPDATE stock_transfers SET statut = 'en_cours', expedie_par = $2, expedie_le = CURRENT_TIMESTAMP WHERE id = $1`,
+      [t.id, userId ?? null]
+    );
+  }
+
+  /**
+   * Entrée à l'arrivée au coût figé. Tout l'expédié entre, puis le manquant
+   * sort en perte « manquant au transfert » reliée au transfert : chaque ligne
+   * de stock reste justifiée par ses mouvements (15-C).
+   */
+  private async recevoirDans(
+    client: any,
+    t: any,
+    userId: number | null | undefined,
+    recues?: LigneRecue[] | null
+  ): Promise<ManquantTransfert[]> {
+    const { rows: lignes } = await client.query(
+      `SELECT l.id, l.produit_id, l.quantite_transferee, l.cout_unitaire, p.nom AS produit_nom
+         FROM stock_transfer_lignes l LEFT JOIN produits p ON p.id = l.produit_id
+        WHERE l.transfer_id = $1 ORDER BY l.produit_id`,
+      [t.id]
+    );
+    const parProduit = new Map<number, number>();
+    for (const r of recues ?? []) {
+      if (!lignes.some((l: any) => Number(l.produit_id) === Number(r.produit_id))) {
+        throw businessError(422, 'Un produit reçu ne fait pas partie de ce transfert : retirez-le de la réception.');
+      }
+      if (parProduit.has(Number(r.produit_id))) {
+        throw businessError(422, 'Un même produit apparaît deux fois dans la réception.');
+      }
+      parProduit.set(Number(r.produit_id), Number(r.quantite_recue));
+    }
+
+    const manquants: ManquantTransfert[] = [];
+    for (const ligne of lignes) {
+      const produitId = Number(ligne.produit_id);
+      const expedie = Number(ligne.quantite_transferee);
+      const recu = parProduit.get(produitId) ?? expedie;
+      const nom = ligne.produit_nom ?? `n° ${produitId}`;
+      if (recu > expedie) {
+        throw businessError(
+          422,
+          `« ${nom} » : ${recu} reçu(s) pour ${expedie} expédié(s). On ne reçoit pas plus que l’expédié : recomptez.`
+        );
+      }
+      if (expedie > 0) {
+        const cout = ligne.cout_unitaire != null ? Number(ligne.cout_unitaire) : null;
+        const entree = await costedStockIn(client, {
+          produitId,
+          locationId: t.location_destination_id,
+          quantite: expedie,
+          unitCost: cout && cout > 0 ? cout : null,
+        });
+        await this.ecrireMouvement(client, {
+          produitId,
+          type: 'transfert',
+          quantite: expedie,
+          avant: entree.stockAvant,
+          apres: entree.stockApres,
+          raison: `Transfert ${t.numero_transfer} — réceptionné`,
+          reference: t.numero_transfer,
+          locationId: t.location_destination_id,
+          transferId: t.id,
+        });
+        const manque = expedie - recu;
+        if (manque > 0) {
+          await client.query(
+            'UPDATE stock_par_location SET quantite = quantite - $1, updated_at = CURRENT_TIMESTAMP WHERE produit_id = $2 AND location_id = $3',
+            [manque, produitId, t.location_destination_id]
+          );
+          await this.ecrireMouvement(client, {
+            produitId,
+            type: 'perte',
+            quantite: -manque,
+            avant: entree.stockApres,
+            apres: entree.stockApres - manque,
+            raison: `Manquant au transfert ${t.numero_transfer} : ${recu} reçu(s) sur ${expedie}`,
+            reference: t.numero_transfer,
+            locationId: t.location_destination_id,
+            transferId: t.id,
+            motif: 'manquant_transfert',
+          });
+          manquants.push({ produit_id: produitId, produit_nom: nom, quantite: manque });
+        }
+      }
+      await client.query('UPDATE stock_transfer_lignes SET quantite_recue = $1 WHERE id = $2', [recu, ligne.id]);
+    }
+
+    await client.query(
+      `UPDATE stock_transfers SET statut = 'livre', recu_par = $2, recu_le = CURRENT_TIMESTAMP WHERE id = $1`,
+      [t.id, userId ?? null]
+    );
+    return manquants;
+  }
+
+  /** Annulé après l'expédition : la marchandise revient au départ, au coût figé. */
+  private async retournerDans(client: any, t: any): Promise<void> {
+    const { rows: lignes } = await client.query(
+      `SELECT produit_id, quantite_transferee, cout_unitaire FROM stock_transfer_lignes
+        WHERE transfer_id = $1 AND quantite_transferee > 0 ORDER BY produit_id`,
+      [t.id]
+    );
+    for (const ligne of lignes) {
+      const quantite = Number(ligne.quantite_transferee);
+      const cout = ligne.cout_unitaire != null ? Number(ligne.cout_unitaire) : null;
+      const entree = await costedStockIn(client, {
+        produitId: Number(ligne.produit_id),
+        locationId: t.location_source_id,
+        quantite,
+        unitCost: cout && cout > 0 ? cout : null,
+      });
+      await this.ecrireMouvement(client, {
+        produitId: Number(ligne.produit_id),
+        type: 'transfert',
+        quantite,
+        avant: entree.stockAvant,
+        apres: entree.stockApres,
+        raison: `Transfert ${t.numero_transfer} — revenu au départ`,
+        reference: t.numero_transfer,
+        locationId: t.location_source_id,
+        transferId: t.id,
+      });
+    }
+    await client.query(`UPDATE stock_transfers SET statut = 'retourne' WHERE id = $1`, [t.id]);
+  }
+
+  private async enTransaction<T>(userId: number | null | undefined, fn: (client: any) => Promise<T>): Promise<T> {
+    const client = await pool.connect();
     try {
       await client.query('BEGIN');
-
-      // Get transfer details
-      const { rows: transferRows } = await client.query(
-        'SELECT * FROM stock_transfers WHERE id = $1 AND statut = $2',
-        [transferId, 'en_preparation']
-      );
-
-      if (transferRows.length === 0) {
-        throw businessError(409, 'Ce transfert n’est plus en préparation : il a déjà été exécuté ou annulé.');
-      }
-
-      const transfer = transferRows[0];
-
-      // Get line items
-      const { rows: lignesRows } = await client.query(
-        'SELECT * FROM stock_transfer_lignes WHERE transfer_id = $1',
-        [transferId]
-      );
-
-      // Update stock: decrease from source, increase at destination
-      for (const ligne of lignesRows) {
-        // Capture stock + cmp before for movement/costing, locking the source row
-        const { rows: srcBefore } = await client.query(
-          `SELECT COALESCE(quantite, 0) as quantite, COALESCE(cmp, 0) as cmp FROM stock_par_location
-           WHERE produit_id = $1 AND location_id = $2 FOR UPDATE`,
-          [ligne.produit_id, transfer.location_source_id]
-        );
-        const srcAvant = srcBefore.length > 0 ? parseInt(srcBefore[0].quantite) : 0;
-        const srcCmp = srcBefore.length > 0 ? Number(srcBefore[0].cmp) : 0;
-
-        // Re-validate availability at completion time (stock may have changed since create)
-        if (ligne.quantite_demandee > srcAvant) {
-          throw businessError(409, await this.insufficientStockMessage(client, ligne.produit_id, transfer.location_source_id, srcAvant, ligne.quantite_demandee));
-        }
-
-        // Decrease source (removal at cmp: cmp unchanged, 076 keeps valeur_stock in sync)
-        await client.query(
-          'UPDATE stock_par_location SET quantite = quantite - $1 WHERE produit_id = $2 AND location_id = $3',
-          [ligne.quantite_demandee, ligne.produit_id, transfer.location_source_id]
-        );
-
-        // Increase destination at the SOURCE location's unit cost so the
-        // transferred value arrives with the goods (was: bare upsert leaving
-        // cmp=0 on new rows -> transferred value vanished).
-        const dstIn = await costedStockIn(client, {
-          produitId: ligne.produit_id,
-          locationId: transfer.location_destination_id,
-          quantite: ligne.quantite_demandee,
-          unitCost: srcCmp > 0 ? srcCmp : null,
-        });
-        const dstAvant = dstIn.stockAvant;
-
-        // Stock movement records (one out, one in)
-        const ref = `Transfert TRF-${transferId}`;
-        await client.query(
-          `INSERT INTO mouvements_stock
-             (produit_id, type_mouvement, quantite, stock_avant, stock_apres, raison, reference_liee, location_id)
-           VALUES ($1, 'transfert', $2, $3, $4, $5, $6, $7)`,
-          [ligne.produit_id, -ligne.quantite_demandee, srcAvant, srcAvant - ligne.quantite_demandee, ref, ref, transfer.location_source_id]
-        );
-        await client.query(
-          `INSERT INTO mouvements_stock
-             (produit_id, type_mouvement, quantite, stock_avant, stock_apres, raison, reference_liee, location_id)
-           VALUES ($1, 'transfert', $2, $3, $4, $5, $6, $7)`,
-          [ligne.produit_id, ligne.quantite_demandee, dstAvant, dstAvant + ligne.quantite_demandee, ref, ref, transfer.location_destination_id]
-        );
-
-        // Update transferred quantity
-        await client.query(
-          'UPDATE stock_transfer_lignes SET quantite_transferee = $1 WHERE id = $2',
-          [ligne.quantite_demandee, ligne.id]
-        );
-      }
-
-      // Update transfer status
-      await client.query(
-        'UPDATE stock_transfers SET statut = $1 WHERE id = $2',
-        ['livre', transferId]
-      );
-
+      await declarerActeur(client, userId ?? undefined);
+      const result = await fn(client);
       await client.query('COMMIT');
-
-      await logAudit({
-        utilisateur_id: userId,
-        action: 'complete',
-        table_name: 'stock_transfers',
-        record_id: transferId,
-        req,
-      });
-
-      logger.info({ transferId }, 'Stock transfer completed');
+      return result;
     } catch (error) {
       await client.query('ROLLBACK');
-      logger.error({ err: error }, 'Error completing stock transfer');
       throw error;
     } finally {
       client.release();
     }
   }
 
-  /**
-   * Cancel a transfer that is still in preparation. No stock has moved yet
-   * (stock only moves on complete), so this is a pure status change.
-   */
-  async cancel(transferId: number, userId?: number, req?: any): Promise<boolean> {
-    const { rowCount } = await pool.query(
-      `UPDATE stock_transfers SET statut = 'annule' WHERE id = $1 AND statut = 'en_preparation'`,
-      [transferId]
-    );
-    if ((rowCount ?? 0) === 0) return false;
-
-    await logAudit({
-      utilisateur_id: userId,
-      action: 'cancel',
-      table_name: 'stock_transfers',
-      record_id: transferId,
-      req,
+  /** « Expédier » (dépôt, gérant, admin) : la marchandise quitte le départ. */
+  async expedier(transferId: number, userId?: number, req?: any): Promise<void> {
+    await this.enTransaction(userId, async (client) => {
+      const t = await this.verrouiller(client, transferId);
+      if (t.statut !== 'en_preparation') throw businessError(409, this.etatDeja(t));
+      await this.expedierDans(client, t, userId);
+      await this.tracer(client, t, 'expedier', 'en_cours', userId, req, 'source');
     });
-    logger.info({ transferId }, 'Stock transfer cancelled');
-    return true;
+    logger.info({ transferId }, 'Stock transfer shipped');
+  }
+
+  /**
+   * « Réceptionner » (équipe de l'arrivée, gérant, admin) : la quantité reçue
+   * entre, le manquant devient une perte reliée au transfert. Sans lignes :
+   * tout l'expédié est arrivé.
+   */
+  async recevoir(
+    transferId: number,
+    userId?: number,
+    lignes?: LigneRecue[] | null,
+    req?: any
+  ): Promise<{ manquants: ManquantTransfert[] }> {
+    const manquants = await this.enTransaction(userId, async (client) => {
+      const t = await this.verrouiller(client, transferId);
+      if (t.statut !== 'en_cours' || !t.expedie_le) {
+        throw businessError(409, t.statut === 'en_preparation' ? 'Ce transfert n’est pas encore expédié : le départ doit l’expédier avant la réception.' : this.etatDeja(t));
+      }
+      if (userId) {
+        const acteur = await acteurDe(userId, client);
+        const recevables = await this.emplacementsRecevables(acteur, client);
+        if (recevables && !recevables.includes(Number(t.location_destination_id))) {
+          const { rows } = await client.query('SELECT nom FROM stock_locations WHERE id = $1', [t.location_destination_id]);
+          throw businessError(
+            403,
+            `Vous n’êtes pas affecté à ${rows[0]?.nom ?? 'l’emplacement d’arrivée'} : seule son équipe réceptionne ce transfert.`,
+            'HORS_AFFECTATION'
+          );
+        }
+      }
+      const manquantsRecus = await this.recevoirDans(client, t, userId, lignes);
+      await this.tracer(client, t, 'recevoir', 'livre', userId, req, 'destination',
+        manquantsRecus.length ? { manquants: manquantsRecus } : {});
+      return manquantsRecus;
+    });
+    logger.info({ transferId, manquants: manquants.length }, 'Stock transfer received');
+    return { manquants };
+  }
+
+  /**
+   * « Exécuter » d'un coup (gérant, admin) : expédier puis tout recevoir,
+   * dans une transaction. Un second « Exécuter » simultané attend le verrou,
+   * relit l'état et reçoit 409.
+   */
+  async complete(transferId: number, userId?: number, req?: any): Promise<void> {
+    await this.enTransaction(userId, async (client) => {
+      const t = await this.verrouiller(client, transferId);
+      if (t.statut !== 'en_preparation') {
+        throw businessError(409, 'Ce transfert n’est plus en préparation : il a déjà été expédié, exécuté ou annulé.');
+      }
+      await this.expedierDans(client, t, userId);
+      await this.recevoirDans(client, t, userId, null);
+      await this.tracer(client, t, 'complete', 'livre', userId, req, 'destination');
+    });
+    logger.info({ transferId }, 'Stock transfer completed');
+  }
+
+  /**
+   * « Annuler » : en préparation, rien n'a bougé (→ annule) ; expédié et pas
+   * encore reçu, la marchandise revient au départ (→ retourne). Reçu : refusé.
+   */
+  async cancel(transferId: number, userId?: number, req?: any): Promise<'annule' | 'retourne'> {
+    const etat = await this.enTransaction(userId, async (client) => {
+      const t = await this.verrouiller(client, transferId);
+      if (t.statut === 'en_preparation') {
+        await client.query(`UPDATE stock_transfers SET statut = 'annule' WHERE id = $1`, [t.id]);
+        await this.tracer(client, t, 'cancel', 'annule', userId, req, 'source');
+        return 'annule' as const;
+      }
+      if (t.statut === 'en_cours' && t.expedie_le) {
+        await this.retournerDans(client, t);
+        await this.tracer(client, t, 'retourner', 'retourne', userId, req, 'source');
+        return 'retourne' as const;
+      }
+      throw businessError(409, this.etatDeja(t));
+    });
+    logger.info({ transferId, etat }, 'Stock transfer cancelled');
+    return etat;
   }
 }
 

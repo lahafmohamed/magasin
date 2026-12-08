@@ -88,3 +88,73 @@ describe('DocumentPrint — facture en partie payée (GV-07)', () => {
     expect(screen.queryByText('Reste à payer')).toBeNull();
   });
 });
+
+/** Texte sans les espaces insécables des formateurs, pour comparer lisiblement. */
+const net = (t: string | null | undefined) => (t ?? '').replace(/[\u00a0\u202f]/g, ' ');
+
+describe('DocumentPrint — montants enregistrés (lot 27-A)', () => {
+  const remisees = [
+    { produit_nom: 'Portable', quantite: 2, prix_unitaire: 595000, remise_pct: 10, total_ligne: 1071000 },
+    { produit_nom: 'Sacoche', quantite: 1, prix_unitaire: 110000, total_ligne: 110000 },
+  ];
+
+  it('devis : remise de ligne visible, remise sur le total gardée, total enregistré (plus 1 181 000)', async () => {
+    render(<DocumentPrint docType="devis" numero="DEV-2026-00031" lignes={remisees} total={1176000} remiseGlobale={5000} />);
+    await waitFor(() => expect(screen.getByText('Boutique Plateau')).toBeInTheDocument());
+    const [portable, sacoche] = Array.from(document.querySelectorAll('tbody tr'));
+    expect(net(portable.textContent)).toContain('−119 000 FCFA');
+    expect(net(portable.textContent)).toContain('10 %');
+    expect(net(portable.textContent)).toContain('1 071 000 FCFA');
+    expect(net(sacoche.textContent)).toContain('—');
+    expect(net(screen.getByText('Sous-total').nextElementSibling?.textContent)).toBe('1 300 000 FCFA');
+    expect(net(screen.getByText('Remises').nextElementSibling?.textContent)).toBe('−119 000 FCFA');
+    expect(net(screen.getByText('Remise sur le total').nextElementSibling?.textContent)).toBe('−5 000 FCFA');
+    expect(net(screen.getByText('Total du devis').nextElementSibling?.textContent)).toBe('1 176 000 FCFA');
+    expect(net(document.body.textContent)).not.toContain('1 181 000');
+  });
+
+  it('sans remise : ni colonne Remise ni sous-total', async () => {
+    render(<DocumentPrint docType="devis" numero="DEV-2026-00032" lignes={lignes} total={100000} />);
+    await waitFor(() => expect(screen.getByText('Boutique Plateau')).toBeInTheDocument());
+    expect(screen.queryByText('Remise')).toBeNull();
+    expect(screen.queryByText('Sous-total')).toBeNull();
+    expect(net(screen.getByText('Total du devis').nextElementSibling?.textContent)).toBe('100 000 FCFA');
+  });
+
+  it('bon de livraison : une ligne livrée 0 vaut 0, le total est celui du bon', async () => {
+    render(
+      <DocumentPrint
+        docType="bl"
+        numero="BL-2026-00012"
+        lignes={[
+          { produit_nom: 'Souris', quantite: 2, quantite_livree: 2, prix_unitaire: 5000, total_ligne: 10000 },
+          { produit_nom: 'Câble', quantite: 3, quantite_livree: 0, prix_unitaire: 6500, total_ligne: 0 },
+        ]}
+        total={10000}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('Boutique Plateau')).toBeInTheDocument());
+    const cable = Array.from(document.querySelectorAll('tbody tr'))[1];
+    expect(net(cable.textContent)).not.toContain('19 500');
+    expect(net(screen.getByText('Total').nextElementSibling?.textContent)).toBe('10 000 FCFA');
+  });
+
+  it('facture annulée : bandeau en tête, ni déjà payé ni reste', async () => {
+    render(
+      <DocumentPrint
+        docType="facture"
+        numero="FAC-2026-00040"
+        lignes={lignes}
+        montantPaye={30000}
+        resteAPayer={70000}
+        total={100000}
+        annule
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('note')).toBeInTheDocument());
+    expect(screen.getByRole('note').textContent).toBe('Facture annulée – ne pas payer');
+    expect(screen.queryByText('Reste à payer')).toBeNull();
+    expect(screen.queryByText('Déjà payé')).toBeNull();
+    expect(net(screen.getByText('Total').nextElementSibling?.textContent)).toBe('100 000 FCFA');
+  });
+});

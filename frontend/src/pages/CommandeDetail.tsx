@@ -34,6 +34,14 @@ import { KeyValue, KeyValueList } from '@/components/ui/key-value';
 import { EmptyState } from '@/components/ui/empty-state';
 import { QueryErrorState } from '@/components/ui/query-state';
 import { CardSkeleton, TableSkeleton } from '@/components/ui/skeleton';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Spinner } from '@/components/ui/loading';
 import { RequiredMark } from '@/components/ui/required-mark';
 import { FieldError, fieldErrorProps } from '@/components/ui/field-error';
@@ -53,6 +61,8 @@ interface CommandeLigne {
   total_ligne: number | string;
   stock?: number | string | null;
   stock_min?: number | string | null;
+  /** Lot 16-B : reçu sur cette ligne (réparti par produit dans l'ordre des lignes). */
+  quantite_recue?: number;
 }
 
 interface CommandeData {
@@ -69,6 +79,15 @@ interface CommandeData {
   sous_total: number | string;
   notes: string | null;
   lignes: CommandeLigne[];
+  /** Lot 16-B : commandé, reçu et reste à recevoir (unités). */
+  quantite_commandee?: number;
+  quantite_recue?: number;
+  reste_a_recevoir?: number;
+  /** Lot 16-A : factures fournisseur saisies (non annulées) rattachées. */
+  nb_factures?: number;
+  /** Lot 16-B : annulation ou solde — quand et pourquoi. */
+  cloture_le?: string | null;
+  motif_cloture?: string | null;
 }
 
 interface MatchLigne {
@@ -85,6 +104,8 @@ interface MatchLigne {
 }
 
 interface MatchResult {
+  /** Lot 16-A : factures saisies ; 0 → la carte montre « Commandé · Reçu · Reste ». */
+  nb_factures?: number;
   coherent: boolean;
   within_tolerance: boolean;
   config?: { bloquer?: boolean };
@@ -92,17 +113,19 @@ interface MatchResult {
   lignes: MatchLigne[];
 }
 
-type Transition = 'validee' | 'expediee' | 'annulee';
+type Transition = 'envoyee' | 'annulee';
 
 /**
  * Créer, modifier ou faire avancer une commande fournisseur : gérant et
  * administrateur (E2, 2026-10-24 — miroir de `POST/PUT /commandes`).
  */
 const WRITE_ROLES = ['admin', 'manager'];
-const CANCELLABLE = ['en_attente', 'validee', 'expediee'];
-const RECEIVABLE = ['validee', 'expediee'];
+/** Lot 16-B : s'annule tant que rien n'est reçu (brouillon ou envoyée). */
+const CANCELLABLE = ['brouillon', 'envoyee'];
+/** Lot 16-B : se réceptionne envoyée ou reçue en partie. */
+const RECEIVABLE = ['envoyee', 'recue_partiel'];
 
-const STEPS = ['en_attente', 'validee', 'expediee', 'livree'] as const;
+const STEPS = ['brouillon', 'envoyee', 'recue_partiel', 'recue'] as const;
 
 function isNotFound(err: unknown): boolean {
   return (err as { response?: { status?: number } } | null)?.response?.status === 404;
@@ -129,8 +152,16 @@ function CommandeSteps({ statut }: { statut: string }) {
       </p>
     );
   }
+  if (statut === 'soldee') {
+    return (
+      <p className="flex items-center gap-2 text-sm">
+        <CircleAlert className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        Commande soldée : une partie a été reçue, le reste ne viendra pas
+      </p>
+    );
+  }
   const current = STEPS.findIndex((s) => s === statut);
-  const finished = statut === 'livree';
+  const finished = statut === 'recue';
   return (
     <ol aria-label="Étapes de la commande" className="flex items-start">
       {STEPS.map((step, i) => {
@@ -306,6 +337,10 @@ export default function CommandeDetail() {
   const [matchError, setMatchError] = useState<unknown>(null);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Lot 16-B : « Solder le reste » (motif facultatif).
+  const [solderOpen, setSolderOpen] = useState(false);
+  const [solderMotif, setSolderMotif] = useState('');
+  const [solderError, setSolderError] = useState<string | null>(null);
 
   // Modification (commande en attente uniquement)
   const [isEditing, setIsEditing] = useState(false);
@@ -369,32 +404,45 @@ export default function CommandeDetail() {
       statut === 'annulee'
         ? {
             title: `Annuler la commande ${numero} ?`,
-            description: 'Elle ne pourra plus être réceptionnée.',
+            description: 'Rien n’a été reçu. Elle ne pourra plus être réceptionnée ni modifiée.',
             confirmLabel: 'Annuler la commande',
             cancelLabel: 'Garder la commande',
             destructive: true,
           }
-        : statut === 'validee'
-          ? {
-              title: `Valider la commande ${numero} ?`,
-              description:
-                'Une fois validée, la commande ne peut plus être modifiée. Elle pourra être réceptionnée à l’arrivée des produits.',
-              confirmLabel: 'Valider la commande',
-            }
-          : {
-              title: `Marquer la commande ${numero} comme expédiée ?`,
-              description: 'Le fournisseur a envoyé les produits : vous les réceptionnerez à leur arrivée.',
-              confirmLabel: 'Marquer comme expédiée',
-            };
+        : {
+            title: `Marquer la commande ${numero} comme envoyée ?`,
+            description:
+              'Une fois envoyée au fournisseur, la commande ne se modifie plus. Vous la réceptionnerez à l’arrivée des produits.',
+            confirmLabel: 'Marquer comme envoyée',
+          };
     if (!(await confirm(opts))) return;
     setBusy(true);
     try {
       await commandeService.updateStatut(commande.id, statut);
-      const done = statut === 'annulee' ? 'annulée' : statut === 'validee' ? 'validée' : 'marquée comme expédiée';
-      toast.success(`Commande ${numero} ${done}`);
-      await loadCommande();
+      toast.success(`Commande ${numero} ${statut === 'annulee' ? 'annulée' : 'marquée comme envoyée'}`);
+      await Promise.all([loadCommande(), loadMatch()]);
     } catch (err) {
       toast.error(getErrorMessage(err, 'Impossible de mettre à jour la commande. Réessayez.'));
+      await loadCommande();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Lot 16-B : reçue en partie, le reste ne viendra pas. */
+  const solderReste = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!commande) return;
+    setBusy(true);
+    setSolderError(null);
+    try {
+      await commandeService.updateStatut(commande.id, 'soldee', solderMotif);
+      toast.success(`Commande ${commande.numero_commande} soldée : le reste n’est plus attendu`);
+      setSolderOpen(false);
+      setSolderMotif('');
+      await Promise.all([loadCommande(), loadMatch()]);
+    } catch (err) {
+      setSolderError(getErrorMessage(err, 'Impossible de solder la commande. Réessayez.'));
     } finally {
       setBusy(false);
     }
@@ -607,19 +655,21 @@ export default function CommandeDetail() {
   }
 
   // ---------------------------------------------------------------- Consultation
+  // Lot 16-B : en retard = attendue (envoyée ou reçue en partie) après sa date.
   const late =
     !!commande.date_livraison_prevue &&
-    CANCELLABLE.includes(commande.statut) &&
+    RECEIVABLE.includes(commande.statut) &&
     commande.date_livraison_prevue.slice(0, 10) < todayIso();
   const canReceive = canWrite && RECEIVABLE.includes(commande.statut) && canOpen('/receptions');
+  const reste = commande.reste_a_recevoir ?? 0;
 
   // Une seule icône dans l'en-tête : celle de l'action principale. Le bon de
   // commande se télécharge depuis « Plus d’actions », comme dans la liste.
   const primaryAction =
-    canWrite && commande.statut === 'en_attente' ? (
-      <Button size="touch" className="gap-2" disabled={busy} onClick={() => void updateStatut('validee')}>
+    canWrite && commande.statut === 'brouillon' ? (
+      <Button size="touch" className="gap-2" disabled={busy} onClick={() => void updateStatut('envoyee')}>
         <CheckCircle className="h-4 w-4" aria-hidden="true" />
-        Valider la commande
+        Marquer comme envoyée
       </Button>
     ) : canReceive ? (
       <Button size="touch" className="gap-2" onClick={() => navigate(`/receptions?commande_id=${commande.id}`)}>
@@ -629,18 +679,31 @@ export default function CommandeDetail() {
     ) : undefined;
 
   const actions =
-    canWrite && commande.statut === 'en_attente' ? (
+    canWrite && commande.statut === 'brouillon' ? (
       <Button variant="outline" size="touch" onClick={startEditing}>
         Modifier la commande
       </Button>
-    ) : canWrite && commande.statut === 'validee' ? (
-      <Button variant="outline" size="touch" disabled={busy} onClick={() => void updateStatut('expediee')}>
-        Marquer comme expédiée
+    ) : canWrite && commande.statut === 'recue_partiel' ? (
+      <Button
+        variant="outline"
+        size="touch"
+        disabled={busy}
+        onClick={() => {
+          setSolderError(null);
+          setSolderOpen(true);
+        }}
+      >
+        Solder le reste
       </Button>
     ) : undefined;
 
   const total = toNumber(commande.sous_total);
   const violations = match?.violations ?? [];
+  const sansFacture = (match?.nb_factures ?? 0) === 0;
+  // Une commande soldée ou annulée n'attend plus rien : son reste s'écrit « — ».
+  const attendue = RECEIVABLE.includes(commande.statut) || commande.statut === 'brouillon';
+  const resteLigne = (l: MatchLigne) =>
+    attendue ? formatNumber(Math.max(0, l.qte_commandee - l.qte_recue)) : '—';
   const hasContact = !!(commande.fournisseur_telephone || commande.fournisseur_email);
 
   return (
@@ -703,6 +766,19 @@ export default function CommandeDetail() {
             </KeyValue>
             {commande.date_livraison_reelle && (
               <KeyValue label="Livraison effective">{formatDate(commande.date_livraison_reelle)}</KeyValue>
+            )}
+            {RECEIVABLE.includes(commande.statut) && (
+              <KeyValue label="Reste à recevoir" numeric>
+                {formatNumber(reste)} sur {formatNumber(commande.quantite_commandee ?? 0)}
+              </KeyValue>
+            )}
+            {(commande.statut === 'soldee' || commande.statut === 'annulee') && commande.cloture_le && (
+              <KeyValue label={commande.statut === 'soldee' ? 'Soldée le' : 'Annulée le'}>
+                {formatDate(commande.cloture_le)}
+              </KeyValue>
+            )}
+            {(commande.statut === 'soldee' || commande.statut === 'annulee') && commande.motif_cloture && (
+              <KeyValue label="Motif">{commande.motif_cloture}</KeyValue>
             )}
           </KeyValueList>
         </CardContent>
@@ -771,8 +847,14 @@ export default function CommandeDetail() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Contrôle commande, réception, facture</CardTitle>
-          <CardDescription>Quantités et prix commandés, reçus et facturés, par produit</CardDescription>
+          {/* Lot 16-A : sans facture saisie, rien à rapprocher — la carte dit
+              seulement ce qui est commandé, reçu et encore attendu. */}
+          <CardTitle>{sansFacture ? 'Commandé, reçu, reste' : 'Contrôle commande, réception, facture'}</CardTitle>
+          <CardDescription>
+            {sansFacture
+              ? 'Aucune facture du fournisseur n’est encore saisie pour cette commande'
+              : 'Quantités et prix commandés, reçus et facturés, par produit'}
+          </CardDescription>
         </CardHeader>
         <CardContent>
           {matchLoading ? (
@@ -791,6 +873,43 @@ export default function CommandeDetail() {
               icon={PackageCheck}
               title="Rien à contrôler pour l’instant"
               description="Le contrôle apparaît dès qu’un produit est commandé"
+            />
+          ) : sansFacture ? (
+            <ResponsiveTable
+              table={
+                <Table aria-label="Commandé, reçu et reste par produit">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Produit</TableHead>
+                      <TableHead numeric>Commandé</TableHead>
+                      <TableHead numeric>Reçu</TableHead>
+                      <TableHead numeric>Reste</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {match.lignes.map((l) => (
+                      <TableRow key={l.produit_id}>
+                        <TableCell>
+                          {l.produit_nom ?? 'Produit supprimé'}
+                          {l.reference && (
+                            <DocumentCode className="block text-xs text-muted-foreground">{l.reference}</DocumentCode>
+                          )}
+                        </TableCell>
+                        <TableCell numeric>{formatNumber(l.qte_commandee)}</TableCell>
+                        <TableCell numeric>{formatNumber(l.qte_recue)}</TableCell>
+                        <TableCell numeric>{resteLigne(l)}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              }
+              cards={match.lignes.map((l) => (
+                <DataCard key={l.produit_id} title={l.produit_nom ?? 'Produit supprimé'}>
+                  <DataCardRow label="Commandé" value={formatNumber(l.qte_commandee)} numeric />
+                  <DataCardRow label="Reçu" value={formatNumber(l.qte_recue)} numeric />
+                  <DataCardRow label="Reste" value={resteLigne(l)} numeric />
+                </DataCard>
+              ))}
             />
           ) : (
             <div className="space-y-4">
@@ -880,6 +999,50 @@ export default function CommandeDetail() {
       )}
 
       <AttachmentPanel entityType="commande" entityId={commande.id} />
+
+      <Dialog open={solderOpen} onOpenChange={(open) => !busy && setSolderOpen(open)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Solder le reste de la commande {numero} ?</DialogTitle>
+            <DialogDescription>
+              {formatNumber(commande.quantite_recue ?? 0)} reçu(s) sur {formatNumber(commande.quantite_commandee ?? 0)} : les{' '}
+              {formatNumber(reste)} restant(s) ne seront plus attendus et la commande ne se réceptionnera plus
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={solderReste} className="space-y-4" noValidate>
+            <div className="space-y-1.5">
+              <Label htmlFor="cmd-solder-motif">Pourquoi le reste ne viendra pas (facultatif)</Label>
+              <Textarea
+                id="cmd-solder-motif"
+                value={solderMotif}
+                onChange={(e) => setSolderMotif(e.target.value)}
+                placeholder="Rupture chez le fournisseur, article abandonné…"
+                maxLength={500}
+                rows={3}
+                disabled={busy}
+              />
+            </div>
+            {solderError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-md border border-danger-200 bg-danger-50 p-3 text-sm text-danger-800"
+              >
+                <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{solderError}</span>
+              </div>
+            )}
+            <DialogFooter className="gap-2 sm:gap-0">
+              <Button type="button" variant="outline" size="touch" onClick={() => setSolderOpen(false)} disabled={busy}>
+                Garder la commande ouverte
+              </Button>
+              <Button type="submit" size="touch" disabled={busy} aria-busy={busy || undefined} className="gap-2">
+                {busy && <Spinner />}
+                Solder le reste
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </PageShell>
   );
 }

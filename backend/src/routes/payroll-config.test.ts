@@ -35,7 +35,6 @@ describe('Paie — cotisations par défaut et création (U-11)', () => {
     if (createdCodes.length) {
       await pool.query('DELETE FROM payroll_cotisations WHERE code = ANY($1::text[])', [createdCodes]);
     }
-    await pool.query(`DELETE FROM audit_log WHERE table_name = 'payroll_cotisations'`);
     await removeRoleFixtures(fixtures);
     await pool.end();
   });

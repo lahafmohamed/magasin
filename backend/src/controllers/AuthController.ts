@@ -5,6 +5,10 @@ import { generateToken, AuthRequest, revokeSession, revokeAllUserSessions, extra
 import pool from '../db/connection';
 import { logger } from '../utils/logger';
 import { getSessionMaxAgeMs, isStrongPassword } from '../utils/security';
+import { affectationsDe, ROLES_TOUS_EMPLACEMENTS } from '../middleware/permissions';
+import { AuditService } from '../services/AuditService';
+import { AdminUserService } from '../services/AdminUserService';
+import { businessStatusOf, respondWithError } from '../utils/errors';
 
 const BCRYPT_ROUNDS = 12;
 
@@ -73,15 +77,11 @@ export class AuthController {
         must_change_password: user.must_change_password ?? false,
       }, req);
 
-      // Log audit
-      // Audit logging must never break authentication — best-effort only.
-      try {
-        await pool.query(
-          `INSERT INTO audit_log (user_id, action, table_name, record_id, ip_address, user_agent)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [user.id, 'login', 'utilisateurs', user.id, req.ip, req.get('user-agent')]
-        );
-      } catch (e) { logger.warn({ err: e }, 'audit log insert failed (non-fatal)'); }
+      // Audit logging must never break authentication — best-effort only
+      // (`noter` : une trace impossible est notée, la connexion passe).
+      await AuditService.noter({
+        userId: user.id, action: 'login', table: 'utilisateurs', recordId: user.id, req,
+      });
 
       // Primary auth transport: httpOnly cookie (not readable by JS → XSS-safe).
       // The SPA relies on the cookie + cached non-sensitive auth_user (no token in
@@ -156,7 +156,26 @@ export class AuthController {
         return;
       }
 
-      await revokeAllUserSessions(parseInt(userId));
+      // Lot 26-A2 : la révocation et sa trace, dans une transaction.
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const n = await revokeAllUserSessions(parseInt(userId), undefined, client);
+        await AuditService.trace(client, {
+          userId: req.user?.id ?? null,
+          action: 'revoquer_sessions',
+          table: 'utilisateurs',
+          recordId: parseInt(userId),
+          apres: { sessions_revoquees: n },
+          req,
+        });
+        await client.query('COMMIT');
+      } catch (e) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw e;
+      } finally {
+        client.release();
+      }
 
       res.json({
         success: true,
@@ -233,15 +252,10 @@ export class AuthController {
         role_id: roleId,
       });
 
-      // Log audit
-      // Audit logging must never break authentication — best-effort only.
-      try {
-        await pool.query(
-          `INSERT INTO audit_log (user_id, action, table_name, record_id, ip_address, user_agent)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [req.user!.id, 'create', 'utilisateurs', user.id, req.ip, req.get('user-agent')]
-        );
-      } catch (e) { logger.warn({ err: e }, 'audit log insert failed (non-fatal)'); }
+      await AuditService.noter({
+        userId: req.user!.id, action: 'create', table: 'utilisateurs', recordId: user.id,
+        documentNumero: user.username, apres: { username: user.username, role: requestedRole }, req,
+      });
 
       res.status(201).json({
         success: true,
@@ -288,9 +302,17 @@ export class AuthController {
       }
 
       const { password_hash: _passwordHash, ...safeUser } = user;
+      // Lot 13-C : où il travaille et son emplacement par défaut (admin et
+      // gérant travaillent partout, sans affectation).
+      const emplacements = await affectationsDe(user.id);
       res.json({
         success: true,
-        data: safeUser,
+        data: {
+          ...safeUser,
+          emplacements,
+          emplacement_defaut_id: emplacements.find((e) => e.est_defaut)?.id ?? null,
+          tous_emplacements: ROLES_TOUS_EMPLACEMENTS.includes(String(safeUser.role ?? req.user.role)),
+        },
       });
     } catch (error) {
       logger.error({ err: error }, 'Me error');
@@ -346,18 +368,35 @@ export class AuthController {
 
       const newPasswordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
 
-      await pool.query(
-        'UPDATE utilisateurs SET password_hash = $1, must_change_password = false, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
-        [newPasswordHash, req.user!.id]
-      );
-
       // Invalidate every OTHER session for this user — a password change must
       // kick out any stolen/old session, while keeping the caller logged in.
+      // Lot 26-A2 : mot de passe, révocation et trace dans une transaction (la
+      // révocation n'est plus « non fatale » : un mot de passe changé sans
+      // couper l'ancienne session volée ne doit pas passer).
+      const client = await pool.connect();
       try {
+        await client.query('BEGIN');
+        await client.query(
+          'UPDATE utilisateurs SET password_hash = $1, must_change_password = false, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+          [newPasswordHash, req.user!.id]
+        );
         const currentToken = extractToken(req) || undefined;
-        await revokeAllUserSessions(req.user!.id, currentToken);
+        const n = await revokeAllUserSessions(req.user!.id, currentToken, client);
+        await AuditService.trace(client, {
+          userId: req.user!.id,
+          action: 'changer_mot_de_passe',
+          table: 'utilisateurs',
+          recordId: req.user!.id,
+          documentNumero: user.username,
+          apres: { mot_de_passe_change: true, ...(n > 0 ? { autres_sessions_revoquees: n } : {}) },
+          req,
+        });
+        await client.query('COMMIT');
       } catch (e) {
-        logger.warn({ err: e }, 'revoke-other-sessions after password change failed (non-fatal)');
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw e;
+      } finally {
+        client.release();
       }
 
       res.json({
@@ -412,34 +451,12 @@ export class AuthController {
       const userId = parseInt(req.params.id);
       const { email, nom_complet, role_id, actif } = req.body;
 
-      const user = await UserModel.update(userId, {
-        email,
-        nom_complet,
-        role_id,
-        actif,
-      });
-
-      // Deactivating or changing a user's role must terminate their live
-      // sessions immediately, not wait for JWT expiry: the role is carried
-      // inside the JWT and only re-read at login, so a demoted user would
-      // otherwise keep their old privileges until the token expires.
-      if (actif === false || role_id !== undefined) {
-        try {
-          await revokeAllUserSessions(userId);
-        } catch (e) {
-          logger.warn({ err: e }, 'session revocation on user update failed (non-fatal)');
-        }
-      }
-
-      // Log audit
-      // Audit logging must never break authentication — best-effort only.
-      try {
-        await pool.query(
-          `INSERT INTO audit_log (user_id, action, table_name, record_id, ip_address, user_agent)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [req.user!.id, 'update', 'utilisateurs', userId, req.ip, req.get('user-agent')]
-        );
-      } catch (e) { logger.warn({ err: e }, 'audit log insert failed (non-fatal)'); }
+      // Lot 26-A2 : même chemin que la fiche utilisateur (/admin/users) —
+      // avant → après, rôle par son nom, sessions coupées et trace dans une
+      // seule transaction. Le mot de passe ne se change pas par cette route.
+      await AdminUserService.updateUser(userId, { email, nom_complet, role_id, actif }, req.user!.id, req);
+      const user = await UserModel.findById(userId);
+      if (!user) throw new Error('Utilisateur non trouvé');
 
       res.json({
         success: true,
@@ -453,6 +470,10 @@ export class AuthController {
         },
       });
     } catch (error: any) {
+      if (businessStatusOf(error)) {
+        respondWithError(res, error, 'Update user error');
+        return;
+      }
       logger.error({ err: error }, 'Update user error');
       if (error.message === 'Utilisateur non trouvé') {
         res.status(404).json({

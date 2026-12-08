@@ -1,20 +1,29 @@
 import { Router } from 'express';
 import { FactureController } from '../controllers/FactureController';
 import { PaiementController } from '../controllers/PaiementController';
-import { validateBody } from '../middleware/validation';
-import { createFactureSchema, updateFactureStatutSchema, createPaiementSchema, venteComptoirSchema } from '../validation/schemas';
+import { validateBody, validateQuery } from '../middleware/validation';
+import {
+  createFactureSchema,
+  updateFactureStatutSchema,
+  createPaiementSchema,
+  venteComptoirSchema,
+  listFacturesQuerySchema,
+} from '../validation/schemas';
 import { authenticate, authorize } from '../middleware/auth';
 
 const router = Router();
 
 router.use(authenticate);
 
-router.get('/', FactureController.getAll);
-router.get('/export', FactureController.getAllExport);
+// Lot 23-B : période, boutiques et statuts validés ; réponse avec `summary`.
+router.get('/', validateQuery(listFacturesQuerySchema), FactureController.getAll);
+router.get('/export', validateQuery(listFacturesQuerySchema), FactureController.getAllExport);
 router.get('/stats', FactureController.getStats);
 router.get('/revenue-trends', FactureController.getRevenueTrends);
 router.get('/top-products', FactureController.getTopProducts);
 router.get('/top-clients', FactureController.getTopClients);
+// Lot 07-A : « cette vente est-elle passée ? » après une coupure (utilisé par 29-B).
+router.get('/comptoir/:cle', authorize('admin', 'manager', 'magasin_staff', 'caissier'), FactureController.getVenteComptoir);
 router.get('/:id', FactureController.getById);
 router.get('/:id/pdf', FactureController.generatePDF);
 router.post('/', authorize('admin', 'manager', 'magasin_staff', 'caissier'), validateBody(createFactureSchema), FactureController.create);

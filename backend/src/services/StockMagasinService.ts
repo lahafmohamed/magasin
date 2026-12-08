@@ -7,35 +7,32 @@ import pool from '../db/connection';
  *   Only stock rows belonging to a magasin location are visible or sellable.
  *   Dépôt rows are excluded at SQL level.
  *
- * Magasin scope definition:
- *   stock_locations.actif = true
- *   AND NOT (
- *     UPPER(code) LIKE 'DEPOT%'
- *     OR UPPER(nom) LIKE '%DÉPÔT%'
- *     OR UPPER(nom) LIKE '%DEPOT%'
- *   )
+ * Magasin scope definition (lot 13-B) :
+ *   stock_locations.actif = true AND stock_locations.location_type = 'magasin'
  *
- * If a `type` column is added to stock_locations later, change MAGASIN_SCOPE_SQL only.
+ * Le type décide, pas le nom : avant, un dépôt nommé « Entrepôt » vendait, et
+ * une boutique « près du dépôt » ne vendait pas.
  */
 
 // SQL fragment usable in WHERE clauses. Always reference stock_locations as `sl`.
 export const MAGASIN_SCOPE_SQL = `(
   sl.actif = true
-  AND NOT (
-    UPPER(sl.code) LIKE 'DEPOT%'
-    OR UPPER(sl.nom) LIKE '%DÉPÔT%'
-    OR UPPER(sl.nom) LIKE '%DEPOT%'
-  )
+  AND sl.location_type = 'magasin'
 )`;
+
+/**
+ * Lot 05-C/2 : un emplacement dont le stock se vend — tout sauf le
+ * « Défectueux » d'une boutique (alias `sl`). En base, `stock_vendable(produit)`
+ * est la seule définition du stock vendable (emplacements actifs, hors
+ * Défectueux) et `produits.stock` la tient ; une somme écrite en TypeScript
+ * reprend `sl.actif AND ${EMPLACEMENT_VENDABLE_SQL}`.
+ */
+export const EMPLACEMENT_VENDABLE_SQL = `sl.location_type <> 'defectueux'`;
 
 // Same predicate, but standalone (no alias) — for use against a raw stock_locations row.
 const MAGASIN_SCOPE_SQL_STANDALONE = `(
   actif = true
-  AND NOT (
-    UPPER(code) LIKE 'DEPOT%'
-    OR UPPER(nom) LIKE '%DÉPÔT%'
-    OR UPPER(nom) LIKE '%DEPOT%'
-  )
+  AND location_type = 'magasin'
 )`;
 
 export const SALES_DEPOT_ERROR_MESSAGE =
@@ -111,25 +108,189 @@ export async function isMagasinLocationId(
   return rows.length > 0;
 }
 
+// ============================================================================
+// Lot 13-D1 : chacun vend dans sa boutique.
+//
+// Avant : le vendeur affecté à Yopougon vendait sur la boutique principale
+// (sélecteur à l'écran, et le serveur prenait le site principal quand rien
+// n'était envoyé), et l'argent tombait dans le tiroir d'une autre boutique.
+// Désormais : un vendeur ou un caissier vend dans les boutiques où il est
+// affecté (`user_location_roles`, lot 13-C), sa boutique par défaut d'abord ;
+// le gérant et l'admin partout. Seule tolérance : sans aucune affectation,
+// avec une seule boutique active, il y vend (« un magasin : rien à régler »).
+// ============================================================================
+
+export interface ActeurVente {
+  id: number;
+  role?: string | null;
+}
+
+export interface BoutiqueVente extends MagasinLocation {
+  /** Boutique par défaut de l'utilisateur. */
+  est_defaut: boolean;
+}
+
+const ROLES_PARTOUT = ['admin', 'manager'];
+
+/** Décision pure (testée seule) : les boutiques où l'acteur vend. */
+export function choisirBoutiquesDeVente(p: {
+  partout: boolean;
+  actives: Array<BoutiqueVente & { affectee: boolean }>;
+  aDesAffectations: boolean;
+}): BoutiqueVente[] {
+  const sans = ({ affectee: _a, ...b }: BoutiqueVente & { affectee: boolean }): BoutiqueVente => b;
+  if (p.partout) return p.actives.map(sans);
+  const affectees = p.actives.filter((b) => b.affectee);
+  if (affectees.length > 0) return affectees.map(sans);
+  if (!p.aDesAffectations && p.actives.length === 1) return p.actives.map(sans);
+  return [];
+}
+
+/** Rôle d'un utilisateur, lu en base (le service n'a pas toujours `req`). */
+export async function acteurDe(userId: number, client?: any): Promise<ActeurVente> {
+  const runner = client || pool;
+  const { rows } = await runner.query(
+    'SELECT r.nom AS role FROM utilisateurs u LEFT JOIN roles r ON r.id = u.role_id WHERE u.id = $1',
+    [userId]
+  );
+  return { id: userId, role: rows[0]?.role ?? null };
+}
+
+/**
+ * Les boutiques où l'acteur vend et encaisse, sa boutique par défaut en tête,
+ * puis la principale.
+ */
+export async function boutiquesDeVente(acteur: ActeurVente, client?: any): Promise<BoutiqueVente[]> {
+  const runner = client || pool;
+  const { rows } = await runner.query(
+    `SELECT sl.id, sl.code, sl.nom, sl.est_principal,
+            COALESCE(ulr.est_defaut, false) AS est_defaut,
+            (ulr.id IS NOT NULL) AS affectee,
+            EXISTS (SELECT 1 FROM user_location_roles x WHERE x.utilisateur_id = $1) AS a_des_affectations
+       FROM stock_locations sl
+       LEFT JOIN user_location_roles ulr ON ulr.location_id = sl.id AND ulr.utilisateur_id = $1
+      WHERE ${MAGASIN_SCOPE_SQL}
+      ORDER BY COALESCE(ulr.est_defaut, false) DESC, sl.est_principal DESC, sl.id ASC`,
+    [acteur.id]
+  );
+  return choisirBoutiquesDeVente({
+    partout: !!acteur.role && ROLES_PARTOUT.includes(acteur.role),
+    actives: rows.map((r: any) => ({ ...r, id: Number(r.id) })),
+    aDesAffectations: rows[0]?.a_des_affectations ?? (await aDesAffectations(acteur.id, runner)),
+  });
+}
+
+async function aDesAffectations(userId: number, runner: any): Promise<boolean> {
+  const { rows } = await runner.query('SELECT 1 FROM user_location_roles WHERE utilisateur_id = $1 LIMIT 1', [userId]);
+  return rows.length > 0;
+}
+
+export async function refusHorsBoutique(locationId: number, boutiques: BoutiqueVente[], runner: any): Promise<Error> {
+  if (boutiques.length === 0) {
+    return businessErrorLocal(
+      403,
+      'Vous n’êtes affecté à aucune boutique : l’administrateur l’indique sur votre fiche (Utilisateurs).',
+      'AUCUNE_BOUTIQUE'
+    );
+  }
+  const { rows } = await runner.query('SELECT nom FROM stock_locations WHERE id = $1', [locationId]);
+  const nom = rows[0]?.nom ?? 'cet emplacement';
+  return businessErrorLocal(
+    403,
+    `Vous n’êtes pas affecté à ${nom} : vous vendez à ${boutiques.map((b) => b.nom).join(', ')}.`,
+    'HORS_AFFECTATION'
+  );
+}
+
+function businessErrorLocal(statusCode: number, message: string, code: string): Error {
+  const err: any = new Error(message);
+  err.statusCode = statusCode;
+  err.code = code;
+  return err;
+}
+
+/**
+ * Lot 05-C/2 : l'emplacement « Défectueux » d'une boutique ne vend ni ne
+ * livre, pour personne — admin et gérant compris (422 EMPLACEMENT_DEFECTUEUX).
+ */
+export async function refuserEmplacementDefectueux(
+  locationId: number | null | undefined,
+  client?: any
+): Promise<void> {
+  if (locationId === null || locationId === undefined) return;
+  const runner = client || pool;
+  const { rows } = await runner.query(
+    `SELECT nom FROM stock_locations WHERE id = $1 AND location_type = 'defectueux'`,
+    [locationId]
+  );
+  if (rows.length > 0) {
+    throw businessErrorLocal(
+      422,
+      `« ${rows[0].nom} » ne vend pas : ses articles sont hors de la vente.`,
+      'EMPLACEMENT_DEFECTUEUX'
+    );
+  }
+}
+
+/**
+ * Lot 13-D1 : refuse (403) d'agir sur une pièce d'une boutique où l'acteur ne
+ * vend pas — confirmer, livrer, facturer, modifier, rendre. Sans acteur
+ * (conversion interne) : rien n'est vérifié. Un emplacement absent vaut la
+ * boutique principale (ancien bon de livraison sans emplacement).
+ */
+export async function exigerBoutiqueDeVente(
+  userId: number | null | undefined,
+  locationId: number | null | undefined,
+  client?: any
+): Promise<void> {
+  if (!userId) return;
+  const runner = client || pool;
+  await refuserEmplacementDefectueux(locationId, runner);
+  const acteur = await acteurDe(userId, runner);
+  if (acteur.role && ROLES_PARTOUT.includes(acteur.role)) return;
+  const cible = locationId ?? (await getDefaultMagasinLocationId(runner));
+  const boutiques = await boutiquesDeVente(acteur, runner);
+  if (!boutiques.some((b) => b.id === Number(cible))) throw await refusHorsBoutique(Number(cible), boutiques, runner);
+}
+
 /**
  * Validates that locationId is a magasin and returns it; otherwise resolves
  * to the default magasin. Throws with French message if neither works.
+ *
+ * Lot 13-D1 : avec un acteur, l'emplacement demandé doit être une de ses
+ * boutiques (403 sinon) et, sans emplacement, c'est sa boutique par défaut —
+ * plus la principale. Sans acteur : comportement d'avant (appels internes).
  *
  * Use this from factures/devis create/update paths only.
  */
 export async function resolveSalesLocationId(
   locationId: number | null | undefined,
   client?: any,
+  acteur?: ActeurVente | null,
 ): Promise<number> {
   if (locationId !== null && locationId !== undefined) {
     const ok = await isMagasinLocationId(locationId, client);
     if (!ok) {
+      await refuserEmplacementDefectueux(locationId, client);
       const err: any = new Error(SALES_DEPOT_ERROR_MESSAGE);
       err.statusCode = 422;
       err.code = 'SALES_DEPOT_LOCATION';
       throw err;
     }
+    if (acteur) {
+      const boutiques = await boutiquesDeVente(acteur, client);
+      if (!boutiques.some((b) => b.id === Number(locationId))) {
+        throw await refusHorsBoutique(Number(locationId), boutiques, client || pool);
+      }
+    }
     return Number(locationId);
+  }
+  if (acteur) {
+    const boutiques = await boutiquesDeVente(acteur, client);
+    if (boutiques.length > 0) return boutiques[0].id;
+    if (!(acteur.role && ROLES_PARTOUT.includes(acteur.role))) {
+      throw await refusHorsBoutique(0, boutiques, client || pool);
+    }
   }
   return getDefaultMagasinLocationId(client);
 }

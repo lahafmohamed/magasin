@@ -1,8 +1,8 @@
 import type { PoolClient } from 'pg';
 import pool from '../db/connection';
-import { logAudit } from '../middleware/audit';
+import { AuditService, magasinDeLocation } from './AuditService';
 import { logger } from '../utils/logger';
-import { calculateTotals, roundMoney } from './PricingService';
+import { calculateTotals, lignesAvecRemiseRepartie, roundMoney } from './PricingService';
 import { generateDocumentNumber } from './NumberingService';
 import { businessError } from '../utils/errors';
 import { formatMontantFcfa } from '../utils/money';
@@ -11,10 +11,14 @@ import { paiementAcompteLisible } from '../utils/caisseLibelle';
 import { ClientAllocationService } from './ClientAllocationService';
 import { checkPeriodIsOpen } from './PeriodService';
 import { creditService } from './CreditService';
+import { synchroniserStatutDevis } from './LivraisonDevis';
 import { NotificationService } from './NotificationService';
-import { applyStockMovement } from './StockCostingService';
+import { applyStockMovement, declarerActeur } from './StockCostingService';
+import { creditFacture } from './CreditFacture';
+import { lignesVendues } from './RetourParLigne';
 import {
   resolveSalesLocationId,
+  acteurDe,
 } from './StockMagasinService';
 
 /** Ce que l'annulation d'une facture a fait, pour le message et l'écran. */
@@ -54,6 +58,9 @@ export interface FactureLigneInput {
   produit_id: number;
   quantite: number;
   prix_unitaire: number;
+  /** Lot 03-B : remise de la ligne, en % puis en montant (stockées, visibles). */
+  remise_pct?: number;
+  remise_montant?: number;
 }
 
 export interface CreateFactureInput {
@@ -85,8 +92,10 @@ export class FactureService {
     return true;
   }
 
-  private async resolveMagasinLocationId(client: any, requestedLocationId?: number): Promise<number> {
-    return resolveSalesLocationId(requestedLocationId ?? null, client);
+  private async resolveMagasinLocationId(client: any, requestedLocationId?: number, acteurId?: number | null): Promise<number> {
+    // Lot 13-D1 : l'acteur vend dans ses boutiques (sa boutique par défaut sans emplacement).
+    const acteur = acteurId ? await acteurDe(acteurId, client) : null;
+    return resolveSalesLocationId(requestedLocationId ?? null, client, acteur);
   }
 
   private async getPrincipalLocationId(client: any): Promise<number> {
@@ -103,15 +112,20 @@ export class FactureService {
 
 
   /**
-   * Get paginated invoices with optional filters
+   * Factures paginées, filtrées. Lot 23-B : période (`du`, `au` : jours entiers),
+   * boutiques (`locationIds`), plusieurs statuts ; la réponse porte `summary`
+   * — le résumé de la période, calculé par le serveur, quel que soit le filtre
+   * de statut : `nombre` et `total` des factures non annulées, `non_soldees`
+   * et `reste_du` des factures en attente ou partielles.
    */
   async getAll(
     search?: string,
-    statut?: string,
+    statut?: string | string[],
     page: number = 1,
     limit: number = 20,
     sort: string = 'date_facture',
-    order: string = 'DESC'
+    order: string = 'DESC',
+    filtres: { du?: string; au?: string; locationIds?: number[] } = {}
   ): Promise<any> {
     const validSortColumns = ['numero_facture', 'date_facture', 'total', 'statut', 'client_nom', 'montant_paye'];
     const sortColumn = validSortColumns.includes(sort) ? sort : 'date_facture';
@@ -120,52 +134,58 @@ export class FactureService {
     const sortOrder = order.toLowerCase() === 'desc' ? 'DESC' : 'ASC';
     const offset = (page - 1) * limit;
 
-    let query = `
-      SELECT f.*, t.raison_sociale as client_nom, t.prenom as client_prenom
-      FROM factures f
-      LEFT JOIN tiers t ON f.tiers_id = t.id
-      WHERE f.deleted_at IS NULL
-    `;
+    // Conditions communes à la liste, au compte et au résumé.
+    const conditions: string[] = ['f.deleted_at IS NULL'];
     const params: any[] = [];
+    const param = (value: unknown) => {
+      params.push(value);
+      return `$${params.length}`;
+    };
 
     if (search) {
       const words = search.trim().split(/\s+/).filter(Boolean);
       for (const word of words) {
-        const pattern = `%${word}%`;
-        const n = params.length;
-        query += ` AND (f.numero_facture ILIKE $${n + 1} OR t.raison_sociale ILIKE $${n + 2} OR COALESCE(t.prenom,'') ILIKE $${n + 3} OR COALESCE(t.telephone,'') ILIKE $${n + 4})`;
-        params.push(pattern, pattern, pattern, pattern);
+        const p = param(`%${word}%`);
+        conditions.push(`(f.numero_facture ILIKE ${p} OR t.raison_sociale ILIKE ${p} OR COALESCE(t.prenom,'') ILIKE ${p} OR COALESCE(t.telephone,'') ILIKE ${p})`);
       }
     }
-
-    if (statut) {
-      query += ' AND f.statut = $' + (params.length + 1);
-      params.push(statut);
+    // Jours entiers : une facture à 23 h 59 compte dans son jour, pas le lendemain à minuit.
+    if (filtres.du) conditions.push(`f.date_facture >= ${param(filtres.du)}::date`);
+    if (filtres.au) conditions.push(`f.date_facture < ${param(filtres.au)}::date + interval '1 day'`);
+    if (filtres.locationIds && filtres.locationIds.length > 0) {
+      conditions.push(`f.location_id = ANY(${param(filtres.locationIds)}::int[])`);
     }
 
-    query += ` ORDER BY ${sortExpr} ${sortOrder} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
-    params.push(limit, offset);
+    const statuts = (Array.isArray(statut) ? statut : statut ? statut.split(',') : [])
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const filtreStatut = statuts.length > 0 ? `f.statut = ANY(${param(statuts)}::text[])` : 'true';
 
-    const { rows } = await pool.query(query, params);
+    const where = `WHERE ${conditions.join(' AND ')}`;
+    const from = `FROM factures f LEFT JOIN tiers t ON f.tiers_id = t.id`;
 
-    // Get total count
-    let countQuery = `SELECT COUNT(*) FROM factures f LEFT JOIN tiers t ON f.tiers_id = t.id WHERE f.deleted_at IS NULL`;
-    const countParams: any[] = [];
-    if (search) {
-      const words = search.trim().split(/\s+/).filter(Boolean);
-      for (const word of words) {
-        const pattern = `%${word}%`;
-        const n = countParams.length;
-        countQuery += ` AND (f.numero_facture ILIKE $${n + 1} OR t.raison_sociale ILIKE $${n + 2} OR COALESCE(t.prenom,'') ILIKE $${n + 3} OR COALESCE(t.telephone,'') ILIKE $${n + 4})`;
-        countParams.push(pattern, pattern, pattern, pattern);
-      }
-    }
-    if (statut) {
-      countQuery += ' AND f.statut = $' + (countParams.length + 1);
-      countParams.push(statut);
-    }
-    const { rows: countRows } = await pool.query(countQuery, countParams);
-    const total = parseInt(countRows[0].count);
+    const { rows } = await pool.query(
+      `SELECT f.*, t.raison_sociale as client_nom, t.prenom as client_prenom
+         ${from}
+         ${where} AND ${filtreStatut}
+        ORDER BY ${sortExpr} ${sortOrder}
+        LIMIT ${param(limit)} OFFSET ${param(offset)}`,
+      params
+    );
+
+    // Le compte de la liste et le résumé de la période, en une lecture.
+    const resumeParams = params.slice(0, params.length - 2);
+    const { rows: [agg] } = await pool.query(
+      `SELECT COUNT(*) FILTER (WHERE ${filtreStatut})::int AS lignes,
+              COUNT(*) FILTER (WHERE f.statut <> 'annulee')::int AS nombre,
+              COALESCE(SUM(f.total) FILTER (WHERE f.statut <> 'annulee'), 0) AS total,
+              COUNT(*) FILTER (WHERE f.statut IN ('en_attente', 'partielle'))::int AS non_soldees,
+              COALESCE(SUM(f.remaining_due) FILTER (WHERE f.statut IN ('en_attente', 'partielle')), 0) AS reste_du
+         ${from}
+         ${where}`,
+      resumeParams
+    );
+    const total = Number(agg.lignes);
 
     return {
       data: rows,
@@ -174,6 +194,12 @@ export class FactureService {
         limit,
         total,
         totalPages: Math.ceil(total / limit),
+      },
+      summary: {
+        nombre: Number(agg.nombre),
+        total: agg.total,
+        non_soldees: Number(agg.non_soldees),
+        reste_du: agg.reste_du,
       },
     };
   }
@@ -212,19 +238,27 @@ export class FactureService {
                   JOIN stock_locations sl ON sl.id = spl.location_id
                   WHERE spl.produit_id = dl.produit_id
                     AND sl.actif = true
-                    AND NOT (
-                      UPPER(sl.code) LIKE 'DEPOT%'
-                      OR UPPER(sl.nom) LIKE '%DÉPÔT%'
-                      OR UPPER(sl.nom) LIKE '%DEPOT%'
-                    )
+                    AND sl.location_type = 'magasin'
                 ) THEN false
                 ELSE true
               END AS is_depot_only_history
        FROM document_lignes dl
        LEFT JOIN produits p ON dl.produit_id = p.id
-       WHERE dl.document_type = 'facture' AND dl.document_id = $1`,
+       WHERE dl.document_type = 'facture' AND dl.document_id = $1
+       ORDER BY dl.id`,
       [id]
     );
+
+    // Lot 05-A/2 : par ligne, les unités déjà rendues (retours non annulés,
+    // en attente compris) et le montant vendu (remise globale d'une ancienne
+    // facture déduite) — ce que l'écran de retour propose et rembourse.
+    const vendues = new Map((await lignesVendues(pool, id)).map((v) => [v.ligne_id, v]));
+    const lignes = lignesRows.map((l: any) => {
+      const vendue = vendues.get(Number(l.id));
+      return l.produit_id == null || !vendue
+        ? l
+        : { ...l, quantite_rendue: vendue.rendu, montant_vendu: vendue.montant_vendu };
+    });
 
     // Chaque ligne dit si elle se supprime (`supprimable`) et sinon pourquoi
     // (`suppression_bloquee`), avec les mêmes règles que DELETE /paiements/:id :
@@ -235,7 +269,10 @@ export class FactureService {
     const { rows: paiementsRows } = await pool.query(
       `SELECT p.id, p.montant, p.methode_paiement, p.date_paiement, p.reference, p.notes, p.source,
               (SELECT aa.acompte_id FROM acompte_applications aa WHERE aa.paiement_id = p.id LIMIT 1) AS acompte_id,
+              p.avoir_id, fa.numero_avoir,
               CASE
+                WHEN p.avoir_id IS NOT NULL
+                  THEN 'Avoir ' || fa.numero_avoir || ' déduit de cette facture : annulez l’avoir pour défaire la déduction.'
                 WHEN p.source = 'acompte_application'
                   THEN 'Paiement pris sur un acompte : annulez l’application de l’acompte.'
                 WHEN s.statut IS NOT NULL AND s.statut <> 'ouverte'
@@ -244,6 +281,7 @@ export class FactureService {
                   THEN 'Période comptable clôturée.'
               END AS suppression_bloquee
        FROM paiements p
+       LEFT JOIN factures_avoir fa ON fa.id = p.avoir_id
        LEFT JOIN mouvements_caisse m ON m.id = p.mouvement_caisse_id
        LEFT JOIN sessions_caisse s ON s.id = m.session_caisse_id
        LEFT JOIN periodes_comptables pc
@@ -254,6 +292,7 @@ export class FactureService {
        SELECT -ac.id AS id, ac.montant, 'acompte' AS methode_paiement, ac.date_utilisation AS date_paiement,
               'Acompte n° ' || ac.id AS reference, ac.notes, 'acompte_application' AS source,
               ac.id AS acompte_id,
+              NULL::int AS avoir_id, NULL::varchar AS numero_avoir,
               'Ancienne imputation d’acompte : elle ne se supprime pas ici.' AS suppression_bloquee
        FROM acomptes_clients ac
        WHERE ac.facture_id_applique = $1 AND ac.statut = 'utilise' AND ac.deleted_at IS NULL
@@ -292,7 +331,7 @@ export class FactureService {
        LEFT JOIN LATERAL (
          SELECT fa.id, fa.numero_avoir
          FROM factures_avoir fa
-         WHERE fa.facture_origine_id = f.id AND fa.statut <> 'annule'
+         WHERE fa.facture_origine_id = f.id AND fa.statut <> 'annule' AND fa.deleted_at IS NULL
          ORDER BY fa.id DESC
          LIMIT 1
        ) av ON TRUE
@@ -305,11 +344,18 @@ export class FactureService {
     // d'où vient ce qui a été reçu d'une autre facture.
     const reports = await ClientAllocationService.getFactureReports(factureRows[0], paiementsRows);
 
+    // Lot 05-A/1 : ce que la facture a déjà crédité (avoirs actifs, retours en
+    // cours) et ce qu'elle peut encore créditer — les chiffres du refus 422
+    // CREDIT_DEPASSE_FACTURE, que l'écran de l'avoir affiche avant l'envoi.
+    const credit = await creditFacture(pool, id);
+
     return {
       ...factureRows[0],
-      lignes: lignesRows,
+      lignes,
       paiements,
       ...reports,
+      montant_credite: credit?.montant_credite ?? 0,
+      reste_creditable: credit?.reste_creditable ?? 0,
       origine: originRows[0] || null,
     };
   }
@@ -355,7 +401,8 @@ export class FactureService {
 
       const tiers_id = input.tiers_id ?? input.client_id!;
       const { lignes, notes, cree_par, req, remise_globale, remise_globale_pct } = input;
-      const effectiveLocationId = await this.resolveMagasinLocationId(client, input.location_id);
+      await declarerActeur(client, cree_par);
+      const effectiveLocationId = await this.resolveMagasinLocationId(client, input.location_id, cree_par);
 
       if (!lignes || lignes.length === 0) {
         throw businessError(422, 'La facture doit contenir au moins un produit');
@@ -365,6 +412,8 @@ export class FactureService {
       // all products, per-line checks unchanged (identical error messages)
       const ligneProduitIds = [...new Set(lignes.map((l) => l.produit_id))];
       const purchasePricesMap = new Map<number, number>();
+      // Lot 26-A2 (D4) : le prix catalogue de chaque produit, pour tracer la remise.
+      const catalogue = new Map<number, { reference: string; prix: number }>();
       for (const ligne of lignes) {
         if (!Number.isInteger(ligne.quantite) || ligne.quantite <= 0) {
           throw businessError(422, `Quantité invalide pour le produit ID ${ligne.produit_id} (doit être un entier positif)`);
@@ -372,7 +421,10 @@ export class FactureService {
       }
       {
         const { rows: stockRows } = await client.query(
-          `SELECT p.id, p.nom, COALESCE(p.prix_achat, 0.00) as prix_achat, COALESCE(spl.quantite, p.stock) as stock_location
+          // Lot 10-B : le coût d'une vente est le CMP du site qui vend (le prix
+          // d'achat du produit suivait le dernier site modifié) ; à défaut de
+          // CMP à ce site (stock sans coût), le prix d'achat de la fiche.
+          `SELECT p.id, p.nom, p.reference, p.prix_vente, COALESCE(NULLIF(spl.cmp, 0), p.prix_achat, 0.00) as prix_achat, COALESCE(spl.quantite, 0) as stock_location
            FROM produits p
            LEFT JOIN stock_par_location spl ON spl.produit_id = p.id AND spl.location_id = $2
            WHERE p.id = ANY($1::int[]) AND p.deleted_at IS NULL`,
@@ -392,19 +444,19 @@ export class FactureService {
             );
           }
           purchasePricesMap.set(ligne.produit_id, parseFloat(info.prix_achat || '0.00'));
+          catalogue.set(ligne.produit_id, { reference: info.reference, prix: Number(info.prix_vente ?? 0) });
         }
       }
 
       // Generate invoice number
       const numeroFacture = await generateDocumentNumber('facture', client);
 
-      // Get client financial policy for credit check and due date
+      // Nom et délai de paiement du client (le crédit est contrôlé par
+      // CreditService, qui relit le client sous verrou).
       const { rows: clientRows } = await client.query(
         `SELECT
           raison_sociale as nom,
           prenom,
-          COALESCE(credit_max, 0) as credit_max,
-          COALESCE(solde_client_actuel, 0) as solde_actuel,
           COALESCE(delai_paiement, 'immediat') as delai_paiement
          FROM tiers
          WHERE id = $1 AND deleted_at IS NULL`,
@@ -415,16 +467,19 @@ export class FactureService {
         throw businessError(404, `Tiers ID ${tiers_id} non trouvé`);
       }
 
-      // Calculate totals (no TVA)
-      const { sousTotal, remiseGlobale, remiseGlobalePct, total, totalLignes } = calculateTotals(
-        lignes,
-        remise_globale,
-        remise_globale_pct
-      );
+      // Calculate totals (no TVA). Lot 03-B : en francs entiers, chaque ligne
+      // arrondie au franc ; la remise sur le total est répartie sur les lignes
+      // (leur `remise_montant`), donc Σ lignes = sous-total = total payé.
+      const totaux = calculateTotals(lignes, remise_globale, remise_globale_pct);
+      const lignesNettes = lignesAvecRemiseRepartie(lignes, totaux);
+      const total = totaux.total;
+      const sousTotal = total;
+      const totalLignes = lignesNettes.map((l) => l.total_ligne);
 
-      // Enforce client credit limit (live outstanding + row lock, shared with BL path)
+      // Contrôle du crédit (encours vivant, bons non facturés compris depuis le
+      // lot 02-C, verrou du client) — même règle que le bon de livraison.
       if (!options.paiementImmediat) {
-        await creditService.assertWithinCreditLimit(client, tiers_id, total);
+        await creditService.assertWithinCreditLimit(client, tiers_id, total, { document: 'cette facture' });
       }
 
       const delaiPaiement = clientRows[0].delai_paiement || 'immediat';
@@ -439,7 +494,7 @@ export class FactureService {
         await client.query('SAVEPOINT facture_insert');
         const insertWithDueDate = await client.query(
           'INSERT INTO factures (numero_facture, tiers_id, sous_total, tva, total, montant_paye, remaining_due, statut, notes, cree_par, remise_globale, remise_globale_pct, date_echeance, delai_paiement, location_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id',
-          [numeroFacture, tiers_id, sousTotal, 0, total, 0, total, 'en_attente', notes || null, cree_par || null, remiseGlobale, remiseGlobalePct, dateEcheance, delaiPaiement, effectiveLocationId]
+          [numeroFacture, tiers_id, sousTotal, 0, total, 0, total, 'en_attente', notes || null, cree_par || null, 0, 0, dateEcheance, delaiPaiement, effectiveLocationId]
         );
         factureResult = insertWithDueDate.rows;
       } catch (error: any) {
@@ -450,7 +505,7 @@ export class FactureService {
         await client.query('ROLLBACK TO SAVEPOINT facture_insert');
         const insertLegacy = await client.query(
           'INSERT INTO factures (numero_facture, tiers_id, sous_total, tva, total, montant_paye, remaining_due, statut, notes, cree_par, remise_globale, remise_globale_pct) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id',
-          [numeroFacture, tiers_id, sousTotal, 0, total, 0, total, 'en_attente', notes || null, cree_par || null, remiseGlobale, remiseGlobalePct]
+          [numeroFacture, tiers_id, sousTotal, 0, total, 0, total, 'en_attente', notes || null, cree_par || null, 0, 0]
         );
         factureResult = insertLegacy.rows;
       }
@@ -461,13 +516,17 @@ export class FactureService {
       const produitIds: number[] = [];
       const quantities: number[] = [];
       const prices: number[] = [];
+      const remisesPct: number[] = [];
+      const remisesMontant: number[] = [];
       const totals: number[] = [];
       const purchasePrices: number[] = [];
 
-      for (const [index, ligne] of lignes.entries()) {
+      for (const [index, ligne] of lignesNettes.entries()) {
         produitIds.push(ligne.produit_id);
         quantities.push(ligne.quantite);
         prices.push(ligne.prix_unitaire);
+        remisesPct.push(roundMoney(Number(ligne.remise_pct ?? 0)));
+        remisesMontant.push(ligne.remise_montant);
         // Reuse the rounded per-line totals the header was built from. Recomputing
         // quantite * prix_unitaire here left the stored lines unrounded while
         // sous_total was rounded per line, so the two disagreed on fractional prices.
@@ -490,20 +549,9 @@ export class FactureService {
         splRows.map((r: any) => [Number(r.produit_id), parseInt(r.quantite, 10)])
       );
 
-      // Products with no stock_par_location row fall back to produits.stock
-      // (legacy store — authoritative for those products, see docs/archive/PLAN.md)
-      const legacyIds = ligneProduitIds.filter((id) => !splStock.has(id));
-      const legacyStock = new Map<number, number>();
-      if (legacyIds.length > 0) {
-        const { rows: legacyRows } = await client.query(
-          `SELECT id, stock FROM produits
-           WHERE id = ANY($1::int[]) AND deleted_at IS NULL
-           ORDER BY id
-           FOR UPDATE`,
-          [legacyIds]
-        );
-        for (const r of legacyRows) legacyStock.set(Number(r.id), parseInt(r.stock, 10));
-      }
+      // Lot 10-A : no row at the selling location = nothing to sell there. The
+      // old fallback to produits.stock sold, from a shop, stock held at the
+      // depot (D2) without taking it out of anywhere.
 
       // Per-line validation on a running balance (duplicate lines of one
       // product see the stock left by the previous line, exactly like the
@@ -513,17 +561,13 @@ export class FactureService {
       const mvtAvant: number[] = [];
       const mvtApres: number[] = [];
       const deductSpl = new Map<number, number>();
-      const deductLegacy = new Map<number, number>();
       for (const ligne of lignes) {
-        const isLegacy = !splStock.has(ligne.produit_id);
-        const balances = isLegacy ? legacyStock : splStock;
-        const currentStock = balances.get(ligne.produit_id) ?? 0;
+        const currentStock = splStock.get(ligne.produit_id) ?? 0;
         if (currentStock < ligne.quantite) {
           throw businessError(422, `Stock insuffisant pour « ${await produitNom(client, ligne.produit_id)} » : ${currentStock} disponible(s) à cet emplacement, ${ligne.quantite} demandé(s).`);
         }
-        balances.set(ligne.produit_id, currentStock - ligne.quantite);
-        const deductions = isLegacy ? deductLegacy : deductSpl;
-        deductions.set(ligne.produit_id, (deductions.get(ligne.produit_id) ?? 0) + ligne.quantite);
+        splStock.set(ligne.produit_id, currentStock - ligne.quantite);
+        deductSpl.set(ligne.produit_id, (deductSpl.get(ligne.produit_id) ?? 0) + ligne.quantite);
         mvtProduits.push(ligne.produit_id);
         mvtQuantites.push(-ligne.quantite);
         mvtAvant.push(currentStock);
@@ -548,23 +592,6 @@ export class FactureService {
           throw businessError(422, `Stock insuffisant pour « ${await produitNom(client, failed!)} » : il vient d’être vendu depuis un autre poste. Vérifiez le stock et réessayez.`);
         }
       }
-      if (deductLegacy.size > 0) {
-        const ids = [...deductLegacy.keys()];
-        const qtes = ids.map((id) => deductLegacy.get(id)!);
-        const { rows: updated } = await client.query(
-          `UPDATE produits p
-           SET stock = p.stock - v.qte
-           FROM (SELECT unnest($1::int[]) AS pid, unnest($2::int[]) AS qte) v
-           WHERE p.id = v.pid AND p.stock >= v.qte
-           RETURNING p.id`,
-          [ids, qtes]
-        );
-        if (updated.length !== ids.length) {
-          const ok = new Set(updated.map((r: any) => Number(r.id)));
-          const failed = ids.find((id) => !ok.has(id));
-          throw businessError(422, `Stock insuffisant pour « ${await produitNom(client, failed!)} » : il vient d’être vendu depuis un autre poste. Vérifiez le stock et réessayez.`);
-        }
-      }
 
       // One movement row per invoice line (committed with the facture)
       await client.query(
@@ -574,11 +601,12 @@ export class FactureService {
         [mvtProduits, mvtQuantites, mvtAvant, mvtApres, `Vente — facture ${numeroFacture}`, numeroFacture, effectiveLocationId]
       );
 
-      // Batch insert invoice lines without tax, capturing purchase price
+      // Batch insert invoice lines without tax, capturing purchase price. Lot
+      // 03-B : prix, remise et net — le client voit les trois.
       await client.query(
-        `INSERT INTO document_lignes (document_type, document_id, produit_id, quantite, prix_unitaire, total_ligne, prix_achat_unitaire)
-         SELECT 'facture', $1, unnest($2::int[]), unnest($3::int[]), unnest($4::numeric[]), unnest($5::numeric[]), unnest($6::numeric[])`,
-        [factureId, produitIds, quantities, prices, totals, purchasePrices]
+        `INSERT INTO document_lignes (document_type, document_id, produit_id, quantite, prix_unitaire, remise_pct, remise_montant, total_ligne, prix_achat_unitaire)
+         SELECT 'facture', $1, unnest($2::int[]), unnest($3::int[]), unnest($4::numeric[]), unnest($5::numeric[]), unnest($6::numeric[]), unnest($7::numeric[]), unnest($8::numeric[])`,
+        [factureId, produitIds, quantities, prices, remisesPct, remisesMontant, totals, purchasePrices]
       );
 
       // Customer ledger: debit entry for new invoice
@@ -592,19 +620,53 @@ export class FactureService {
       // Recompute FIFO allocation (also refreshes clients.solde_actuel)
       await ClientAllocationService.recomputeClientAllocations(tiers_id, { transaction: client });
 
-      // Audit log inside transaction so it's atomic with the business event
-      await client.query(
-        `INSERT INTO audit_log
-           (user_id, action, table_name, record_id, ip_address, user_agent, new_values)
-         VALUES ($1, 'create', 'factures', $2, $3, $4, $5)`,
-        [
-          cree_par || null,
-          factureId,
-          (req as any)?.ip || null,
-          (req as any)?.get?.('user-agent') || null,
-          JSON.stringify({ numero_facture: numeroFacture, tiers_id, total }),
-        ]
-      );
+      // Audit inside the transaction so it's atomic with the sale. Lot 26-A2
+      // (D4) : chaque ligne garde prix catalogue, prix vendu et remise — la
+      // souris vendue 4 000 au lieu de 5 000 ne laissait que le total. Lot
+      // 03-B : la remise est ce que le client ne paie pas par rapport au
+      // catalogue (prix baissé, remise de ligne, part de la remise globale).
+      const lignesTracees = lignesNettes.map((ligne, index) => {
+        const cat = catalogue.get(ligne.produit_id);
+        const prixCatalogue = cat?.prix ?? 0;
+        const remise = roundMoney(prixCatalogue * ligne.quantite - totalLignes[index]);
+        return {
+          produit_id: ligne.produit_id,
+          reference: cat?.reference ?? null,
+          quantite: ligne.quantite,
+          prix_catalogue: prixCatalogue,
+          prix_vendu: Number(ligne.prix_unitaire),
+          ...(Number(ligne.remise_pct ?? 0) > 0 ? { remise_pct: roundMoney(Number(ligne.remise_pct)) } : {}),
+          remise: remise > 0 ? remise : 0,
+          total: totalLignes[index],
+        };
+      });
+      // Remises des lignes seules (prix baissé, remise de ligne) : la remise sur
+      // le total est tracée à part, elle n'est pas comptée deux fois.
+      const remiseLignes = lignesNettes.reduce((t, ligne, index) => {
+        const prixCatalogue = catalogue.get(ligne.produit_id)?.prix ?? 0;
+        return t + Math.max(0, prixCatalogue * ligne.quantite - totaux.totalLignes[index]);
+      }, 0);
+      await AuditService.trace(client, {
+        userId: cree_par ?? null,
+        action: 'create',
+        table: 'factures',
+        recordId: factureId,
+        documentNumero: numeroFacture,
+        montant: total,
+        magasinId: await magasinDeLocation(client, effectiveLocationId),
+        apres: {
+          tiers_id,
+          client: clientRows[0].nom,
+          // Lot 03-B : avant la remise sur le total (répartie sur les lignes).
+          sous_total: totaux.sousTotal,
+          remise_globale: totaux.remiseGlobale,
+          ...(totaux.remiseGlobalePct ? { remise_globale_pct: totaux.remiseGlobalePct } : {}),
+          remise_lignes: roundMoney(remiseLignes),
+          total,
+          lignes: lignesTracees,
+        },
+        req,
+      });
 
       // Notifications temps réel — après le COMMIT et non bloquantes : une panne
       // de notification ne doit jamais annuler une vente déjà enregistrée.
@@ -717,6 +779,7 @@ export class FactureService {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      await declarerActeur(client, userId);
 
       const { rows: factRows } = await client.query(
         `SELECT id, numero_facture, statut, tiers_id, total, montant_paye, location_id, bl_id, devis_id
@@ -734,6 +797,45 @@ export class FactureService {
 
       if (facture.statut === 'annulee') {
         throw businessError(409, `La facture ${numero} est déjà annulée.`, 'FACTURE_DEJA_ANNULEE');
+      }
+
+      // Lot 05-B : le retour et l'avoir d'abord — un avoir déduit de la
+      // facture y figure comme un paiement ; le message nomme l'avoir à annuler
+      // (son annulation défait la déduction), pas « ses paiements ».
+      const { rows: retourRows } = await client.query(
+        `SELECT r.numero_retour
+         FROM retours r
+         WHERE r.statut IN ('en_attente', 'traite')
+           AND EXISTS (SELECT 1 FROM retour_lignes rl WHERE rl.retour_id = r.id AND rl.facture_id = $1)
+         ORDER BY r.id
+         LIMIT 1`,
+        [id]
+      );
+      if (retourRows[0]) {
+        throw businessError(
+          409,
+          `Impossible d’annuler la facture ${numero} : le retour ${retourRows[0].numero_retour} la concerne. Annulez d’abord ce retour.`,
+          'FACTURE_RETOUR_ACTIF'
+        );
+      }
+
+      const { rows: avoirRows } = await client.query(
+        `SELECT fa.numero_avoir
+         FROM factures_avoir fa
+         WHERE (fa.facture_origine_id = $1 OR fa.facture_appliquee_id = $1
+                OR EXISTS (SELECT 1 FROM paiements p WHERE p.avoir_id = fa.id AND p.facture_id = $1))
+           AND fa.deleted_at IS NULL
+           AND fa.statut IS DISTINCT FROM 'annule'
+         ORDER BY fa.id
+         LIMIT 1`,
+        [id]
+      );
+      if (avoirRows[0]) {
+        throw businessError(
+          409,
+          `Impossible d’annuler la facture ${numero} : l’avoir ${avoirRows[0].numero_avoir} la concerne. Annulez d’abord cet avoir.`,
+          'FACTURE_AVOIR_ACTIF'
+        );
       }
 
       // Nothing may be settled on it: payment rows (direct or from an acompte),
@@ -758,41 +860,6 @@ export class FactureService {
         );
       }
 
-      const { rows: retourRows } = await client.query(
-        `SELECT r.numero_retour
-         FROM retours r
-         WHERE r.statut IN ('en_attente', 'traite')
-           AND EXISTS (SELECT 1 FROM retour_lignes rl WHERE rl.retour_id = r.id AND rl.facture_id = $1)
-         ORDER BY r.id
-         LIMIT 1`,
-        [id]
-      );
-      if (retourRows[0]) {
-        throw businessError(
-          409,
-          `Impossible d’annuler la facture ${numero} : le retour ${retourRows[0].numero_retour} la concerne. Annulez d’abord ce retour.`,
-          'FACTURE_RETOUR_ACTIF'
-        );
-      }
-
-      const { rows: avoirRows } = await client.query(
-        `SELECT numero_avoir
-         FROM factures_avoir
-         WHERE (facture_origine_id = $1 OR facture_appliquee_id = $1)
-           AND deleted_at IS NULL
-           AND statut IS DISTINCT FROM 'annule'
-         ORDER BY id
-         LIMIT 1`,
-        [id]
-      );
-      if (avoirRows[0]) {
-        throw businessError(
-          409,
-          `Impossible d’annuler la facture ${numero} : l’avoir ${avoirRows[0].numero_avoir} la concerne. Annulez d’abord cet avoir.`,
-          'FACTURE_AVOIR_ACTIF'
-        );
-      }
-
       // The contra entries are dated today: a closed current period refuses
       // them. Friendly check first; the 075 trigger stays the hard guarantee.
       try {
@@ -808,6 +875,17 @@ export class FactureService {
       const ecrituresContrePassees = await this.contrePasserEcritures(client, id, numero, userId);
 
       const restock = await this.remettreEnStock(client, facture);
+      // Lot 01-A : un devis « Facturé » dont un bon vient d'être annulé avec sa
+      // facture redevient « Confirmé » (il reste à livrer).
+      if (restock.bons_livraison.length > 0) {
+        const { rows: devisDesBons } = await client.query(
+          `SELECT DISTINCT devis_id FROM bons_livraison
+            WHERE id = ANY($1::int[]) AND devis_id IS NOT NULL
+            ORDER BY devis_id`,
+          [restock.bons_livraison.map((b) => b.id)]
+        );
+        for (const r of devisDesBons) await synchroniserStatutDevis(client, Number(r.devis_id));
+      }
 
       await client.query(
         `UPDATE factures
@@ -832,27 +910,27 @@ export class FactureService {
       const message = this.annulationMessage(numero, ecrituresContrePassees, restock);
 
       // Audit inside the transaction: atomic with the cancellation.
-      await client.query(
-        `INSERT INTO audit_log (user_id, action, table_name, record_id, ip_address, user_agent, old_values, new_values)
-         VALUES ($1, 'cancel', 'factures', $2, $3, $4, $5, $6)`,
-        [
-          userId ?? null,
-          id,
-          req?.ip ?? null,
-          req?.get?.('user-agent') ?? null,
-          JSON.stringify({ statut: facture.statut }),
-          JSON.stringify({
-            statut: 'annulee',
-            ecritures_contre_passees: ecrituresContrePassees,
-            articles_remis_en_stock: restock.articles.map((a) => ({
-              produit_id: a.produit_id,
-              quantite: a.quantite,
-              location_id: a.location_id,
-            })),
-            bons_livraison_annules: restock.bons_livraison.map((b) => b.numero_bl),
-          }),
-        ]
-      );
+      await AuditService.trace(client, {
+        userId: userId ?? null,
+        action: 'cancel',
+        table: 'factures',
+        recordId: id,
+        documentNumero: numero,
+        montant: Number(facture.total),
+        magasinId: await magasinDeLocation(client, facture.location_id ?? null),
+        avant: { statut: facture.statut, total: Number(facture.total) },
+        apres: {
+          statut: 'annulee',
+          ecritures_contre_passees: ecrituresContrePassees,
+          articles_remis_en_stock: restock.articles.map((a) => ({
+            produit_id: a.produit_id,
+            quantite: a.quantite,
+            location_id: a.location_id,
+          })),
+          bons_livraison_annules: restock.bons_livraison.map((b) => b.numero_bl),
+        },
+        req,
+      });
 
       await client.query('COMMIT');
 
@@ -978,7 +1056,9 @@ export class FactureService {
       for (const bl of delivered) {
         const locationId = bl.location_id ?? facture.location_id ?? principalId;
         const { rows: lignes } = await client.query(
-          `SELECT produit_id, COALESCE(NULLIF(quantite_livree, 0), quantite, 0) AS quantite
+          // Lot 03-A : une ligne livrée à 0 n'est pas sortie, elle ne rentre pas
+          // (`NULLIF(…, 0)` remettait en stock la quantité commandée).
+          `SELECT produit_id, COALESCE(quantite_livree, quantite, 0) AS quantite
            FROM document_lignes
            WHERE document_type = 'bl' AND document_id = $1 AND produit_id IS NOT NULL`,
           [bl.id]
@@ -1114,7 +1194,9 @@ export class FactureService {
       await client.query('BEGIN');
 
       const { rows: factureRows } = await client.query(
-        'SELECT numero_facture, statut, tiers_id, location_id FROM factures WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
+        `SELECT numero_facture, statut, tiers_id, location_id, total, montant_paye, remaining_due,
+                date_facture, remise_globale
+           FROM factures WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
         [id]
       );
       if (factureRows.length === 0) {
@@ -1171,17 +1253,40 @@ export class FactureService {
       // Recompute FIFO allocation for this client (deleted invoice releases its allocation)
       await ClientAllocationService.recomputeClientAllocations(clientId, { transaction: client });
 
-      await client.query('COMMIT');
+      // Lot 26-A2 (D5) : ce qu'était la facture (avant vide jusque-là), dans la transaction.
+      const f = factureRows[0];
+      const { rows: lignesAvant } = await client.query(
+        `SELECT dl.produit_id, p.reference, dl.quantite, dl.prix_unitaire::float AS prix_vendu,
+                GREATEST(dl.quantite * dl.prix_unitaire - dl.total_ligne, 0)::float AS remise,
+                dl.total_ligne::float AS total
+           FROM document_lignes dl LEFT JOIN produits p ON p.id = dl.produit_id
+          WHERE dl.document_type = 'facture' AND dl.document_id = $1
+          ORDER BY dl.id`,
+        [id]
+      );
+      await AuditService.trace(client, {
+        userId: userId ?? null,
+        action: 'delete',
+        table: 'factures',
+        recordId: id,
+        documentNumero: numero,
+        montant: Number(f.total),
+        magasinId: await magasinDeLocation(client, f.location_id ?? null),
+        avant: {
+          statut: f.statut,
+          tiers_id: f.tiers_id,
+          date_facture: f.date_facture,
+          total: Number(f.total),
+          montant_paye: Number(f.montant_paye),
+          reste_du: Number(f.remaining_due),
+          remise_globale: Number(f.remise_globale ?? 0),
+          lignes: lignesAvant,
+        },
+        apres: { stock_restaure: restaurerStock && !alreadyRestocked },
+        req,
+      });
 
-      if (userId) {
-        await logAudit({
-          utilisateur_id: userId,
-          action: 'delete',
-          table_name: 'factures',
-          record_id: id,
-          req,
-        });
-      }
+      await client.query('COMMIT');
 
       return true;
     } catch (error) {
@@ -1201,13 +1306,27 @@ export class FactureService {
       ['annulee']
     );
     const { rows: facturesMois } = await pool.query(
-      'SELECT COUNT(*) as count, COALESCE(SUM(total), 0) as montant FROM factures WHERE EXTRACT(MONTH FROM date_facture) = EXTRACT(MONTH FROM CURRENT_DATE) AND EXTRACT(YEAR FROM date_facture) = EXTRACT(YEAR FROM CURRENT_DATE) AND statut != $1 AND deleted_at IS NULL',
+      // Lot 23-A : mois en cours en plage (index utilisable), pas en EXTRACT.
+      `SELECT COUNT(*) as count, COALESCE(SUM(total), 0) as montant FROM factures
+        WHERE date_facture >= date_trunc('month', CURRENT_DATE)
+          AND date_facture < date_trunc('month', CURRENT_DATE) + INTERVAL '1 month'
+          AND statut != $1 AND deleted_at IS NULL`,
       ['annulee']
+    );
+    // Lot 05-D : le chiffre d'affaires est net des avoirs (`ventes_nettes`) ;
+    // `montant` reste le facturé (« … facturés » sous le nombre de factures).
+    const { rows: [chiffre] } = await pool.query(
+      `SELECT COALESCE(SUM(v.montant), 0) AS total,
+              COALESCE(SUM(v.montant) FILTER (
+                WHERE v.jour >= date_trunc('month', CURRENT_DATE)
+                  AND v.jour < date_trunc('month', CURRENT_DATE) + INTERVAL '1 month'), 0) AS mois
+         FROM ventes_nettes v`
     );
 
     return {
       total_factures: totalFactures[0],
       factures_mois: facturesMois[0],
+      chiffre_affaires: chiffre,
     };
   }
 
@@ -1215,15 +1334,16 @@ export class FactureService {
    * Get revenue trends
    */
   async getRevenueTrends(days: number = 30): Promise<any[]> {
+    // Lot 05-D : chiffre d'affaires net par jour, chaque avoir à son jour (un
+    // jour sans vente mais avec un avoir est négatif) ; `count` = factures.
     const { rows } = await pool.query(
       `SELECT
-        DATE(date_facture)::date as date,
-        COUNT(*) as count,
-        COALESCE(SUM(total), 0) as total
-       FROM factures
-       WHERE statut != 'annulee' AND deleted_at IS NULL
-         AND date_facture >= CURRENT_DATE - ($1 || ' days')::interval
-       GROUP BY DATE(date_facture)
+        v.jour as date,
+        COUNT(DISTINCT v.piece_id) FILTER (WHERE v.origine = 'facture') as count,
+        COALESCE(SUM(v.montant), 0) as total
+       FROM ventes_nettes v
+       WHERE v.jour >= CURRENT_DATE - ($1 || ' days')::interval
+       GROUP BY v.jour
        ORDER BY date ASC`,
       [days]
     );
@@ -1231,41 +1351,51 @@ export class FactureService {
   }
 
   /**
-   * Get top selling products
+   * Produits les plus vendus sur les `jours` derniers jours (aujourd'hui compris).
+   *
+   * Lot 23-A (fiche 23, D4) : le classement lisait toutes les lignes de
+   * facture depuis toujours, factures annulées et supprimées comprises, sans
+   * déduire les retours (écran Dell 51 « vendus » pour 50).
+   * Lot 05-D : il lit `ventes_nettes` comme le chiffre d'affaires — ventes
+   * de la période moins les articles rendus par un avoir de la période (un
+   * retour compte à son avoir) ; quantité et montant nets.
    */
-  async getTopProducts(limit: number = 5): Promise<any[]> {
+  async getTopProducts(limit: number = 5, jours: number = 30): Promise<any[]> {
     const { rows } = await pool.query(
-      `SELECT
-        p.id,
-        p.nom,
-        p.reference,
-        SUM(dl.quantite) as total_quantite,
-        SUM(dl.total_ligne) as total_ventes
-       FROM document_lignes dl
-       LEFT JOIN produits p ON dl.produit_id = p.id
-       WHERE dl.document_type = 'facture'
-       GROUP BY p.id, p.nom, p.reference
-       ORDER BY total_quantite DESC
-       LIMIT $1`,
-      [limit]
+      `SELECT p.id,
+              p.nom,
+              p.reference,
+              SUM(v.quantite) AS total_quantite,
+              SUM(v.montant) AS total_ventes
+         FROM ventes_nettes v
+         JOIN produits p ON p.id = v.produit_id
+        WHERE v.jour >= CURRENT_DATE - ($2::int - 1)
+        GROUP BY p.id, p.nom, p.reference
+       HAVING SUM(v.quantite) > 0
+        ORDER BY total_quantite DESC, total_ventes DESC, p.nom
+        LIMIT $1`,
+      [limit, jours]
     );
     return rows;
   }
 
   /**
-   * Get top clients by spending
+   * Meilleurs clients, toutes périodes. Lot 05-D : chiffre d'affaires net
+   * de leurs avoirs (`ventes_nettes`) ; un client dont tout a été rendu n'y
+   * figure plus.
    */
   async getTopClients(limit: number = 5): Promise<any[]> {
     const { rows } = await pool.query(
       `SELECT
+        t.id as tiers_id,
         t.raison_sociale as nom,
         t.prenom,
-        COUNT(f.id) as nombre_factures,
-        COALESCE(SUM(f.total), 0) as total_depenses
-       FROM factures f
-       LEFT JOIN tiers t ON f.tiers_id = t.id
-       WHERE f.statut != 'annulee' AND f.deleted_at IS NULL
+        COUNT(DISTINCT v.piece_id) FILTER (WHERE v.origine = 'facture') as nombre_factures,
+        SUM(v.montant) as total_depenses
+       FROM ventes_nettes v
+       JOIN tiers t ON t.id = v.tiers_id
        GROUP BY t.id, t.raison_sociale, t.prenom
+       HAVING SUM(v.montant) > 0
        ORDER BY total_depenses DESC
        LIMIT $1`,
       [limit]

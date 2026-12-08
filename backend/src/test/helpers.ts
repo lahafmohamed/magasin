@@ -34,7 +34,8 @@ export class TestDB {
       prenom: string;
       email: string;
       telephone: string;
-      credit_max: number;
+      /** Lot 06-A : NULL = sans limite (défaut des tests), 0 = pas de crédit. */
+      credit_max: number | null;
       solde_actuel: number;
       delai_paiement: string;
     }> = {}
@@ -50,7 +51,7 @@ export class TestDB {
         overrides.telephone || '00000000',
         'Test Address',
         null,
-        overrides.credit_max ?? 0,
+        overrides.credit_max === undefined ? null : overrides.credit_max,
         overrides.solde_actuel ?? 0,
         overrides.delai_paiement || 'immediat',
       ]
@@ -82,9 +83,12 @@ export class TestDB {
       ? `${overrides.reference}-${timestamp}-${randomSuffix}`
       : `TEST-REF-${timestamp}-${randomSuffix}`;
 
+    // Lot 10-A : produits.stock n'est plus écrit en direct (migration 122) —
+    // le produit naît à 0 et son stock est posé à l'emplacement principal ;
+    // trg_sync_produits_stock en tient le total.
     const { rows } = await pool.query(
-      `INSERT INTO produits (reference, nom, description, categorie, prix_achat, prix_vente, stock, stock_min)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `INSERT INTO produits (reference, nom, description, categorie, prix_achat, prix_vente, stock_min)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING id`,
       [
         reference,
@@ -93,10 +97,20 @@ export class TestDB {
         'Test Category',
         1000,
         overrides.prix_vente || 5000,
-        overrides.stock ?? 100,
         5,
       ]
     );
+    const stock = overrides.stock ?? 100;
+    if (stock > 0) {
+      const { rowCount } = await pool.query(
+        `INSERT INTO stock_par_location (produit_id, location_id, quantite, cmp)
+         SELECT $1, id, $2, 1000 FROM stock_locations
+         WHERE est_principal = true AND actif = true
+         ORDER BY id LIMIT 1`,
+        [rows[0].id, stock]
+      );
+      if (rowCount !== 1) throw new Error('createTestProduct : aucun emplacement principal actif');
+    }
     return rows[0].id;
   }
 

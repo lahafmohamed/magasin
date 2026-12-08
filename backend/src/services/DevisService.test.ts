@@ -5,12 +5,11 @@ import { costedStockIn } from './StockCostingService';
 import { TestDB } from '../test/helpers';
 
 /**
- * Confirmer un devis n'est pas un simple changement d'étiquette : cela crée
- * automatiquement le bon de livraison, et donc engage le crédit client. Le
- * service était à 16 % de couverture.
+ * Le service était à 16 % de couverture.
  *
- * Couvre : règle « produit vendable en magasin », totaux, création du BL à la
- * confirmation (et son idempotence), annulation en cascade, états terminaux.
+ * Couvre : règle « produit vendable en magasin », totaux, confirmation sans
+ * bon de livraison (lot 02-A : on livre par « Livrer »), annulation en
+ * cascade, états terminaux.
  */
 describe('DevisService (intégration)', () => {
   let magasinId: number;
@@ -32,8 +31,8 @@ describe('DevisService (intégration)', () => {
     depotId = locs[1].id;
 
     const { rows: [tiers] } = await pool.query(
-      `INSERT INTO tiers (code, raison_sociale, est_client, est_fournisseur)
-       VALUES ($1, $2, true, false) RETURNING id`,
+      `INSERT INTO tiers (code, raison_sociale, est_client, est_fournisseur, credit_max)
+       VALUES ($1, $2, true, false, NULL) RETURNING id`,
       [`TDVC-${suffix}`.slice(0, 20), `TEST DEVIS CLIENT ${suffix}`]
     );
     tiersId = tiers.id;
@@ -97,6 +96,18 @@ describe('DevisService (intégration)', () => {
     return devis.id;
   }
 
+  /** Lot 02-A : la confirmation ne crée plus de bon ; un bon de tout le devis, par le service. */
+  async function bonPour(devisId: number, produitId: number, quantite = 4) {
+    const bonLivraisonService = (await import('./BonLivraisonService')).default;
+    const bl = await bonLivraisonService.create({
+      tiers_id: tiersId,
+      devis_id: devisId,
+      lignes: [{ produit_id: produitId, quantite_commandee: quantite, quantite_livree: quantite, prix_unitaire: 1000 }],
+    });
+    createdBlIds.push(bl.id);
+    return bl;
+  }
+
   async function blFor(devisId: number) {
     const { rows } = await pool.query(
       'SELECT id, numero_bl, statut, total FROM bons_livraison WHERE devis_id = $1 ORDER BY id DESC',
@@ -147,26 +158,34 @@ describe('DevisService (intégration)', () => {
     expect(await blFor(devisId)).toHaveLength(0);
   });
 
-  it('crée le bon de livraison à l\'acceptation', async () => {
+  it('lot 02-A : la confirmation ne crée plus de bon — tout reste à livrer', async () => {
     const produitId = await product('magasin');
     const devisId = await makeDevis(produitId, 4);
 
     await devisService.updateStatut(devisId, 'accepte');
+    await devisService.updateStatut(devisId, 'accepte');
 
-    const bls = await blFor(devisId);
-    expect(bls).toHaveLength(1);
-    expect(bls[0].numero_bl).toMatch(/^BL-/);
-    expect(Number(bls[0].total)).toBe(4000);
+    expect(await blFor(devisId)).toHaveLength(0);
+    const detail = await devisService.getById(devisId);
+    expect(detail.livraison).toEqual({ etat: 'aucune', quantite: 4, sur_bons: 0, livre: 0, reste: 4 });
+    expect(detail.lignes[0]).toMatchObject({ deja_livre: 0, livre: 0, reste: 4 });
   });
 
-  it('n\'en crée pas un deuxième si on ré-accepte', async () => {
-    const produitId = await product('magasin');
-    const devisId = await makeDevis(produitId);
-
+  it('lot 02-A : l’état de livraison suit les bons (à livrer, partiel, complet)', async () => {
+    const produitId = await product('magasin', 10);
+    const devisId = await makeDevis(produitId, 4);
     await devisService.updateStatut(devisId, 'accepte');
-    await devisService.updateStatut(devisId, 'accepte');
+    const bonLivraisonService = (await import('./BonLivraisonService')).default;
 
-    expect(await blFor(devisId)).toHaveLength(1);
+    const premier = await bonPour(devisId, produitId, 3);
+    expect((await devisService.getById(devisId)).livraison).toEqual({ etat: 'a_livrer', quantite: 4, sur_bons: 3, livre: 0, reste: 1 });
+    await bonLivraisonService.updateStatut(premier.id, 'livre');
+    expect((await devisService.getById(devisId)).livraison).toEqual({ etat: 'partielle', quantite: 4, sur_bons: 3, livre: 3, reste: 1 });
+    const second = await bonPour(devisId, produitId, 1);
+    await bonLivraisonService.updateStatut(second.id, 'livre');
+    const detail = await devisService.getById(devisId);
+    expect(detail.livraison).toEqual({ etat: 'complete', quantite: 4, sur_bons: 4, livre: 4, reste: 0 });
+    expect(detail.lignes[0]).toMatchObject({ deja_livre: 4, livre: 4, reste: 0 });
   });
 
   it('la confirmation ne sort pas le stock — c\'est la livraison qui le fait', async () => {
@@ -187,6 +206,7 @@ describe('DevisService (intégration)', () => {
     const devisId = await makeDevis(produitId);
 
     await devisService.updateStatut(devisId, 'accepte');
+    await bonPour(devisId, produitId);
     expect((await blFor(devisId))[0].statut).not.toBe('annule');
 
     await devisService.updateStatut(devisId, 'annule');
@@ -197,6 +217,7 @@ describe('DevisService (intégration)', () => {
     const produitId = await product('magasin');
     const devisId = await makeDevis(produitId);
     await devisService.updateStatut(devisId, 'accepte');
+    await bonPour(devisId, produitId);
 
     const [bl] = await blFor(devisId);
     // Simule la facturation du BL sans passer par toute la chaîne.
@@ -215,6 +236,7 @@ describe('DevisService (intégration)', () => {
     const produitId = await product('magasin', 10);
     const devisId = await makeDevis(produitId, 4);
     await devisService.updateStatut(devisId, 'accepte');
+    await bonPour(devisId, produitId, 4);
     const [bl] = await blFor(devisId);
     const bonLivraisonService = (await import('./BonLivraisonService')).default;
     await bonLivraisonService.updateStatut(bl.id, 'livre');

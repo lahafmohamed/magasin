@@ -343,7 +343,7 @@ describe('Produits API (Integration)', () => {
       const res = await request(app)
         .patch(`/api/produits/${testProductId}/stock`)
         .set('Authorization', `Bearer ${authToken}`)
-        .send({ quantite: 20 });
+        .send({ motif_code: 'erreur', quantite: 20 });
 
       expect(res.status).toBe(200);
       expect(res.body.data.stock).toBe(70); // 50 + 20
@@ -353,7 +353,7 @@ describe('Produits API (Integration)', () => {
       const res = await request(app)
         .patch(`/api/produits/${testProductId}/stock`)
         .set('Authorization', `Bearer ${authToken}`)
-        .send({ quantite: -10 });
+        .send({ motif_code: 'erreur', quantite: -10 });
 
       expect(res.status).toBe(200);
       expect(res.body.data.stock).toBe(60); // 70 - 10
@@ -363,7 +363,7 @@ describe('Produits API (Integration)', () => {
       const res = await request(app)
         .patch('/api/produits/999999/stock')
         .set('Authorization', `Bearer ${authToken}`)
-        .send({ quantite: 10 });
+        .send({ motif_code: 'erreur', quantite: 10 });
 
       expect(res.status).toBe(404);
     });
@@ -484,7 +484,7 @@ describe('Produits API (Integration)', () => {
       const res = await request(app)
         .post(`/api/produits/${produitId}/mouvements`)
         .set('Authorization', `Bearer ${authToken}`)
-        .send({ type_mouvement: 'perte', quantite: -3, raison: 'Casse' });
+        .send({ motif_code: 'casse', type_mouvement: 'perte', quantite: -3, raison: 'Casse' });
 
       expect(res.status).toBe(201);
       expect(res.body.data).toMatchObject({
@@ -512,7 +512,7 @@ describe('Produits API (Integration)', () => {
       const res = await request(app)
         .post(`/api/produits/${produitId}/mouvements`)
         .set('Authorization', `Bearer ${authToken}`)
-        .send({ type_mouvement: 'ajustement', quantite: -50, location_id: principal.id, raison: 'Inventaire' });
+        .send({ motif_code: 'erreur', type_mouvement: 'ajustement', quantite: -50, location_id: principal.id, raison: 'Inventaire' });
 
       expect(res.status).toBe(422);
       expect(res.body).toMatchObject({
@@ -528,7 +528,7 @@ describe('Produits API (Integration)', () => {
       const res = await request(app)
         .post(`/api/produits/${produitId}/mouvements`)
         .set('Authorization', `Bearer ${authToken}`)
-        .send({ type_mouvement: 'ajustement', quantite: -1, location_id: depot.id, raison: 'Inventaire' });
+        .send({ motif_code: 'erreur', type_mouvement: 'ajustement', quantite: -1, location_id: depot.id, raison: 'Inventaire' });
 
       expect(res.status).toBe(422);
       expect(res.body.error).toBe(`Stock insuffisant pour « ${produitNom} » à ${depot.nom} : 0 en stock, retrait de 1 demandé.`);
@@ -539,7 +539,7 @@ describe('Produits API (Integration)', () => {
       const res = await request(app)
         .post(`/api/produits/${produitId}/mouvements`)
         .set('Authorization', `Bearer ${authToken}`)
-        .send({ type_mouvement: 'ajustement', quantite: 5, location_id: depot.id, raison: 'Inventaire' });
+        .send({ motif_code: 'erreur', type_mouvement: 'ajustement', quantite: 5, location_id: depot.id, raison: 'Inventaire' });
 
       expect(res.status).toBe(201);
       expect(res.body.data).toMatchObject({ location_id: depot.id, stock_avant: 0, stock: 5 });
@@ -553,7 +553,7 @@ describe('Produits API (Integration)', () => {
       const res = await request(app)
         .patch(`/api/produits/${produitId}/stock`)
         .set('Authorization', `Bearer ${authToken}`)
-        .send({ quantite: 2, raison: 'Recomptage' });
+        .send({ motif_code: 'erreur', quantite: 2, raison: 'Recomptage' });
 
       expect(res.status).toBe(200);
       expect(res.body.data).toMatchObject({ location_id: principal.id, stock_avant: 7, stock: 9 });
@@ -566,7 +566,7 @@ describe('Produits API (Integration)', () => {
       const res = await request(app)
         .patch(`/api/produits/${produitId}/stock`)
         .set('Authorization', `Bearer ${authToken}`)
-        .send({ quantite: -100 });
+        .send({ motif_code: 'erreur', quantite: -100 });
 
       expect(res.status).toBe(422);
       expect(res.body.code).toBe('STOCK_INSUFFISANT');

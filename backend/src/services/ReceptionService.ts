@@ -1,10 +1,12 @@
 import pool from '../db/connection';
 import { BaseService } from './BaseService';
-import { logAudit } from '../middleware/audit';
+import { AuditService } from './AuditService';
 import { logger } from '../utils/logger';
 import { checkPeriodIsOpen } from './PeriodService';
-import { costedStockIn } from './StockCostingService';
-import { businessError } from '../utils/errors';
+import { costedStockIn, declarerActeur } from './StockCostingService';
+import { businessError, businessStatusOf } from '../utils/errors';
+import { createHash } from 'crypto';
+import { STATUTS_RECEVABLES, StatutCommande, synchroniserStatutCommande } from './CommandeService';
 
 export interface ReceptionLigneInput {
   produit_id: number;
@@ -27,8 +29,26 @@ export interface CreateReceptionInput {
    * Defaults to true (a cost sent by admin/manager is kept as before).
    */
   trustCouts?: boolean;
+  /**
+   * Lot 17-A : clé créée à l'ouverture du formulaire, gardée après une erreur
+   * réseau. Même clé et même contenu : la réception existante est rendue.
+   */
+  cle_saisie?: string;
+  /**
+   * Lot 17-A : la plus récente réception de la commande que l'écran
+   * connaissait (`null` : aucune). Si une autre est arrivée depuis, 409.
+   */
+  derniere_reception_id?: number | null;
   req?: any;
 }
+
+/** Pourquoi une commande ne se réceptionne pas (lot 16-B), en français. */
+const REFUS_RECEPTION: Partial<Record<StatutCommande, string>> = {
+  brouillon: 'est un brouillon : envoyez-la au fournisseur avant de la réceptionner.',
+  recue: 'est entièrement reçue : il ne reste rien à réceptionner.',
+  soldee: 'est soldée : le reste ne viendra pas, elle ne se réceptionne plus.',
+  annulee: 'est annulée : elle ne se réceptionne pas.',
+};
 
 export interface ReceptionRecord {
   id: number;
@@ -38,6 +58,27 @@ export interface ReceptionRecord {
   receptionne_par: number | null;
   notes: string | null;
   created_at: string;
+}
+
+/**
+ * Empreinte du contenu d'une réception (lot 17-A) : même clé + même contenu =
+ * même geste. Le coût n'y entre que s'il est pris en compte (admin, gérant).
+ */
+function empreinteReception(input: CreateReceptionInput, locationId: number): string {
+  const trustCouts = input.trustCouts !== false;
+  const lignes = [...(input.lignes ?? [])]
+    .map((l) => [
+      Number(l.produit_id),
+      Number(l.quantite_recue),
+      trustCouts && l.cout_unitaire !== undefined && l.cout_unitaire !== null ? Number(l.cout_unitaire) : null,
+    ])
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  return createHash('sha256')
+    .update(JSON.stringify([
+      Number(input.commande_id), Number(locationId),
+      lignes, (input.notes || '').trim(),
+    ]))
+    .digest('hex');
 }
 
 export class ReceptionService extends BaseService<ReceptionRecord> {
@@ -135,27 +176,134 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
   }
 
   /**
-   * Create reception with stock update (transactional)
+   * Create reception with stock update (transactional).
+   *
+   * Lot 17-A — une réception n'entre qu'une fois :
+   * - la clé de saisie (`cle_saisie`) est verrouillée puis cherchée : un
+   *   renvoi (double clic, coupure, Chrome qui rejoue) rend la réception déjà
+   *   écrite, une clé réutilisée pour un autre contenu est refusée (409) ;
+   * - la commande est verrouillée (`FOR UPDATE`) AVANT toute lecture du reste
+   *   à recevoir : deux validations simultanées passent l'une après l'autre et
+   *   la seconde voit ce que la première a reçu ;
+   * - commande inexistante : 404 ; ni envoyée ni reçue en partie : 409 ;
+   *   rien de reçu : 422 ; une réception arrivée depuis que l'écran a lu la
+   *   commande (`derniere_reception_id`) : 409, l'écran relit le déjà reçu.
+   * Lot 17-B — le coût d'entrée ne dépend pas de qui reçoit : celui envoyé
+   * par l'admin ou le gérant, sinon le prix moyen pondéré du produit sur la
+   * commande ; un 0 est un vrai 0 (article offert), jamais « coût inconnu ».
+   * Lot 16-B — la commande passe « reçue en partie » ou « reçue ».
    */
-  async create(input: CreateReceptionInput): Promise<{ id: number; numero_reception: string }> {
+  async create(input: CreateReceptionInput): Promise<{ id: number; numero_reception: string; deja_enregistree?: boolean }> {
     const client = await pool.connect();
+    const cle = input.cle_saisie?.trim() || null;
+    let empreinte: string | null = null;
+    let enTransaction = false;
 
     try {
       await client.query('BEGIN');
+      enTransaction = true;
+
+      // L'emplacement effectif d'abord : la même saisie, avec ou sans
+      // l'emplacement principal écrit, est le même geste (empreinte).
+      const effectiveLocationId = input.location_id || await this.getPrincipalLocationId(client);
+      empreinte = cle ? empreinteReception(input, effectiveLocationId) : null;
+
+      // Lot 17-A : même clé = même réception. Verrou par clé dans la
+      // transaction : un renvoi arrivé pendant le premier envoi attend, puis
+      // le retrouve.
+      if (cle) {
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 17))', [`reception:${cle}`]);
+        const { rows: deja } = await client.query(
+          'SELECT id, numero_reception, empreinte_saisie FROM receptions WHERE cle_saisie = $1',
+          [cle]
+        );
+        if (deja[0]) {
+          await client.query('ROLLBACK');
+          enTransaction = false;
+          if (deja[0].empreinte_saisie && deja[0].empreinte_saisie !== empreinte) {
+            throw businessError(
+              409,
+              `La réception ${deja[0].numero_reception} est déjà enregistrée avec cette saisie, pour un autre contenu. Rouvrez le formulaire pour une nouvelle réception.`,
+              'RECEPTION_CLE_AUTRE_CONTENU'
+            );
+          }
+          return { id: deja[0].id, numero_reception: deja[0].numero_reception, deja_enregistree: true };
+        }
+      }
 
       await checkPeriodIsOpen(new Date(), client);
 
       const { commande_id, notes, receptionne_par, req } = input;
-      const effectiveLocationId = input.location_id || await this.getPrincipalLocationId(client);
+      await declarerActeur(client, receptionne_par);
+
+      // Lot 17-A : la commande d'abord, verrouillée.
+      const { rows: commandeRows } = await client.query(
+        'SELECT id, statut, numero_commande FROM commandes_fournisseur WHERE id = $1 FOR UPDATE',
+        [commande_id]
+      );
+      if (commandeRows.length === 0) {
+        throw businessError(404, 'Commande fournisseur introuvable', 'COMMANDE_INTROUVABLE');
+      }
+      const commande = commandeRows[0];
+      const statutCommande = commande.statut as StatutCommande;
+      if (!STATUTS_RECEVABLES.includes(statutCommande)) {
+        throw businessError(
+          409,
+          `La commande ${commande.numero_commande} ${REFUS_RECEPTION[statutCommande] ?? 'ne se réceptionne pas.'}`,
+          'COMMANDE_NON_RECEVABLE'
+        );
+      }
+
+      if (input.derniere_reception_id !== undefined) {
+        const { rows: derniere } = await client.query(
+          'SELECT MAX(id) AS id FROM receptions WHERE commande_id = $1',
+          [commande_id]
+        );
+        const enBase = derniere[0]?.id != null ? Number(derniere[0].id) : null;
+        const lue = input.derniere_reception_id != null ? Number(input.derniere_reception_id) : null;
+        if (enBase !== lue) {
+          throw businessError(
+            409,
+            `Une réception de la commande ${commande.numero_commande} a été enregistrée entre-temps : relisez le déjà reçu avant de valider.`,
+            'RECEPTION_MODIFIEE'
+          );
+        }
+      }
 
       if (!input.lignes || input.lignes.length === 0) {
         throw businessError(400, 'La réception doit contenir au moins un produit');
       }
+      if (!input.lignes.some((l) => Number(l.quantite_recue) > 0)) {
+        throw businessError(422, 'Rien n’est reçu : saisissez au moins une quantité.', 'RECEPTION_VIDE');
+      }
 
-      // Reception cost of each line: the cost sent by a role that sees prices,
-      // otherwise the order's unit price for that product (quantity-weighted
-      // when it is ordered on several lines). A depot user's screen no longer
-      // shows prices (E2): trusting its 0 would value the stock at nothing.
+      // L'emplacement de destination existe, est actif, et n'est pas le
+      // « Défectueux » d'une boutique (lot 05-C/2 : il ne garde que des
+      // articles rendus abîmés ; la marchandise d'un fournisseur se range en
+      // boutique ou au dépôt).
+      const { rows: locRows } = await client.query(
+        'SELECT id, nom, actif, location_type FROM stock_locations WHERE id = $1',
+        [effectiveLocationId]
+      );
+      const destination = locRows[0];
+      if (!destination) {
+        throw businessError(422, 'Emplacement de réception introuvable : choisissez une boutique ou un dépôt.', 'EMPLACEMENT_INTROUVABLE');
+      }
+      if (!destination.actif) {
+        throw businessError(422, `L’emplacement « ${destination.nom} » est désactivé : choisissez un emplacement actif.`, 'EMPLACEMENT_INACTIF');
+      }
+      if (destination.location_type === 'defectueux') {
+        throw businessError(
+          422,
+          `« ${destination.nom} » garde les articles rendus défectueux : la marchandise d’un fournisseur se range dans une boutique ou un dépôt.`,
+          'EMPLACEMENT_DEFECTUEUX'
+        );
+      }
+
+      // Lot 17-B : coût de chaque ligne — celui envoyé par un rôle qui voit
+      // les prix, sinon le prix moyen pondéré du produit sur la commande (0
+      // compris : un article offert entre à coût zéro). Le dépôt ne voit
+      // aucun prix (E2) : son coût envoyé est ignoré.
       const { rows: prixRows } = await client.query(
         `SELECT produit_id,
                 ROUND(SUM(quantite * prix_unitaire) / NULLIF(SUM(quantite), 0), 2) AS prix
@@ -163,30 +311,34 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
         [commande_id]
       );
       const prixCommande = new Map<number, number>(
-        prixRows.map((r: any) => [Number(r.produit_id), Number(r.prix) || 0])
+        prixRows.map((r: any) => [Number(r.produit_id), r.prix != null ? Number(r.prix) : 0])
       );
       const trustCouts = input.trustCouts !== false;
       const lignes = input.lignes.map((ligne) => ({
         ...ligne,
+        produit_id: Number(ligne.produit_id),
+        quantite_recue: Number(ligne.quantite_recue),
+        quantite_commandee: Number(ligne.quantite_commandee),
         cout_unitaire: trustCouts && ligne.cout_unitaire !== undefined && ligne.cout_unitaire !== null
           ? Number(ligne.cout_unitaire)
-          : prixCommande.get(Number(ligne.produit_id)) ?? Number(ligne.cout_unitaire ?? 0),
+          : prixCommande.get(Number(ligne.produit_id)) ?? 0,
       }));
 
       // --- 3-way match control: block over-receipt beyond what was ordered. ---
-      // Build ordered-per-product and already-received-per-product maps for this order.
+      // Read AFTER the order lock: a concurrent reception of the same order
+      // has committed by now and is counted.
       const { rows: orderedRows } = await client.query(
         'SELECT produit_id, SUM(quantite) AS qte FROM commande_lignes WHERE commande_id = $1 GROUP BY produit_id',
         [commande_id]
       );
-      const orderedMap = new Map<number, number>(orderedRows.map((r: any) => [r.produit_id, Number(r.qte)]));
+      const orderedMap = new Map<number, number>(orderedRows.map((r: any) => [Number(r.produit_id), Number(r.qte)]));
       const { rows: receivedRows } = await client.query(
         `SELECT rl.produit_id, SUM(rl.quantite_recue) AS qte
          FROM reception_lignes rl JOIN receptions r ON rl.reception_id = r.id
          WHERE r.commande_id = $1 GROUP BY rl.produit_id`,
         [commande_id]
       );
-      const receivedMap = new Map<number, number>(receivedRows.map((r: any) => [r.produit_id, Number(r.qte)]));
+      const receivedMap = new Map<number, number>(receivedRows.map((r: any) => [Number(r.produit_id), Number(r.qte)]));
       // Aggregate this reception's quantities per product (a product may repeat across lines).
       const incomingMap = new Map<number, number>();
       for (const ligne of lignes) {
@@ -203,7 +355,7 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
         const ordered = orderedMap.get(produitId) || 0;
         const already = receivedMap.get(produitId) || 0;
         const nom = nomByProduit.get(produitId) ?? `n° ${produitId}`;
-        if (ordered === 0 && incoming > 0) {
+        if (!orderedMap.has(produitId)) {
           throw businessError(422, `Le produit « ${nom} » ne figure pas dans cette commande.`, 'OVER_RECEIPT');
         }
         if (already + incoming > ordered) {
@@ -215,37 +367,16 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
           );
         }
       }
-      // The order is complete once every ordered product is fully received.
-      const commandeComplete = [...orderedMap].every(
-        ([produitId, ordered]) => (receivedMap.get(produitId) || 0) + (incomingMap.get(produitId) || 0) >= ordered
-      );
 
       // Generate reception number via sequence
       const { rows: seqRows } = await client.query("SELECT nextval('reception_numero_seq') as num");
       const numeroReception = `REC-${new Date().getFullYear()}-${String(seqRows[0].num).padStart(5, '0')}`;
 
-      // Insert reception
-      let receptionResult: any[] = [];
-      try {
-        await client.query('SAVEPOINT reception_insert');
-        const withLocation = await client.query(
-          'INSERT INTO receptions (numero_reception, commande_id, notes, receptionne_par, location_id) VALUES ($1, $2, $3, $4, $5) RETURNING id',
-          [numeroReception, commande_id, notes || null, receptionne_par || null, effectiveLocationId]
-        );
-        receptionResult = withLocation.rows;
-      } catch (error: any) {
-        if (error?.code !== '42703') {
-          throw error;
-        }
-
-        await client.query('ROLLBACK TO SAVEPOINT reception_insert');
-        const legacy = await client.query(
-          'INSERT INTO receptions (numero_reception, commande_id, notes, receptionne_par) VALUES ($1, $2, $3, $4) RETURNING id',
-          [numeroReception, commande_id, notes || null, receptionne_par || null]
-        );
-        receptionResult = legacy.rows;
-      }
-
+      const { rows: receptionResult } = await client.query(
+        `INSERT INTO receptions (numero_reception, commande_id, notes, receptionne_par, location_id, cle_saisie, empreinte_saisie)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+        [numeroReception, commande_id, notes || null, receptionne_par || null, effectiveLocationId, cle, empreinte]
+      );
       const receptionId = receptionResult[0].id;
 
       // Insert line items in one statement; the costed stock-in stays a
@@ -292,23 +423,20 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
       const prixAchatByProduit = new Map<number, number>();
       for (const ligne of lignes) {
         // Single costed stock-in recomputes the weighted-average CMP from the
-        // pre-inflow row. (The previous split upsert-then-recompute read
-        // quantite AFTER the increment, double-counting the received qty.)
+        // pre-inflow row. Lot 17-B : le coût est toujours connu ici (0 compris).
         if (ligne.quantite_recue > 0) {
           const stockIn = await costedStockIn(client, {
             produitId: ligne.produit_id,
             locationId: effectiveLocationId,
             quantite: ligne.quantite_recue,
-            unitCost: ligne.cout_unitaire > 0 ? ligne.cout_unitaire : null,
+            unitCost: ligne.cout_unitaire,
           });
           mvtProduits.push(ligne.produit_id);
           mvtQtes.push(ligne.quantite_recue);
           mvtAvant.push(stockIn.stockAvant);
           mvtApres.push(stockIn.stockApres);
-          if (ligne.cout_unitaire > 0) {
-            // last same-product line wins — identical to the sequential loop
-            prixAchatByProduit.set(ligne.produit_id, stockIn.cmpApres);
-          }
+          // last same-product line wins — identical to the sequential loop
+          prixAchatByProduit.set(ligne.produit_id, stockIn.cmpApres);
         }
       }
 
@@ -332,29 +460,20 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
         );
       }
 
-      // Delivered only when nothing is left to receive. A partial reception
-      // used to close the order too, so it left the pending list and the rest
-      // of the delivery could never be received from the UI (U-20).
-      if (commandeComplete) {
-        await client.query(
-          `UPDATE commandes_fournisseur
-           SET statut = 'livree', date_livraison_reelle = CURRENT_DATE
-           WHERE id = $1 AND statut != 'annulee'`,
-          [commande_id]
-        );
-      }
+      // Lot 16-B : « reçue » quand rien ne reste, « reçue en partie » sinon.
+      await synchroniserStatutCommande(client, commande_id);
 
       await client.query('COMMIT');
 
       // Audit log
       if (receptionne_par) {
-        await logAudit({
-          utilisateur_id: receptionne_par,
+        await AuditService.noter({
+          userId: receptionne_par,
           action: 'create',
-          table_name: 'receptions',
-          record_id: receptionId,
+          table: 'receptions',
+          recordId: receptionId,
           req,
-          new_values: { numero_reception: numeroReception, commande_id },
+          apres: { numero_reception: numeroReception, commande_id },
         });
       }
 
@@ -362,8 +481,26 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
 
       return { id: receptionId, numero_reception: numeroReception };
     } catch (error) {
-      await client.query('ROLLBACK');
-      logger.error({ err: error }, 'Error creating reception');
+      if (enTransaction) await client.query('ROLLBACK');
+      // Filet : l'index unique a refusé une clé déjà écrite (le verrou par
+      // clé rend ce cas improbable) — même contenu : la réception existante.
+      if (cle && (error as any)?.code === '23505' && String((error as any)?.constraint || '').includes('cle_saisie')) {
+        const { rows } = await pool.query(
+          'SELECT id, numero_reception, empreinte_saisie FROM receptions WHERE cle_saisie = $1',
+          [cle]
+        );
+        if (rows[0] && (!rows[0].empreinte_saisie || rows[0].empreinte_saisie === empreinte)) {
+          return { id: rows[0].id, numero_reception: rows[0].numero_reception, deja_enregistree: true };
+        }
+        if (rows[0]) {
+          throw businessError(
+            409,
+            `La réception ${rows[0].numero_reception} est déjà enregistrée avec cette saisie, pour un autre contenu. Rouvrez le formulaire pour une nouvelle réception.`,
+            'RECEPTION_CLE_AUTRE_CONTENU'
+          );
+        }
+      }
+      if (!businessStatusOf(error)) logger.error({ err: error }, 'Error creating reception');
       throw error;
     } finally {
       client.release();
@@ -374,13 +511,15 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
    * Get pending orders (available for reception)
    */
   async getPendingOrders(): Promise<any[]> {
+    // Lot 16-B : à recevoir = envoyée ou reçue en partie.
     const { rows } = await pool.query(
       `SELECT c.*, t.raison_sociale as fournisseur_nom,
         (SELECT COUNT(*) FROM receptions r WHERE r.commande_id = c.id) as receptions_count
        FROM commandes_fournisseur c
        LEFT JOIN tiers t ON c.tiers_id = t.id
-       WHERE c.statut IN ('validee', 'expediee') AND c.deleted_at IS NULL
-       ORDER BY c.date_commande ASC`
+       WHERE c.statut = ANY($1::text[]) AND c.deleted_at IS NULL
+       ORDER BY c.date_commande ASC`,
+      [STATUTS_RECEVABLES]
     );
     return rows;
   }
@@ -388,9 +527,12 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
   /**
    * Get order details for reception creation
    */
-  async getOrderDetails(commandeId: number): Promise<any | null> {
+  async getOrderDetails(commandeId: number, locationId?: number | null): Promise<any | null> {
+    // Lot 17-A : `derniere_reception_id` — l'écran le renvoie à la validation ;
+    // une réception arrivée entre-temps est refusée (409) au lieu de doubler.
     const { rows: commandeRows } = await pool.query(
-      `SELECT c.*, t.raison_sociale as fournisseur_nom, t.id as fournisseur_id
+      `SELECT c.*, t.raison_sociale as fournisseur_nom, t.id as fournisseur_id,
+              (SELECT MAX(r.id) FROM receptions r WHERE r.commande_id = c.id) AS derniere_reception_id
        FROM commandes_fournisseur c
        LEFT JOIN tiers t ON c.tiers_id = t.id
        WHERE c.id = $1`,
@@ -398,6 +540,23 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
     );
 
     if (commandeRows.length === 0) return null;
+
+    // Lot 17-B : stock et coût moyen de l'emplacement de destination (choisi,
+    // sinon le principal), pour l'aperçu « coût moyen avant → après ».
+    let destination: number | null = null;
+    if (locationId) {
+      const { rows } = await pool.query(
+        `SELECT id FROM stock_locations WHERE id = $1 AND actif = true AND location_type <> 'defectueux'`,
+        [locationId]
+      );
+      destination = rows[0]?.id ?? null;
+    }
+    if (!destination) {
+      const { rows } = await pool.query(
+        'SELECT id FROM stock_locations WHERE est_principal = true AND actif = true ORDER BY id LIMIT 1'
+      );
+      destination = rows[0]?.id ?? null;
+    }
 
     // Already-received quantities are recorded per product (reception_lignes
     // carry no commande_ligne id), so a product ordered on two lines gets its
@@ -416,17 +575,21 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
                 - COALESCE(SUM(cl.quantite) OVER (
                     PARTITION BY cl.produit_id ORDER BY cl.id
                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)
-              ))::int AS quantite_deja_recue
+              ))::int AS quantite_deja_recue,
+              COALESCE(spl.quantite, 0)::int AS stock_emplacement,
+              COALESCE(spl.cmp, 0) AS cmp_emplacement
        FROM commande_lignes cl
        LEFT JOIN produits p ON cl.produit_id = p.id
        LEFT JOIN recu ON recu.produit_id = cl.produit_id
+       LEFT JOIN stock_par_location spl ON spl.produit_id = cl.produit_id AND spl.location_id = $2
        WHERE cl.commande_id = $1
        ORDER BY cl.id`,
-      [commandeId]
+      [commandeId, destination]
     );
 
     return {
       ...commandeRows[0],
+      destination_location_id: destination,
       lignes: lignesRows.map((l: any) => ({
         ...l,
         quantite_restante: Math.max(0, Number(l.quantite) - Number(l.quantite_deja_recue)),
@@ -458,11 +621,28 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
 
     try {
       await client.query('BEGIN');
+      await declarerActeur(client, userId);
 
-      const { rows: receptionRows } = await client.query('SELECT * FROM receptions WHERE id = $1', [id]);
+      // La réception verrouillée : deux suppressions simultanées passent
+      // l'une après l'autre, la seconde ne la trouve plus (404).
+      const { rows: receptionRows } = await client.query('SELECT * FROM receptions WHERE id = $1 FOR UPDATE', [id]);
       if (receptionRows.length === 0) {
         await client.query('ROLLBACK');
         return false;
+      }
+      // Lot 16-B : une commande soldée ou annulée est close ; ses réceptions
+      // restent (sinon « soldée » sans rien de reçu).
+      const { rows: cmdRows } = await client.query(
+        'SELECT id, statut, numero_commande FROM commandes_fournisseur WHERE id = $1 FOR UPDATE',
+        [receptionRows[0].commande_id]
+      );
+      const cmd = cmdRows[0];
+      if (cmd && (cmd.statut === 'soldee' || cmd.statut === 'annulee')) {
+        throw businessError(
+          409,
+          `La commande ${cmd.numero_commande} est ${cmd.statut === 'soldee' ? 'soldée' : 'annulée'} : ses réceptions ne se suppriment plus.`,
+          'COMMANDE_CLOTUREE'
+        );
       }
 
       // Reverse stock changes
@@ -475,6 +655,14 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
       const { rows: lignesRows } = await client.query(
         'SELECT produit_id, quantite_recue FROM reception_lignes WHERE reception_id = $1',
         [id]
+      );
+      // Même ordre de verrous que la réception (produit_id croissant).
+      await client.query(
+        `SELECT produit_id FROM stock_par_location
+         WHERE location_id = $2 AND produit_id = ANY($1::int[])
+         ORDER BY produit_id
+         FOR UPDATE`,
+        [[...new Set(lignesRows.map((l: any) => Number(l.produit_id)))], effectiveLocationId]
       );
 
       for (const ligne of lignesRows) {
@@ -513,22 +701,18 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
       await client.query('DELETE FROM reception_lignes WHERE reception_id = $1', [id]);
       await client.query('DELETE FROM receptions WHERE id = $1', [id]);
 
-      // Revert order status
-      await client.query(
-        `UPDATE commandes_fournisseur 
-         SET statut = 'expediee', date_livraison_reelle = NULL 
-         WHERE id = $1`,
-        [receptionRows[0].commande_id]
-      );
+      // Lot 16-B : le statut suit ce qui reste reçu ; une commande soldée ou
+      // annulée n'est jamais rouverte.
+      await synchroniserStatutCommande(client, receptionRows[0].commande_id);
 
       await client.query('COMMIT');
 
       if (userId) {
-        await logAudit({
-          utilisateur_id: userId,
+        await AuditService.noter({
+          userId: userId,
           action: 'delete',
-          table_name: 'receptions',
-          record_id: id,
+          table: 'receptions',
+          recordId: id,
           req,
         });
       }

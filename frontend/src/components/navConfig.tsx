@@ -115,7 +115,6 @@ const NAV_GROUPS: Record<NavGroupId, { label: string; entries: readonly NavEntry
     label: 'Gestion',
     entries: [
       { path: '/tresorerie' },
-      { path: '/general-ledger' },
       { path: '/reporting' },
       { path: '/stock-valuation' },
     ],
@@ -124,7 +123,6 @@ const NAV_GROUPS: Record<NavGroupId, { label: string; entries: readonly NavEntry
     label: 'Administration',
     entries: [
       { path: '/admin/users' },
-      { path: '/affectations-locations' },
       { path: '/settings' },
       { path: '/admin/parametres-finance' },
       { path: '/admin/audit' },

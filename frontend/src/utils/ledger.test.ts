@@ -33,6 +33,13 @@ describe('tiersMovementLabel', () => {
     expect(tiersMovementLabel('acompte_client')).toBe('Acompte reçu');
   });
 
+  it('names the movements of lot 04-A: imputation (a mention) and refunds', () => {
+    expect(tiersMovementLabel('application_client')).toBe('Imputation');
+    expect(tiersMovementLabel('remboursement_acompte')).toBe('Acompte remboursé');
+    expect(tiersMovementLabel('remboursement_avoir')).toBe('Avoir remboursé');
+    expect(tiersMovementHref({ type: 'application_client', document_id: 10 })).toBeNull();
+  });
+
   it('never shows a raw code for an unknown type', () => {
     expect(tiersMovementLabel('ajustement_manuel')).toBe('Ajustement manuel');
     expect(tiersMovementLabel(undefined)).toBe('Mouvement');

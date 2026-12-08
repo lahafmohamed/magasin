@@ -91,6 +91,12 @@ type FormErrors = Partial<Record<'montant' | 'categorie_id' | 'description', str
 /** État de la caisse du magasin : `unknown` si la requête a échoué (jamais « fermée » par défaut). */
 type CaisseState = 'loading' | 'open' | 'closed' | 'unknown';
 
+/** Clé d'une saisie de dépense (lot 09-A) : une par formulaire ouvert. */
+function nouvelleCleSaisie(): string {
+  const c = globalThis.crypto as Crypto | undefined;
+  return c?.randomUUID ? `dep-${c.randomUUID()}` : `dep-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 function MethodTag({ method }: { method: string }) {
   return <Tag hue={paymentMethodHue(method)}>{formatPaymentMethod(method)}</Tag>;
 }
@@ -137,6 +143,9 @@ export default function DepensesV2() {
   const [formData, setFormData] = useState(emptyForm);
   const [formErrors, setFormErrors] = useState<FormErrors>({});
   const montantRef = useRef<HTMLInputElement>(null);
+  // Lot 09-A : une clé par formulaire ouvert. Un double clic ou un nouvel essai
+  // après une coupure renvoie la même clé : la dépense ne sort qu'une fois.
+  const cleSaisie = useRef(nouvelleCleSaisie());
   const descriptionRef = useRef<HTMLInputElement>(null);
 
   // ===== Chargements =====
@@ -238,6 +247,7 @@ export default function DepensesV2() {
   const openCreate = () => {
     setFormData(emptyForm());
     setFormErrors({});
+    cleSaisie.current = nouvelleCleSaisie();
     setOpenDialog(true);
   };
 
@@ -248,6 +258,7 @@ export default function DepensesV2() {
     if (!wantsNew) return;
     setFormData(emptyForm());
     setFormErrors({});
+    cleSaisie.current = nouvelleCleSaisie();
     setOpenDialog(true);
     patchParams({ nouvelle: null });
   }, [wantsNew, patchParams]);
@@ -288,6 +299,7 @@ export default function DepensesV2() {
         description: formData.description.trim(),
         beneficiaire_libre: formData.beneficiaire_libre.trim() || undefined,
         date_depense: formData.date_depense,
+        cle_saisie: cleSaisie.current,
       });
       toast.success(`Dépense de ${formatCurrency(montant)} enregistrée`);
       setOpenDialog(false);
@@ -720,10 +732,12 @@ export default function DepensesV2() {
                     Date
                     <RequiredMark />
                   </Label>
+                  {/* Lot 21-A (09-D) : une dépense se saisit le jour où l'argent sort, jamais dans le futur. */}
                   <DatePicker
                     id="dep-date"
                     value={formData.date_depense}
                     onChange={(date_depense) => setFormData((f) => ({ ...f, date_depense }))}
+                    max={todayLocal()}
                     required
                     className="mt-1 w-full"
                   />

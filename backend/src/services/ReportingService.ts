@@ -20,6 +20,95 @@ export interface ReceivablesAgingResult {
   totalPages: number;
 }
 
+/** Mois en cours en plage (index utilisable), jamais en `EXTRACT`. */
+const MOIS_EN_COURS = (col: string) =>
+  `${col} >= date_trunc('month', CURRENT_DATE) AND ${col} < date_trunc('month', CURRENT_DATE) + INTERVAL '1 month'`;
+
+/**
+ * Lot 05-D : chiffre d'affaires et marge se lisent dans la vue
+ * `ventes_nettes` (migration 138) — lignes de facture moins lignes d'avoir,
+ * chaque avoir daté de son jour, une ligne d'en-tête par pièce pour l'écart
+ * total − Σ lignes. `jour` est une date : jours entiers, bornes comprises
+ * (lot 23-A : `BETWEEN` sur `date_facture`, une date-heure, oubliait toute la
+ * journée de fin).
+ */
+const PERIODE_VENTES = 'v.jour >= $1::date AND v.jour <= $2::date';
+/** Factures comptées (un avoir n'est pas une vente de plus). */
+const NOMBRE_FACTURES = `COUNT(DISTINCT v.piece_id) FILTER (WHERE v.origine = 'facture')`;
+/** Taux de marge ; sans objet (NULL) quand le chiffre d'affaires net est nul ou négatif. */
+const TAUX_MARGE = `CASE WHEN SUM(v.montant) > 0 THEN ROUND(SUM(v.montant - v.cout) / SUM(v.montant) * 100, 2) END`;
+/**
+ * Catégorie d'une ligne de vente : celle du produit. Un avoir sans article
+ * (geste commercial) et l'écart d'en-tête (remise sur le total d'une facture
+ * d'avant le lot 03-B) ont la leur : Σ catégories = chiffre d'affaires.
+ */
+const CATEGORIE_VENTE = `CASE WHEN v.ligne_id IS NULL THEN 'Remises sur le total'
+              WHEN v.produit_id IS NULL AND v.origine = 'avoir' THEN 'Avoirs sans article'
+              ELSE COALESCE(p.categorie, 'Sans catégorie') END`;
+
+/**
+ * Lots 15-D et 12-F : la démarque — ce qui sort du stock ou y entre sans vente
+ * ni achat : une perte (casse, vol, périmé, consommation, don, manquant d'un
+ * transfert), une correction motivée (erreur, article retrouvé) et un écart
+ * d'inventaire (motif `inventaire`). Seule définition, lue par le compte de
+ * résultat (« Pertes et écarts », « Marge après pertes ») et par le rapport
+ * « Pertes et écarts ». Un ajustement sans motif n'en est pas : stock initial
+ * d'un produit, annulation d'un retour approuvé, et les corrections d'avant le
+ * lot 12-D/1 (qui n'avaient pas de motif). Valeur : celle du mouvement, figée à
+ * son écriture (lot 15-C, signée : négative pour une sortie) ; un mouvement
+ * d'avant 15-C n'en a pas (compté à part, `sans_valeur`).
+ */
+export const DEMARQUE_SQL = `(m.type_mouvement = 'perte' OR (m.type_mouvement = 'ajustement' AND m.motif_code IS NOT NULL))`;
+/** Jours entiers, bornes comprises : `date_mouvement` est une date-heure (le piège du lot 23-A). */
+const PERIODE_MOUVEMENT = `m.date_mouvement >= $1::date AND m.date_mouvement < $2::date + 1`;
+
+/** Manquants (sorties, négatifs), surplus (entrées) et net d'un groupe de mouvements. */
+export interface Demarque {
+  mouvements: number;
+  manquants: number;
+  surplus: number;
+  net: number;
+}
+
+export interface PertesRapport {
+  totaux: Demarque & { quantite_manquante: number; quantite_surplus: number; sans_valeur: number };
+  par_motif: Array<Demarque & { motif: string }>;
+  par_emplacement: Array<Demarque & { location_id: number | null; emplacement: string }>;
+  par_mois: Array<{ mois: string; manquants: number; surplus: number; net: number }>;
+  par_produit: Array<
+    Demarque & { produit_id: number; produit: string; reference: string | null; quantite_manquante: number; quantite_surplus: number }
+  >;
+  par_auteur: Array<Demarque & { utilisateur_id: number | null; auteur: string }>;
+  plus_grosse_perte: { produit: string; emplacement: string; manquants: number } | null;
+  lignes: Array<{
+    id: number;
+    date: string;
+    produit_id: number;
+    produit: string;
+    reference: string | null;
+    location_id: number | null;
+    emplacement: string | null;
+    type: string;
+    motif: string;
+    quantite: number;
+    cout_unitaire: number | null;
+    valeur: number | null;
+    piece: string | null;
+    raison: string | null;
+    auteur: string | null;
+    compteurs: string | null;
+  }>;
+}
+
+const nombreOuNul = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
+const demarque = <T extends Record<string, unknown>>(row: T) => ({
+  ...row,
+  mouvements: Number(row.mouvements),
+  manquants: Number(row.manquants),
+  surplus: Number(row.surplus),
+  net: Number(row.net),
+});
+
 export class ReportingService {
   /**
    * Profit & Loss summary for a date range
@@ -27,40 +116,162 @@ export class ReportingService {
   async getPnL(dateDebut: string, dateFin: string): Promise<any> {
     const { rows } = await pool.query(
       `SELECT
-        -- Revenue (line-level so the 1-to-many invoice/line join does not multiply invoice totals)
-        COALESCE(SUM(dl.total_ligne) FILTER (WHERE f.statut != 'annulee'), 0) as chiffre_affaires,
-
-        -- Cost of goods sold (based on historical purchase price * quantity sold)
-        COALESCE(SUM(dl.quantite * dl.prix_achat_unitaire) FILTER (WHERE f.statut != 'annulee'), 0) as cout_ventes,
-
-        -- Gross margin
-        COALESCE(SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) FILTER (WHERE f.statut != 'annulee'), 0) as marge_brute,
-
-        -- Gross margin percentage
-        CASE
-          WHEN COALESCE(SUM(dl.total_ligne) FILTER (WHERE f.statut != 'annulee'), 0) = 0 THEN 0
-          ELSE ROUND(
-            (COALESCE(SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) FILTER (WHERE f.statut != 'annulee'), 0) /
-             COALESCE(SUM(dl.total_ligne) FILTER (WHERE f.statut != 'annulee'), 0)) * 100, 2
-          )
-        END as marge_pourcentage,
-
-        -- Number of invoices
-        COUNT(DISTINCT f.id) FILTER (WHERE f.statut != 'annulee') as nombre_factures,
-
-        -- Number of products sold
-        COALESCE(SUM(dl.quantite) FILTER (WHERE f.statut != 'annulee'), 0) as produits_vendus
-       FROM factures f
-       LEFT JOIN document_lignes dl ON dl.document_type = 'facture' AND f.id = dl.document_id
-       WHERE f.date_facture BETWEEN $1 AND $2
-         AND f.deleted_at IS NULL`,
+        COALESCE(SUM(v.montant), 0) AS chiffre_affaires,
+        COALESCE(SUM(v.cout), 0) AS cout_ventes,
+        COALESCE(SUM(v.montant - v.cout), 0) AS marge_brute,
+        ${TAUX_MARGE} AS marge_pourcentage,
+        ${NOMBRE_FACTURES} AS nombre_factures,
+        COALESCE(SUM(v.quantite), 0) AS produits_vendus,
+        -- Ce qui fait le net : ventes de la période, avoirs de la période.
+        COALESCE(SUM(v.montant) FILTER (WHERE v.origine = 'facture'), 0) AS ventes,
+        -COALESCE(SUM(v.montant) FILTER (WHERE v.origine = 'avoir'), 0) AS avoirs,
+        COUNT(DISTINCT v.piece_id) FILTER (WHERE v.origine = 'avoir') AS nombre_avoirs,
+        -- Lot 15-D : la démarque de la période (négative quand on a perdu) et
+        -- la marge qui reste après elle. La marge brute ne bouge pas.
+        d.pertes_ecarts,
+        COALESCE(SUM(v.montant - v.cout), 0) + d.pertes_ecarts AS marge_apres_pertes
+       FROM (SELECT COALESCE(SUM(m.valeur), 0) AS pertes_ecarts
+               FROM mouvements_stock m
+              WHERE ${DEMARQUE_SQL} AND ${PERIODE_MOUVEMENT}) d
+       LEFT JOIN ventes_nettes v ON ${PERIODE_VENTES}
+       GROUP BY d.pertes_ecarts`,
       [dateDebut, dateFin]
     );
     return rows[0];
   }
 
   /**
-   * Receivables aging report (who owes what)
+   * Lots 15-D et 12-F : « Pertes et écarts » d'une période (un emplacement ou
+   * tous) — manquants et surplus séparés, par motif, emplacement, mois,
+   * produit et auteur du mouvement, la plus grosse perte (produit à un
+   * emplacement), puis chaque mouvement (export), avec qui a compté la ligne
+   * quand il vient d'un inventaire. Valeur au coût figé du mouvement (15-C).
+   */
+  async getPertes(dateDebut: string, dateFin: string, locationId: number | null): Promise<PertesRapport> {
+    const base = `
+      WITH d AS (
+        SELECT m.id, m.date_mouvement, m.produit_id, m.location_id, m.type_mouvement, m.motif_code,
+               m.quantite, m.cout_unitaire, m.valeur, m.reference_liee, m.raison, m.utilisateur_id,
+               CASE WHEN m.quantite < 0 THEN m.valeur END AS v_manquant,
+               CASE WHEN m.quantite > 0 THEN m.valeur END AS v_surplus
+          FROM mouvements_stock m
+         WHERE ${DEMARQUE_SQL} AND ${PERIODE_MOUVEMENT}
+           AND ($3::int IS NULL OR m.location_id = $3::int)
+      )`;
+    const agregats = `
+      COUNT(*)::int AS mouvements,
+      COALESCE(SUM(d.v_manquant), 0) AS manquants,
+      COALESCE(SUM(d.v_surplus), 0) AS surplus,
+      COALESCE(SUM(d.valeur), 0) AS net`;
+    const quantites = `
+      COALESCE(SUM(-d.quantite) FILTER (WHERE d.quantite < 0), 0)::int AS quantite_manquante,
+      COALESCE(SUM(d.quantite) FILTER (WHERE d.quantite > 0), 0)::int AS quantite_surplus`;
+    const params = [dateDebut, dateFin, locationId];
+
+    const [totaux, parMotif, parEmplacement, parMois, parProduit, parAuteur, plusGrosse, lignes] = await Promise.all([
+      pool.query(
+        `${base} SELECT ${agregats}, ${quantites}, COUNT(*) FILTER (WHERE d.valeur IS NULL)::int AS sans_valeur FROM d`,
+        params
+      ),
+      pool.query(
+        `${base} SELECT COALESCE(d.motif_code, 'sans_motif') AS motif, ${agregats}
+           FROM d GROUP BY 1 ORDER BY net, motif`,
+        params
+      ),
+      pool.query(
+        `${base} SELECT d.location_id, COALESCE(sl.nom, 'Emplacement inconnu') AS emplacement, ${agregats}
+           FROM d LEFT JOIN stock_locations sl ON sl.id = d.location_id
+          GROUP BY d.location_id, sl.nom ORDER BY net, emplacement`,
+        params
+      ),
+      pool.query(
+        `${base} SELECT to_char(date_trunc('month', d.date_mouvement), 'YYYY-MM') AS mois, ${agregats}
+           FROM d GROUP BY 1 ORDER BY 1`,
+        params
+      ),
+      pool.query(
+        `${base} SELECT d.produit_id, p.nom AS produit, p.reference, ${quantites}, ${agregats}
+           FROM d JOIN produits p ON p.id = d.produit_id
+          GROUP BY d.produit_id, p.nom, p.reference ORDER BY net, produit`,
+        params
+      ),
+      pool.query(
+        `${base} SELECT d.utilisateur_id, COALESCE(u.nom_complet, u.username, 'Non renseigné') AS auteur, ${agregats}
+           FROM d LEFT JOIN utilisateurs u ON u.id = d.utilisateur_id
+          GROUP BY d.utilisateur_id, u.nom_complet, u.username ORDER BY net, auteur`,
+        params
+      ),
+      pool.query(
+        `${base} SELECT p.nom AS produit, COALESCE(sl.nom, 'Emplacement inconnu') AS emplacement, SUM(d.v_manquant) AS manquants
+           FROM d JOIN produits p ON p.id = d.produit_id
+           LEFT JOIN stock_locations sl ON sl.id = d.location_id
+          WHERE d.v_manquant < 0
+          GROUP BY d.produit_id, p.nom, d.location_id, sl.nom
+          ORDER BY manquants, produit LIMIT 1`,
+        params
+      ),
+      pool.query(
+        `${base} SELECT d.id, d.date_mouvement AS date, d.produit_id, p.nom AS produit, p.reference,
+                d.location_id, sl.nom AS emplacement, d.type_mouvement AS type,
+                COALESCE(d.motif_code, 'sans_motif') AS motif, d.quantite, d.cout_unitaire, d.valeur,
+                d.reference_liee AS piece, d.raison, COALESCE(u.nom_complet, u.username) AS auteur,
+                (SELECT string_agg(DISTINCT COALESCE(cu.nom_complet, cu.username, 'Compte supprimé'), ', ')
+                   FROM inventaire_lignes il
+                   JOIN inventaire_comptages c ON c.ligne_id = il.id
+                   LEFT JOIN utilisateurs cu ON cu.id = c.utilisateur_id
+                  WHERE il.mouvement_id = d.id) AS compteurs
+           FROM d
+           JOIN produits p ON p.id = d.produit_id
+           LEFT JOIN stock_locations sl ON sl.id = d.location_id
+           LEFT JOIN utilisateurs u ON u.id = d.utilisateur_id
+          ORDER BY d.date_mouvement DESC, d.id DESC`,
+        params
+      ),
+    ]);
+
+    const t = totaux.rows[0];
+    const grosse = plusGrosse.rows[0];
+    return {
+      totaux: {
+        ...demarque(t),
+        quantite_manquante: Number(t.quantite_manquante),
+        quantite_surplus: Number(t.quantite_surplus),
+        sans_valeur: Number(t.sans_valeur),
+      },
+      par_motif: parMotif.rows.map(demarque),
+      par_emplacement: parEmplacement.rows.map(demarque),
+      par_mois: parMois.rows.map((r) => ({
+        mois: r.mois,
+        manquants: Number(r.manquants),
+        surplus: Number(r.surplus),
+        net: Number(r.net),
+      })),
+      par_produit: parProduit.rows.map((r) => ({
+        ...demarque(r),
+        quantite_manquante: Number(r.quantite_manquante),
+        quantite_surplus: Number(r.quantite_surplus),
+      })),
+      par_auteur: parAuteur.rows.map(demarque),
+      plus_grosse_perte: grosse ? { produit: grosse.produit, emplacement: grosse.emplacement, manquants: Number(grosse.manquants) } : null,
+      lignes: lignes.rows.map((r) => ({
+        ...r,
+        quantite: Number(r.quantite),
+        cout_unitaire: nombreOuNul(r.cout_unitaire),
+        valeur: nombreOuNul(r.valeur),
+      })),
+    };
+  }
+
+  /**
+   * « Crédit clients » (Relances) : qui doit quoi.
+   *
+   * Lot 04-A : le montant dû est le solde du client (`soldes_clients`) :
+   * factures dues moins ses acomptes et avoirs pas encore utilisés
+   * (`a_deduire`). Un client que son avance couvre n'apparaît pas ; le
+   * montant minimum porte sur ce net. Les tranches d'ancienneté restent celles
+   * des factures dues (brutes : c'est l'âge d'une facture qui décide d'une
+   * relance). Une boutique choisie : ses factures dues, sans déduction (une
+   * avance vaut pour toutes les boutiques).
    */
   async getReceivablesAging(options: ReceivablesAgingOptions = {}): Promise<ReceivablesAgingResult> {
     const page = Math.max(1, options.page ?? 1);
@@ -72,7 +283,7 @@ export class ReportingService {
     const offset = (page - 1) * limit;
 
     const { rows } = await pool.query(
-      `WITH receivables AS (
+      `WITH dues AS (
          SELECT
            c.id AS client_id,
            c.raison_sociale AS nom,
@@ -81,8 +292,11 @@ export class ReportingService {
            c.email,
            -- Date de la plus ancienne facture encore due : c'est l'ancienneté
            -- de la créance qui décide d'une relance, pas son montant.
-           MIN(f.date_facture) AS plus_ancienne_facture,
-           COALESCE(SUM(f.remaining_due), 0) AS total_du,
+           MIN(f.date_facture) FILTER (WHERE f.remaining_due > 0) AS plus_ancienne_facture,
+           SUM(f.remaining_due) AS factures_dues,
+           -- Lot 04-A : acomptes et avoirs à utiliser, déduits du total (toutes
+           -- boutiques seulement : une avance n'appartient à aucune).
+           CASE WHEN $4::int IS NULL THEN MAX(s.acomptes_disponibles + s.avoirs_disponibles) ELSE 0 END AS a_deduire,
            COALESCE(SUM(f.remaining_due) FILTER (
              WHERE f.date_facture >= CURRENT_DATE - INTERVAL '30 days'
            ), 0) AS moins_30_jours,
@@ -94,10 +308,11 @@ export class ReportingService {
              WHERE f.date_facture < CURRENT_DATE - INTERVAL '60 days'
            ), 0) AS plus_60_jours
          FROM tiers c
-         LEFT JOIN factures f
+         JOIN factures f
            ON f.tiers_id = c.id
-          AND f.statut IN ('en_attente', 'partielle')
+          AND f.statut <> 'annulee'
           AND f.deleted_at IS NULL
+          AND f.remaining_due <> 0
           AND (
             $4::int IS NULL
             OR COALESCE(
@@ -105,13 +320,19 @@ export class ReportingService {
               (SELECT id FROM stock_locations WHERE est_principal = true AND actif = true ORDER BY id LIMIT 1)
             ) = $4
           )
-         WHERE c.est_client = true
-           AND c.deleted_at IS NULL
-           AND (
+         JOIN soldes_clients s ON s.tiers_id = c.id
+         -- Lot 19-A (D1) : les factures ouvertes décident seules. Un contact
+         -- archivé, supprimé avant le lot ou qui n'est plus client reste ici
+         -- tant qu'il doit : le total est celui de l'accueil.
+         WHERE (
              $1::text IS NULL
              OR CONCAT_WS(' ', c.raison_sociale, c.prenom, c.code) ILIKE '%' || $1 || '%'
            )
          GROUP BY c.id, c.raison_sociale, c.prenom, c.telephone, c.email
+       ),
+       receivables AS (
+         SELECT dues.*, dues.factures_dues - dues.a_deduire AS total_du
+           FROM dues
        ),
        filtered AS (
          SELECT *
@@ -168,19 +389,17 @@ export class ReportingService {
   async getSalesByCategory(dateDebut: string, dateFin: string): Promise<any[]> {
     const { rows } = await pool.query(
       `SELECT
-        COALESCE(p.categorie, 'Sans catégorie') as categorie,
-        COUNT(DISTINCT f.id) as nombre_factures,
-        SUM(dl.quantite) as unites_vendues,
-        SUM(dl.total_ligne) as chiffre_affaires,
-        SUM(dl.quantite * dl.prix_achat_unitaire) as cout_ventes,
-        SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) as marge_brute
-       FROM factures f
-       LEFT JOIN document_lignes dl ON dl.document_type = 'facture' AND f.id = dl.document_id
-       LEFT JOIN produits p ON dl.produit_id = p.id
-       WHERE f.date_facture BETWEEN $1 AND $2
-         AND f.statut != 'annulee'
-         AND f.deleted_at IS NULL
-       GROUP BY p.categorie
+        ${CATEGORIE_VENTE} AS categorie,
+        ${NOMBRE_FACTURES} AS nombre_factures,
+        COALESCE(SUM(v.quantite), 0) AS unites_vendues,
+        SUM(v.montant) AS chiffre_affaires,
+        SUM(v.cout) AS cout_ventes,
+        SUM(v.montant - v.cout) AS marge_brute
+       FROM ventes_nettes v
+       LEFT JOIN produits p ON p.id = v.produit_id
+       WHERE ${PERIODE_VENTES}
+         AND (v.ligne_id IS NOT NULL OR v.montant <> 0)
+       GROUP BY 1
        ORDER BY chiffre_affaires DESC`,
       [dateDebut, dateFin]
     );
@@ -200,20 +419,14 @@ export class ReportingService {
         p.stock as stock_actuel,
         p.prix_achat,
         p.prix_vente,
-        SUM(dl.quantite) as unites_vendues,
-        SUM(dl.total_ligne) as chiffre_affaires,
-        SUM(dl.quantite * dl.prix_achat_unitaire) as cout_ventes,
-        SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) as marge_brute,
-        CASE 
-          WHEN SUM(dl.total_ligne) = 0 THEN 0
-          ELSE ROUND((SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) / SUM(dl.total_ligne)) * 100, 2)
-        END as marge_pourcentage
-       FROM document_lignes dl
-       LEFT JOIN produits p ON dl.produit_id = p.id
-       LEFT JOIN factures f ON dl.document_type = 'facture' AND dl.document_id = f.id
-       WHERE f.date_facture BETWEEN $1 AND $2
-         AND f.statut != 'annulee'
-         AND f.deleted_at IS NULL
+        SUM(v.quantite) as unites_vendues,
+        SUM(v.montant) as chiffre_affaires,
+        SUM(v.cout) as cout_ventes,
+        SUM(v.montant - v.cout) as marge_brute,
+        ${TAUX_MARGE} as marge_pourcentage
+       FROM ventes_nettes v
+       JOIN produits p ON p.id = v.produit_id
+       WHERE ${PERIODE_VENTES}
          AND p.deleted_at IS NULL
        GROUP BY p.id, p.reference, p.nom, p.categorie, p.stock, p.prix_achat, p.prix_vente
        ORDER BY marge_brute DESC
@@ -229,84 +442,67 @@ export class ReportingService {
   async getDashboardKPIs(): Promise<any> {
     const [
       revenueResult,
-      marginResult,
       receivablesResult,
       inventoryResult,
-      turnoverResult,
       lowStockResult,
       pendingOrdersResult,
     ] = await Promise.all([
-      // Revenue this month
+      // Chiffre d'affaires et marge du mois (lot 05-D : nets des avoirs du mois).
       pool.query(
-        `SELECT COALESCE(SUM(total), 0) as total, COUNT(*) as count
-         FROM factures
-         WHERE statut != 'annulee' AND deleted_at IS NULL
-           AND EXTRACT(MONTH FROM date_facture) = EXTRACT(MONTH FROM CURRENT_DATE)
-           AND EXTRACT(YEAR FROM date_facture) = EXTRACT(YEAR FROM CURRENT_DATE)`
+        `SELECT COALESCE(SUM(v.montant), 0) AS total,
+                ${NOMBRE_FACTURES} AS count,
+                COALESCE(SUM(v.montant - v.cout), 0) AS profit
+           FROM ventes_nettes v
+          WHERE ${MOIS_EN_COURS('v.jour')}`
       ),
-      // Monthly Margin
+      // Créances clients (lot 04-A) : la dette nette, comme « Crédit clients »
+      // (soldes positifs de soldes_clients) ; `count` reste le nombre de
+      // factures impayées, `clients` le nombre de clients qui doivent.
       pool.query(
         `SELECT
-          COALESCE(SUM(dl.total_ligne), 0) as revenue,
-          COALESCE(SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)), 0) as profit
-         FROM factures f
-         JOIN document_lignes dl ON dl.document_type = 'facture' AND f.id = dl.document_id
-         WHERE f.statut != 'annulee' AND f.deleted_at IS NULL
-           AND EXTRACT(MONTH FROM f.date_facture) = EXTRACT(MONTH FROM CURRENT_DATE)
-           AND EXTRACT(YEAR FROM f.date_facture) = EXTRACT(YEAR FROM CURRENT_DATE)`
+           (SELECT COALESCE(SUM(s.solde), 0) FROM soldes_clients s WHERE s.solde > 0) AS total,
+           (SELECT COUNT(*) FROM soldes_clients s WHERE s.solde > 0)::int AS clients,
+           (SELECT COUNT(*) FROM factures
+             WHERE statut IN ('en_attente', 'partielle') AND deleted_at IS NULL) AS count`
       ),
-      // Outstanding receivables
-      pool.query(
-        `SELECT COALESCE(SUM(remaining_due), 0) as total, COUNT(*) as count
-         FROM factures
-         WHERE statut IN ('en_attente', 'partielle') AND deleted_at IS NULL`
-      ),
-      // Inventory value
-      pool.query(
-        `SELECT COALESCE(SUM(stock * prix_achat), 0) as valeur
-         FROM produits
-         WHERE deleted_at IS NULL`
-      ),
-      // Inventory turnover (last 30 days)
-      pool.query(
-        `SELECT COALESCE(SUM(dl.quantite), 0) / NULLIF(COALESCE(AVG(p.stock), 1), 0) as taux
-         FROM document_lignes dl
-         LEFT JOIN produits p ON dl.produit_id = p.id
-         LEFT JOIN factures f ON dl.document_type = 'facture' AND dl.document_id = f.id
-         WHERE f.date_facture >= CURRENT_DATE - INTERVAL '30 days'
-           AND f.statut != 'annulee'
-           AND p.deleted_at IS NULL`
-      ),
+      // Valeur du stock au coût (lot 15-A) : la même fonction que la page
+      // « Valorisation du stock » et l'accueil consolidé. L'ancien calcul
+      // (stock total × prix d'achat du dernier site modifié) donnait 42 954,57
+      // là où la page disait 41 250,02. Le « taux de rotation » (quantités
+      // vendues / stock moyen par produit, sans unité) n'était lu par aucun
+      // écran : retiré.
+      pool.query(`SELECT valeur_stock_au_cout() AS valeur`),
       // Low stock alerts
       pool.query(
         `SELECT COUNT(*) as count
          FROM produits
          WHERE stock <= stock_min AND deleted_at IS NULL`
       ),
-      // Pending orders
+      // Pending orders — lot 16-B : pas encore terminées (brouillon, envoyée,
+      // reçue en partie).
       pool.query(
         `SELECT COUNT(*) as count
          FROM commandes_fournisseur
-         WHERE statut IN ('en_attente', 'validee', 'expediee') AND deleted_at IS NULL`
+         WHERE statut IN ('brouillon', 'envoyee', 'recue_partiel') AND deleted_at IS NULL`
       ),
     ]);
 
-    const revenueMois = revenueResult.rows[0];
-    const marginMoisRows = marginResult.rows[0];
-    const marginMoisPct = marginMoisRows.revenue > 0 
-      ? parseFloat(((marginMoisRows.profit / marginMoisRows.revenue) * 100).toFixed(2))
-      : 0;
+    const { total, count, profit } = revenueResult.rows[0];
+    const revenueMois = { total, count };
+    const chiffreMois = parseFloat(total);
+    const margeMois = parseFloat(profit);
+    // Sans objet quand le chiffre d'affaires net du mois est nul ou négatif.
+    const marginMoisPct = chiffreMois > 0 ? parseFloat(((margeMois / chiffreMois) * 100).toFixed(2)) : null;
 
     return {
       revenue_mois: revenueMois,
       creances: receivablesResult.rows[0],
       valeur_stock: inventoryResult.rows[0],
-      taux_rotation: parseFloat(turnoverResult.rows[0].taux || 0),
       alertes_stock: parseInt(lowStockResult.rows[0].count),
       commandes_en_cours: parseInt(pendingOrdersResult.rows[0].count),
       marge_mois: {
-        marge_brute: parseFloat(marginMoisRows.profit),
-        marge_pourcentage: marginMoisPct
+        marge_brute: margeMois,
+        marge_pourcentage: marginMoisPct,
       }
     };
   }
@@ -319,20 +515,14 @@ export class ReportingService {
       // Margin trend by month
       pool.query(
         `SELECT
-          DATE_TRUNC('month', f.date_facture)::date as mois,
-          SUM(dl.total_ligne) as chiffre_affaires,
-          SUM(dl.quantite * dl.prix_achat_unitaire) as cout_ventes,
-          SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) as marge_brute,
-          CASE
-            WHEN SUM(dl.total_ligne) = 0 THEN 0
-            ELSE ROUND((SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) / SUM(dl.total_ligne)) * 100, 2)
-          END as marge_pourcentage
-         FROM factures f
-         JOIN document_lignes dl ON dl.document_type = 'facture' AND f.id = dl.document_id
-         WHERE f.date_facture BETWEEN $1 AND $2
-           AND f.statut != 'annulee'
-           AND f.deleted_at IS NULL
-         GROUP BY DATE_TRUNC('month', f.date_facture)
+          DATE_TRUNC('month', v.jour)::date as mois,
+          SUM(v.montant) as chiffre_affaires,
+          SUM(v.cout) as cout_ventes,
+          SUM(v.montant - v.cout) as marge_brute,
+          ${TAUX_MARGE} as marge_pourcentage
+         FROM ventes_nettes v
+         WHERE ${PERIODE_VENTES}
+         GROUP BY DATE_TRUNC('month', v.jour)
          ORDER BY mois ASC`,
         [dateDebut, dateFin]
       ),
@@ -341,19 +531,13 @@ export class ReportingService {
         `SELECT
           t.id as tiers_id,
           t.raison_sociale as nom,
-          SUM(dl.total_ligne) as chiffre_affaires,
-          SUM(dl.quantite * dl.prix_achat_unitaire) as cout_ventes,
-          SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) as marge_brute,
-          CASE
-            WHEN SUM(dl.total_ligne) = 0 THEN 0
-            ELSE ROUND((SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) / SUM(dl.total_ligne)) * 100, 2)
-          END as marge_pourcentage
-         FROM factures f
-         JOIN document_lignes dl ON dl.document_type = 'facture' AND f.id = dl.document_id
-         JOIN tiers t ON f.tiers_id = t.id
-         WHERE f.date_facture BETWEEN $1 AND $2
-           AND f.statut != 'annulee'
-           AND f.deleted_at IS NULL
+          SUM(v.montant) as chiffre_affaires,
+          SUM(v.cout) as cout_ventes,
+          SUM(v.montant - v.cout) as marge_brute,
+          ${TAUX_MARGE} as marge_pourcentage
+         FROM ventes_nettes v
+         JOIN tiers t ON t.id = v.tiers_id
+         WHERE ${PERIODE_VENTES}
          GROUP BY t.id, t.raison_sociale
          ORDER BY marge_brute DESC
          LIMIT 10`,
@@ -363,19 +547,13 @@ export class ReportingService {
       pool.query(
         `SELECT
           COALESCE(p.categorie, 'Sans catégorie') as categorie,
-          SUM(dl.total_ligne) as chiffre_affaires,
-          SUM(dl.quantite * dl.prix_achat_unitaire) as cout_ventes,
-          SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) as marge_brute,
-          CASE
-            WHEN SUM(dl.total_ligne) = 0 THEN 0
-            ELSE ROUND((SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) / SUM(dl.total_ligne)) * 100, 2)
-          END as marge_pourcentage
-         FROM factures f
-         JOIN document_lignes dl ON dl.document_type = 'facture' AND f.id = dl.document_id
-         JOIN produits p ON dl.produit_id = p.id
-         WHERE f.date_facture BETWEEN $1 AND $2
-           AND f.statut != 'annulee'
-           AND f.deleted_at IS NULL
+          SUM(v.montant) as chiffre_affaires,
+          SUM(v.cout) as cout_ventes,
+          SUM(v.montant - v.cout) as marge_brute,
+          ${TAUX_MARGE} as marge_pourcentage
+         FROM ventes_nettes v
+         JOIN produits p ON p.id = v.produit_id
+         WHERE ${PERIODE_VENTES}
          GROUP BY p.categorie
          ORDER BY marge_brute DESC`,
         [dateDebut, dateFin]
@@ -386,20 +564,14 @@ export class ReportingService {
           p.id as produit_id,
           p.nom,
           p.reference,
-          SUM(dl.quantite) as unites_vendues,
-          SUM(dl.total_ligne) as chiffre_affaires,
-          SUM(dl.quantite * dl.prix_achat_unitaire) as cout_ventes,
-          SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) as marge_brute,
-          CASE
-            WHEN SUM(dl.total_ligne) = 0 THEN 0
-            ELSE ROUND((SUM(dl.total_ligne - (dl.quantite * dl.prix_achat_unitaire)) / SUM(dl.total_ligne)) * 100, 2)
-          END as marge_pourcentage
-         FROM factures f
-         JOIN document_lignes dl ON dl.document_type = 'facture' AND f.id = dl.document_id
-         JOIN produits p ON dl.produit_id = p.id
-         WHERE f.date_facture BETWEEN $1 AND $2
-           AND f.statut != 'annulee'
-           AND f.deleted_at IS NULL
+          SUM(v.quantite) as unites_vendues,
+          SUM(v.montant) as chiffre_affaires,
+          SUM(v.cout) as cout_ventes,
+          SUM(v.montant - v.cout) as marge_brute,
+          ${TAUX_MARGE} as marge_pourcentage
+         FROM ventes_nettes v
+         JOIN produits p ON p.id = v.produit_id
+         WHERE ${PERIODE_VENTES}
            AND p.deleted_at IS NULL
          GROUP BY p.id, p.nom, p.reference
          ORDER BY marge_brute DESC
@@ -420,18 +592,32 @@ export class ReportingService {
    * Tendances de revenus par mois pour N derniers mois
    */
   async getRevenueTrends(months: number = 12): Promise<any[]> {
+    // Lot 05-D : chiffre d'affaires net des avoirs ; les impayés restent ceux
+    // des factures du mois.
     const { rows } = await pool.query(
-      `SELECT
-         TO_CHAR(date_trunc('month', f.date_facture), 'YYYY-MM') as mois,
-         SUM(f.total) as chiffre_affaires,
-         COUNT(DISTINCT f.id) as nombre_factures,
-         COALESCE(SUM(f.remaining_due), 0) as impayes
-       FROM factures f
-       WHERE f.date_facture >= CURRENT_DATE - ($1 || ' months')::INTERVAL
-         AND f.statut != 'annulee'
-         AND f.deleted_at IS NULL
-       GROUP BY date_trunc('month', f.date_facture)
-       ORDER BY mois ASC`,
+      `WITH ventes AS (
+         SELECT date_trunc('month', v.jour) AS m,
+                SUM(v.montant) AS chiffre_affaires,
+                ${NOMBRE_FACTURES} AS nombre_factures
+           FROM ventes_nettes v
+          WHERE v.jour >= CURRENT_DATE - ($1 || ' months')::INTERVAL
+          GROUP BY 1
+       ),
+       impayes AS (
+         SELECT date_trunc('month', f.date_facture) AS m, SUM(f.remaining_due) AS impayes
+           FROM factures f
+          WHERE f.date_facture >= CURRENT_DATE - ($1 || ' months')::INTERVAL
+            AND f.statut != 'annulee'
+            AND f.deleted_at IS NULL
+          GROUP BY 1
+       )
+       SELECT TO_CHAR(COALESCE(v.m, i.m), 'YYYY-MM') AS mois,
+              COALESCE(v.chiffre_affaires, 0) AS chiffre_affaires,
+              COALESCE(v.nombre_factures, 0) AS nombre_factures,
+              COALESCE(i.impayes, 0) AS impayes
+         FROM ventes v
+         FULL JOIN impayes i ON i.m = v.m
+        ORDER BY mois ASC`,
       [months]
     );
     return rows;
@@ -446,34 +632,31 @@ export class ReportingService {
     previous_year: any[];
     variation_pct: number;
   }> {
+    // Lot 05-D : chiffre d'affaires net des avoirs, chaque avoir à son mois.
     const [currentResult, previousResult] = await Promise.all([
       pool.query(
         `SELECT
-           TO_CHAR(date_trunc('month', f.date_facture), 'MM') as mois_num,
-           TO_CHAR(date_trunc('month', f.date_facture), 'Month') as mois_nom,
-           SUM(f.total) as chiffre_affaires,
-           COUNT(DISTINCT f.id) as nombre_factures
-         FROM factures f
-         WHERE f.date_facture >= date_trunc('month', CURRENT_DATE) - ($1 || ' months')::INTERVAL
-           AND f.date_facture < date_trunc('month', CURRENT_DATE)
-           AND f.statut != 'annulee'
-           AND f.deleted_at IS NULL
-         GROUP BY date_trunc('month', f.date_facture)
+           TO_CHAR(date_trunc('month', v.jour), 'MM') as mois_num,
+           TO_CHAR(date_trunc('month', v.jour), 'Month') as mois_nom,
+           SUM(v.montant) as chiffre_affaires,
+           ${NOMBRE_FACTURES} as nombre_factures
+         FROM ventes_nettes v
+         WHERE v.jour >= date_trunc('month', CURRENT_DATE) - ($1 || ' months')::INTERVAL
+           AND v.jour < date_trunc('month', CURRENT_DATE)
+         GROUP BY date_trunc('month', v.jour)
          ORDER BY mois_num ASC`,
         [months]
       ),
       pool.query(
         `SELECT
-           TO_CHAR(date_trunc('month', f.date_facture), 'MM') as mois_num,
-           TO_CHAR(date_trunc('month', f.date_facture), 'Month') as mois_nom,
-           SUM(f.total) as chiffre_affaires,
-           COUNT(DISTINCT f.id) as nombre_factures
-         FROM factures f
-         WHERE f.date_facture >= date_trunc('month', CURRENT_DATE - INTERVAL '1 year') - ($1 || ' months')::INTERVAL
-           AND f.date_facture < date_trunc('month', CURRENT_DATE - INTERVAL '1 year')
-           AND f.statut != 'annulee'
-           AND f.deleted_at IS NULL
-         GROUP BY date_trunc('month', f.date_facture)
+           TO_CHAR(date_trunc('month', v.jour), 'MM') as mois_num,
+           TO_CHAR(date_trunc('month', v.jour), 'Month') as mois_nom,
+           SUM(v.montant) as chiffre_affaires,
+           ${NOMBRE_FACTURES} as nombre_factures
+         FROM ventes_nettes v
+         WHERE v.jour >= date_trunc('month', CURRENT_DATE - INTERVAL '1 year') - ($1 || ' months')::INTERVAL
+           AND v.jour < date_trunc('month', CURRENT_DATE - INTERVAL '1 year')
+         GROUP BY date_trunc('month', v.jour)
          ORDER BY mois_num ASC`,
         [months]
       ),
@@ -491,22 +674,36 @@ export class ReportingService {
   }
 
   /**
-   * Prévisions de revenus simple (moyenne mobile sur 3 mois)
+   * Prévisions de revenus simple (moyenne mobile sur 3 mois).
+   *
+   * Lot 23-A (fiche 23, B4) : seuls les mois **complets** entrent dans la
+   * moyenne. Le mois en cours y entrait partiel : le 3 du mois, un mois de
+   * trois jours tirait la prévision vers le bas. Il est rendu à part
+   * (`en_cours`) pour le graphique, jamais compté.
    */
   async getRevenueForecast(): Promise<{
     forecast: { mois: string; prevision: number; min: number; max: number };
     historique: any[];
+    en_cours: { mois: string; chiffre_affaires: string };
   }> {
-    const { rows: historique } = await pool.query(
-      `SELECT
-         TO_CHAR(date_trunc('month', f.date_facture), 'YYYY-MM') as mois,
-         SUM(f.total) as chiffre_affaires
-       FROM factures f
-       WHERE f.statut != 'annulee' AND f.deleted_at IS NULL
-       GROUP BY date_trunc('month', f.date_facture)
-       ORDER BY mois DESC
-       LIMIT 6`
-    );
+    // Lot 05-D : chiffre d'affaires net des avoirs, chaque avoir à son mois.
+    const [{ rows: historique }, { rows: [courant] }] = await Promise.all([
+      pool.query(
+        `SELECT
+           TO_CHAR(date_trunc('month', v.jour), 'YYYY-MM') as mois,
+           SUM(v.montant) as chiffre_affaires
+         FROM ventes_nettes v
+         WHERE v.jour < date_trunc('month', CURRENT_DATE)
+         GROUP BY date_trunc('month', v.jour)
+         ORDER BY mois DESC
+         LIMIT 6`
+      ),
+      pool.query(
+        `SELECT TO_CHAR(CURRENT_DATE, 'YYYY-MM') AS mois,
+                TO_CHAR(date_trunc('month', CURRENT_DATE) + INTERVAL '1 month', 'YYYY-MM') AS prochain,
+                COALESCE((SELECT SUM(v.montant) FROM ventes_nettes v WHERE ${MOIS_EN_COURS('v.jour')}), 0) AS chiffre_affaires`
+      ),
+    ]);
 
     const values = historique.map(r => parseFloat(r.chiffre_affaires) || 0);
     const moyenneMobile = values.length >= 3
@@ -517,14 +714,12 @@ export class ReportingService {
       ? Math.sqrt(values.reduce((sum, v) => sum + Math.pow(v - moyenneMobile, 2), 0) / values.length)
       : moyenneMobile * 0.2;
 
-    const dernierMois = historique.length > 0 ? historique[0].mois : new Date().toISOString().slice(0, 7);
-    const [annee, mois] = dernierMois.split('-').map(Number);
-    const prochainMois = mois === 12 ? `${annee + 1}-01` : `${annee}-${String(mois + 1).padStart(2, '0')}`;
-
     return {
       historique: historique.reverse(),
+      en_cours: { mois: courant.mois, chiffre_affaires: courant.chiffre_affaires },
       forecast: {
-        mois: prochainMois,
+        // Le mois prochain du calendrier, quel que soit le dernier mois vendu.
+        mois: courant.prochain,
         prevision: Math.round(moyenneMobile),
         min: Math.round(Math.max(0, moyenneMobile - ecartType * 1.5)),
         max: Math.round(moyenneMobile + ecartType * 1.5),
@@ -538,30 +733,33 @@ export class ReportingService {
   async getConsolidatedDashboard(magasinId?: number): Promise<any> {
     const locationFilter = magasinId ? 'AND l.id = $1' : '';
     const locationParams = magasinId ? [magasinId] : [];
+    // Lot 15-A : valeur au coût par la fonction commune (sites actifs,
+    // produits non supprimés) ; les produits supprimés étaient comptés ici.
+    const valeurArg = magasinId ? '$1::int' : 'NULL';
 
     const [stats, stockValue, recentActivity] = await Promise.all([
+      // Lot 05-D : 30 derniers jours, nets des avoirs ; panier moyen = net / factures.
       pool.query(`
         SELECT
-          COUNT(DISTINCT f.id) as total_factures,
-          COALESCE(SUM(f.total), 0) as ca_total,
-          COALESCE(AVG(f.total), 0) as panier_moyen,
-          COUNT(DISTINCT f.tiers_id) as clients_actifs
-        FROM factures f
-        WHERE f.date_facture >= CURRENT_DATE - INTERVAL '30 days'
-          AND f.statut != 'annulee'
-          AND f.deleted_at IS NULL
+          ${NOMBRE_FACTURES} as total_factures,
+          COALESCE(SUM(v.montant), 0) as ca_total,
+          COALESCE(ROUND(SUM(v.montant) / NULLIF(${NOMBRE_FACTURES}, 0), 2), 0) as panier_moyen,
+          COUNT(DISTINCT v.tiers_id) FILTER (WHERE v.origine = 'facture') as clients_actifs
+        FROM ventes_nettes v
+        WHERE v.jour >= CURRENT_DATE - INTERVAL '30 days'
       `),
       pool.query(`
         SELECT
           COUNT(*) as total_produits,
           COALESCE(SUM(spl.quantite), 0) as stock_total,
-          -- Canonical inventory valuation: maintained per-location value (= quantite × cmp),
-          -- kept correct on receptions, sales and transfers by trigger trg_stock_valeur_invariant (076).
-          COALESCE(SUM(spl.valeur_stock), 0) as valeur_stock
+          valeur_stock_au_cout(${valeurArg}) as valeur_stock
         FROM stock_par_location spl
         JOIN stock_locations l ON spl.location_id = l.id
-        JOIN produits p ON p.id = spl.produit_id
+        JOIN produits p ON p.id = spl.produit_id AND p.deleted_at IS NULL
         WHERE l.actif = true ${locationFilter}
+          -- Lot 05-C/2 : tous sites confondus, le stock vendable (comme
+          -- valeur_stock_au_cout(NULL)) ; un site demandé garde le sien.
+          ${magasinId ? '' : "AND l.location_type <> 'defectueux'"}
       `, locationParams),
       pool.query(`
         SELECT 'facture' as type, f.numero_facture as reference, f.total, f.date_facture as date,
@@ -621,7 +819,7 @@ export class ReportingService {
                 COALESCE(t.raison_sociale, 'Fournisseur inconnu') as fournisseur_nom
          FROM commandes_fournisseur c
          LEFT JOIN tiers t ON c.tiers_id = t.id
-         WHERE c.statut NOT IN ('livree', 'annulee')
+         WHERE c.statut IN ('envoyee', 'recue_partiel')
            AND c.deleted_at IS NULL
            AND c.date_livraison_prevue < CURRENT_DATE
          ORDER BY c.date_livraison_prevue ASC

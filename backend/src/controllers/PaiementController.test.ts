@@ -53,6 +53,8 @@ async function newTiers(): Promise<number> {
       raison_sociale: `Paiement Test ${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       est_client: true,
       est_fournisseur: false,
+      // Lot 06-A : le crédit se donne — ce client de test vend à crédit, sans limite.
+      credit_max: null,
     });
   const id = res.body.data.id;
   createdTiersIds.push(id);
@@ -250,7 +252,8 @@ describe('Paiements API (Integration)', () => {
       expect(res.body).toMatchObject({
         success: false,
         code: 'CAISSE_FERMEE',
-        error: 'La caisse de ce magasin est fermée : ouvrez-la avant d’encaisser des espèces.',
+        // Lot 13-D1 : le message nomme la boutique dont la caisse a été vérifiée.
+        error: expect.stringMatching(/^La caisse de .+ est fermée : ouvrez-la avant d’encaisser des espèces\.$/),
       });
     });
 

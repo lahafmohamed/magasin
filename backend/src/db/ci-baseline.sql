@@ -1,3 +1,7 @@
+-- nolyx-derniere-migration: 143_reception_unique.sql
+-- (lot 28-E) Dernière migration contenue dans ce fichier. ci-db-setup.mjs ne marque
+-- faites que les migrations jusqu'à celle-ci et joue les suivantes. À mettre à jour
+-- à chaque régénération (pg_dump --schema-only) ou ajout à la main.
 --
 -- PostgreSQL database dump
 --
@@ -41,7 +45,8 @@ CREATE TYPE public.transfer_statut_new AS ENUM (
     'en_preparation',
     'en_cours',
     'livre',
-    'annule'
+    'annule',
+    'retourne'
 );
 
 
@@ -129,20 +134,9 @@ $$;
 --
 
 CREATE FUNCTION public.calculer_solde_client(p_tiers_id integer) RETURNS numeric
-    LANGUAGE plpgsql
+    LANGUAGE sql STABLE
     AS $$
-DECLARE v_solde NUMERIC(15,2);
-BEGIN
-  SELECT
-    COALESCE(SUM(f.total),0)
-    - COALESCE((SELECT SUM(p.montant) FROM paiements p JOIN factures f2 ON f2.id = p.facture_id WHERE f2.tiers_id = p_tiers_id AND f2.deleted_at IS NULL),0)
-    - COALESCE((SELECT SUM(fa.total) FROM factures_avoir fa WHERE fa.tiers_id = p_tiers_id AND fa.statut IN ('valide','utilise') AND fa.deleted_at IS NULL),0)
-    - COALESCE((SELECT SUM(ac.montant) FROM acomptes_clients ac WHERE ac.tiers_id = p_tiers_id AND ac.statut IN ('disponible','utilise')),0)
-  INTO v_solde
-  FROM factures f
-  WHERE f.tiers_id = p_tiers_id AND f.statut != 'annulee' AND f.deleted_at IS NULL;
-  RETURN COALESCE(v_solde, 0);
-END;
+  SELECT COALESCE((SELECT s.solde FROM public.soldes_clients s WHERE s.tiers_id = p_tiers_id), 0)::numeric;
 $$;
 
 
@@ -248,6 +242,9 @@ BEGIN
   ELSE
     SELECT location_id INTO v_location_id FROM factures WHERE id = v_facture_id;
   END IF;
+  -- Lot 05-C/1 : la boutique du retour (là où le client a rapporté l'article)
+  -- passe avant celle de la facture : le remboursement sort de son tiroir.
+  v_location_id := COALESCE(v_retour.location_id, v_location_id);
 
   -- Même séquence et même format que NumberingService ('avoir').
   v_numero := 'AVOIR-' || EXTRACT(YEAR FROM CURRENT_DATE)::int || '-'
@@ -263,8 +260,9 @@ BEGIN
     'valide', 'retour', 'Avoir du retour ' || v_retour.numero_retour, v_location_id, p_user_id
   ) RETURNING id INTO v_avoir_id;
 
-  INSERT INTO document_lignes (document_type, document_id, produit_id, description, quantite, prix_unitaire, total_ligne)
-  SELECT 'avoir', v_avoir_id, rl.produit_id, p.nom, rl.quantite, rl.prix_unitaire, rl.total_ligne
+  -- Lot 05-A/2 : chaque ligne d'avoir garde la ligne vendue qu'elle crédite.
+  INSERT INTO document_lignes (document_type, document_id, produit_id, description, quantite, prix_unitaire, total_ligne, parent_ligne_id)
+  SELECT 'avoir', v_avoir_id, rl.produit_id, p.nom, rl.quantite, rl.prix_unitaire, rl.total_ligne, rl.document_ligne_id
     FROM retour_lignes rl
     LEFT JOIN produits p ON p.id = rl.produit_id
    WHERE rl.retour_id = p_retour_id
@@ -715,35 +713,6 @@ $$;
 
 
 --
--- Name: get_user_location_role(integer, integer); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.get_user_location_role(p_user_id integer, p_location_id integer) RETURNS character varying
-    LANGUAGE plpgsql
-    AS $$
-DECLARE
-    v_role VARCHAR(20);
-    v_global_role VARCHAR(20);
-BEGIN
-    SELECT role::text INTO v_global_role FROM utilisateurs WHERE id = p_user_id;
-    IF v_global_role = 'admin' THEN RETURN 'admin'; END IF;
-    SELECT role_at_location INTO v_role FROM user_location_roles
-    WHERE utilisateur_id = p_user_id AND location_id = p_location_id;
-    IF v_role IS NULL THEN
-        IF v_global_role = 'depot_staff' THEN
-            SELECT CASE WHEN location_type = 'depot' THEN 'depot_staff' ELSE NULL END INTO v_role
-            FROM stock_locations WHERE id = p_location_id;
-        ELSIF v_global_role = 'magasin_staff' THEN
-            SELECT CASE WHEN location_type = 'magasin' THEN 'magasin_staff' ELSE NULL END INTO v_role
-            FROM stock_locations WHERE id = p_location_id;
-        END IF;
-    END IF;
-    RETURN COALESCE(v_role, 'none');
-END;
-$$;
-
-
---
 -- Name: log_demande_state_change(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1064,21 +1033,12 @@ $$;
 CREATE FUNCTION public.update_produits_stock_from_locations() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
-DECLARE
-  total_stock INTEGER;
 BEGIN
-  -- Calculate total stock across all active locations
-  SELECT COALESCE(SUM(quantite), 0) INTO total_stock
-  FROM stock_par_location spl
-  JOIN stock_locations sl ON spl.location_id = sl.id
-  WHERE spl.produit_id = COALESCE(NEW.produit_id, OLD.produit_id)
-    AND sl.actif = true;
-  
-  -- Update the cache column
-  UPDATE produits 
-  SET stock = total_stock
+  -- Lot 05-C/2 : le stock d'un produit est son stock vendable.
+  UPDATE produits
+  SET stock = stock_vendable(COALESCE(NEW.produit_id, OLD.produit_id))
   WHERE id = COALESCE(NEW.produit_id, OLD.produit_id);
-  
+
   RETURN COALESCE(NEW, OLD);
 END;
 $$;
@@ -1096,6 +1056,45 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+
+--
+-- Name: produits_maj_updated_at(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.produits_maj_updated_at() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF pg_trigger_depth() > 1 THEN
+    NEW.updated_at := OLD.updated_at;
+  ELSE
+    NEW.updated_at := CURRENT_TIMESTAMP;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+--
+-- Name: valeur_stock_au_cout(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.valeur_stock_au_cout(p_location_id integer DEFAULT NULL::integer) RETURNS numeric
+    LANGUAGE sql STABLE
+    AS $$
+  SELECT COALESCE(SUM(spl.valeur_stock), 0)::numeric(15,2)
+  FROM public.stock_par_location spl
+  JOIN public.stock_locations sl ON sl.id = spl.location_id AND sl.actif
+  JOIN public.produits p ON p.id = spl.produit_id AND p.deleted_at IS NULL
+  WHERE (p_location_id IS NULL AND sl.location_type <> 'defectueux')
+     OR spl.location_id = p_location_id
+$$;
+
+
+--
+-- Name: FUNCTION valeur_stock_au_cout(p_location_id integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.valeur_stock_au_cout(p_location_id integer) IS 'Valeur du stock au coût moyen (CMP) : emplacements actifs, produits non supprimés ; un seul emplacement si donné (lot 15-A). Sans emplacement, la valeur vendable : hors « Défectueux » (lot 05-C/2, voir valeur_stock_defectueux()).';
 
 
 SET default_tablespace = '';
@@ -1205,6 +1204,7 @@ CREATE TABLE public.acomptes_clients (
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     deleted_at timestamp without time zone,
     montant_rembourse numeric(15,2) DEFAULT 0 NOT NULL,
+    avoir_id integer,
     CONSTRAINT acomptes_clients_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text, ('compensation'::character varying)::text]))),
     CONSTRAINT acomptes_clients_statut_check CHECK (((statut)::text = ANY (ARRAY[('disponible'::character varying)::text, ('partiellement_utilise'::character varying)::text, ('utilise'::character varying)::text, ('rembourse'::character varying)::text]))),
     CONSTRAINT chk_acompte_client_rembourse CHECK (((montant_rembourse >= (0)::numeric) AND (montant_rembourse <= montant))),
@@ -1372,7 +1372,13 @@ CREATE TABLE public.audit_log (
     ip_address character varying(45),
     user_agent text,
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
-    user_id integer
+    user_id integer,
+    document_numero character varying(50),
+    montant numeric(15,2),
+    motif text,
+    magasin_id integer,
+    source character varying(10) DEFAULT 'ecran'::character varying,
+    CONSTRAINT audit_log_source_check CHECK (source IN ('ecran', 'api', 'systeme'))
 );
 
 
@@ -1380,7 +1386,7 @@ CREATE TABLE public.audit_log (
 -- Name: TABLE audit_log; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON TABLE public.audit_log IS 'Append-only audit log - DO NOT UPDATE OR DELETE';
+COMMENT ON TABLE public.audit_log IS 'Journal d''audit en ajout seul (119) : UPDATE, DELETE et TRUNCATE refusés par trigger';
 
 
 --
@@ -1725,6 +1731,7 @@ CREATE TABLE public.company_settings (
     modules_desactives jsonb DEFAULT '[]'::jsonb NOT NULL,
     type_activite character varying(30) DEFAULT 'general'::character varying NOT NULL,
     ticket_message text,
+    mode_demo boolean DEFAULT false NOT NULL,
     CONSTRAINT company_settings_modules_desactives_is_array CHECK ((jsonb_typeof(modules_desactives) = 'array'::text)),
     CONSTRAINT company_settings_ticket_message_length CHECK (((ticket_message IS NULL) OR (char_length(ticket_message) <= 300))),
     CONSTRAINT company_settings_type_activite_check CHECK (((type_activite)::text = ANY ((ARRAY['general'::character varying, 'informatique'::character varying, 'habillement'::character varying, 'libre_service'::character varying])::text[]))),
@@ -1751,6 +1758,13 @@ COMMENT ON COLUMN public.company_settings.type_activite IS 'Métier du client : 
 --
 
 COMMENT ON COLUMN public.company_settings.ticket_message IS 'Message imprimé en bas du ticket de caisse 80 mm. NULL = aucun.';
+
+
+--
+-- Name: COLUMN company_settings.mode_demo; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.company_settings.mode_demo IS 'Base de démonstration : seule une base marquée peut être vidée par seed-hitek-demo.mjs (lot 28-G1).';
 
 
 --
@@ -2175,6 +2189,8 @@ CREATE TABLE public.depenses (
     mouvement_caisse_id integer,
     beneficiaire_libre character varying(255),
     deleted_at timestamp without time zone,
+    cle_saisie character varying(80),
+    empreinte_saisie character varying(64),
     CONSTRAINT depenses_methode_paiement_check CHECK (((methode_paiement)::text = ANY ((ARRAY['espece'::character varying, 'carte'::character varying, 'cheque'::character varying, 'virement'::character varying, 'mobile_money'::character varying, 'orange_money'::character varying, 'mtn_money'::character varying, 'wave'::character varying])::text[]))),
     CONSTRAINT depenses_montant_check CHECK ((montant > (0)::numeric))
 );
@@ -2622,6 +2638,10 @@ CREATE TABLE public.factures (
     remise_globale numeric(15,2) DEFAULT 0.00,
     remise_globale_pct numeric(5,2) DEFAULT 0.00,
     magasin_id integer,
+    cle_vente character varying(80),
+    empreinte_vente character varying(64),
+    especes_recues numeric(15,2),
+    monnaie_rendue numeric(15,2),
     CONSTRAINT factures_statut_check CHECK (((statut)::text = ANY (ARRAY[('payee'::character varying)::text, ('partielle'::character varying)::text, ('en_attente'::character varying)::text, ('annulee'::character varying)::text]))),
     CONSTRAINT factures_tva_zero CHECK ((tva = (0)::numeric)),
     CONSTRAINT factures_type_facture_check CHECK (((type_facture)::text = ANY (ARRAY[('standard'::character varying)::text, ('avoir'::character varying)::text, ('echange'::character varying)::text])))
@@ -2653,6 +2673,8 @@ CREATE TABLE public.factures_avoir (
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     facture_appliquee_id integer,
+    montant_impute numeric(15,2) DEFAULT 0 NOT NULL,
+    montant_rembourse numeric(15,2) DEFAULT 0 NOT NULL,
     CONSTRAINT factures_avoir_avoir_type_check CHECK (((avoir_type)::text = ANY (ARRAY[('retour'::character varying)::text, ('echange'::character varying)::text, ('remise_commerciale'::character varying)::text, ('erreur'::character varying)::text]))),
     CONSTRAINT factures_avoir_statut_check CHECK (((statut)::text = ANY (ARRAY[('brouillon'::character varying)::text, ('valide'::character varying)::text, ('annule'::character varying)::text, ('utilise'::character varying)::text])))
 );
@@ -3042,7 +3064,13 @@ CREATE TABLE public.mouvements_stock (
     date_mouvement timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     location_id integer,
     transfer_id integer,
-    CONSTRAINT mouvements_stock_type_mouvement_check CHECK (((type_mouvement)::text = ANY (ARRAY[('vente'::character varying)::text, ('ajustement'::character varying)::text, ('retour'::character varying)::text, ('commande'::character varying)::text, ('perte'::character varying)::text, ('autre'::character varying)::text, ('transfert'::character varying)::text])))
+    valeur numeric(15,2),
+    cout_unitaire numeric(15,2),
+    cmp_apres numeric(15,2),
+    utilisateur_id integer,
+    motif_code text,
+    CONSTRAINT mouvements_stock_motif_code_check CHECK (((motif_code IS NULL) OR (motif_code = ANY (ARRAY['casse'::text, 'vol'::text, 'perime'::text, 'erreur'::text, 'consommation'::text, 'don'::text, 'trouve'::text, 'inventaire'::text, 'manquant_transfert'::text])))),
+    CONSTRAINT mouvements_stock_type_mouvement_check CHECK (((type_mouvement)::text = ANY (ARRAY['vente'::text, 'ajustement'::text, 'retour'::text, 'commande'::text, 'perte'::text, 'autre'::text, 'transfert'::text, 'reevaluation'::text])))
 );
 
 
@@ -3087,9 +3115,10 @@ CREATE TABLE public.paiements (
     source character varying(30) DEFAULT 'direct'::character varying NOT NULL,
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     deleted_at timestamp without time zone,
-    CONSTRAINT chk_paiement_source CHECK (((source)::text = ANY (ARRAY[('direct'::character varying)::text, ('acompte_application'::character varying)::text, ('reversal'::character varying)::text]))),
+    avoir_id integer,
+    CONSTRAINT chk_paiement_source CHECK (((source)::text = ANY (ARRAY[('direct'::character varying)::text, ('acompte_application'::character varying)::text, ('reversal'::character varying)::text, ('avoir'::character varying)::text]))),
     CONSTRAINT chk_paiements_montant_pos CHECK ((montant > (0)::numeric)),
-    CONSTRAINT paiements_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text])))
+    CONSTRAINT paiements_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text, ('avoir'::character varying)::text])))
 );
 
 
@@ -3660,6 +3689,8 @@ CREATE TABLE public.retour_lignes (
     prix_unitaire numeric(15,2) NOT NULL,
     total_ligne numeric(15,2) NOT NULL,
     notes text,
+    document_ligne_id integer,
+    location_id integer,
     CONSTRAINT chk_retour_lignes_qte_pos CHECK ((quantite > 0))
 );
 
@@ -3710,6 +3741,7 @@ CREATE TABLE public.retours (
     notes text,
     cree_par integer,
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
+    location_id integer,
     CONSTRAINT retours_statut_check CHECK (((statut)::text = ANY (ARRAY[('en_attente'::character varying)::text, ('traite'::character varying)::text, ('annule'::character varying)::text])))
 );
 
@@ -4050,8 +4082,18 @@ CREATE TABLE public.stock_transfer_lignes (
     quantite_demandee integer DEFAULT 1 NOT NULL,
     quantite_transferee integer DEFAULT 0 NOT NULL,
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
-    demande_ligne_id integer
+    demande_ligne_id integer,
+    quantite_recue integer,
+    cout_unitaire numeric(15,2),
+    CONSTRAINT stock_transfer_lignes_quantite_recue_check CHECK (((quantite_recue IS NULL) OR ((quantite_recue >= 0) AND (quantite_recue <= quantite_transferee))))
 );
+
+
+--
+-- Name: COLUMN stock_transfer_lignes.cout_unitaire; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.stock_transfer_lignes.cout_unitaire IS 'Lot 13-E : coût moyen du départ à l''expédition ; la réception et le retour entrent à ce coût.';
 
 
 --
@@ -4088,8 +4130,19 @@ CREATE TABLE public.stock_transfers (
     notes text,
     cree_par integer,
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
-    demande_id integer
+    demande_id integer,
+    expedie_par integer,
+    expedie_le timestamp without time zone,
+    recu_par integer,
+    recu_le timestamp without time zone
 );
+
+
+--
+-- Name: COLUMN stock_transfers.expedie_le; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.stock_transfers.expedie_le IS 'Lot 13-E : date d''expédition. Un transfert en route sans cette date (antérieur à la 129) ne se réceptionne pas.';
 
 
 --
@@ -4153,7 +4206,17 @@ CREATE TABLE public.tiers (
     deleted_at timestamp without time zone,
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT tiers_at_least_one_role CHECK ((est_client OR est_fournisseur))
+    credit_bloque boolean DEFAULT false NOT NULL,
+    credit_bloque_motif text,
+    credit_bloque_le timestamp without time zone,
+    archive_le timestamp without time zone,
+    CONSTRAINT tiers_at_least_one_role CHECK ((est_client OR est_fournisseur)),
+    CONSTRAINT tiers_credit_bloque_motif CHECK (
+CASE
+    WHEN credit_bloque THEN ((credit_bloque_motif IS NOT NULL) AND (btrim(credit_bloque_motif) <> ''::text) AND (credit_bloque_le IS NOT NULL))
+    ELSE ((credit_bloque_motif IS NULL) AND (credit_bloque_le IS NULL))
+END),
+    CONSTRAINT tiers_credit_max_positif CHECK (((credit_max IS NULL) OR (credit_max >= (0)::numeric)))
 );
 
 
@@ -4169,6 +4232,20 @@ COMMENT ON TABLE public.tiers IS 'Unified third-party table: a tiers can be clie
 --
 
 COMMENT ON COLUMN public.tiers.est_client IS 'True if this tiers buys from us (client role)';
+
+
+--
+-- Name: COLUMN tiers.credit_max; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.tiers.credit_max IS 'Crédit accordé (lot 06-A) : NULL = sans limite (choix du gérant), 0 = pas de crédit (défaut), > 0 = plafond en FCFA. Le client comptoir (code PASS) n''achète jamais à crédit.';
+
+
+--
+-- Name: COLUMN tiers.credit_bloque; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.tiers.credit_bloque IS 'Crédit coupé par le gérant (lot 06-A) : toute vente à crédit est refusée, plafond libre ou non.';
 
 
 --
@@ -4244,11 +4321,16 @@ CREATE TABLE public.user_location_roles (
     id integer NOT NULL,
     utilisateur_id integer NOT NULL,
     location_id integer NOT NULL,
-    role_at_location character varying(20) NOT NULL,
     est_defaut boolean DEFAULT false NOT NULL,
-    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT user_location_roles_role_at_location_check CHECK (((role_at_location)::text = ANY (ARRAY[('depot_staff'::character varying)::text, ('magasin_staff'::character varying)::text, ('both'::character varying)::text])))
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP
 );
+
+
+--
+-- Name: TABLE user_location_roles; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.user_location_roles IS 'Affectations utilisateur ↔ emplacement (lot 13-C : seule table). est_defaut = emplacement par défaut, un au plus par utilisateur.';
 
 
 --
@@ -4313,53 +4395,6 @@ CREATE SEQUENCE public.user_sessions_id_seq
 --
 
 ALTER SEQUENCE public.user_sessions_id_seq OWNED BY public.user_sessions.id;
-
-
---
--- Name: utilisateur_locations; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.utilisateur_locations (
-    id integer NOT NULL,
-    utilisateur_id integer NOT NULL,
-    location_id integer NOT NULL,
-    est_defaut boolean DEFAULT false NOT NULL,
-    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP
-);
-
-
---
--- Name: TABLE utilisateur_locations; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON TABLE public.utilisateur_locations IS 'Authorized stock locations per user';
-
-
---
--- Name: COLUMN utilisateur_locations.est_defaut; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.utilisateur_locations.est_defaut IS 'Default working location for the user';
-
-
---
--- Name: utilisateur_locations_id_seq; Type: SEQUENCE; Schema: public; Owner: -
---
-
-CREATE SEQUENCE public.utilisateur_locations_id_seq
-    AS integer
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-
---
--- Name: utilisateur_locations_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
---
-
-ALTER SEQUENCE public.utilisateur_locations_id_seq OWNED BY public.utilisateur_locations.id;
 
 
 --
@@ -4964,13 +4999,6 @@ ALTER TABLE ONLY public.user_location_roles ALTER COLUMN id SET DEFAULT nextval(
 --
 
 ALTER TABLE ONLY public.user_sessions ALTER COLUMN id SET DEFAULT nextval('public.user_sessions_id_seq'::regclass);
-
-
---
--- Name: utilisateur_locations id; Type: DEFAULT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.utilisateur_locations ALTER COLUMN id SET DEFAULT nextval('public.utilisateur_locations_id_seq'::regclass);
 
 
 --
@@ -5757,22 +5785,6 @@ ALTER TABLE ONLY public.user_sessions
 
 
 --
--- Name: utilisateur_locations utilisateur_locations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.utilisateur_locations
-    ADD CONSTRAINT utilisateur_locations_pkey PRIMARY KEY (id);
-
-
---
--- Name: utilisateur_locations utilisateur_locations_utilisateur_id_location_id_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.utilisateur_locations
-    ADD CONSTRAINT utilisateur_locations_utilisateur_id_location_id_key UNIQUE (utilisateur_id, location_id);
-
-
---
 -- Name: utilisateurs utilisateurs_email_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5944,13 +5956,6 @@ CREATE INDEX idx_audit_action ON public.audit_log USING btree (action);
 
 
 --
--- Name: idx_audit_date; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_audit_date ON public.audit_log USING btree (created_at);
-
-
---
 -- Name: idx_audit_log_created_at; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5969,13 +5974,6 @@ CREATE INDEX idx_audit_log_table_name ON public.audit_log USING btree (table_nam
 --
 
 CREATE INDEX idx_audit_log_user_id ON public.audit_log USING btree (user_id);
-
-
---
--- Name: idx_audit_table; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_audit_table ON public.audit_log USING btree (table_name);
 
 
 --
@@ -7071,6 +7069,13 @@ CREATE INDEX idx_user_location_roles_user ON public.user_location_roles USING bt
 
 
 --
+-- Name: ux_user_location_roles_defaut; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX ux_user_location_roles_defaut ON public.user_location_roles USING btree (utilisateur_id) WHERE est_defaut;
+
+
+--
 -- Name: idx_user_sessions_active; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -7089,20 +7094,6 @@ CREATE INDEX idx_user_sessions_token ON public.user_sessions USING btree (token_
 --
 
 CREATE INDEX idx_user_sessions_user ON public.user_sessions USING btree (utilisateur_id);
-
-
---
--- Name: idx_utilisateur_locations_location; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_utilisateur_locations_location ON public.utilisateur_locations USING btree (location_id);
-
-
---
--- Name: idx_utilisateur_locations_user; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_utilisateur_locations_user ON public.utilisateur_locations USING btree (utilisateur_id);
 
 
 --
@@ -7396,7 +7387,7 @@ CREATE TRIGGER update_mouvements_caisse_updated_at BEFORE UPDATE ON public.mouve
 -- Name: produits update_produits_updated_at; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER update_produits_updated_at BEFORE UPDATE ON public.produits FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+CREATE TRIGGER update_produits_updated_at BEFORE UPDATE ON public.produits FOR EACH ROW EXECUTE FUNCTION public.produits_maj_updated_at();
 
 
 --
@@ -7600,14 +7591,6 @@ ALTER TABLE ONLY public.acomptes_fournisseur
 
 ALTER TABLE ONLY public.attachments
     ADD CONSTRAINT attachments_cree_par_fkey FOREIGN KEY (cree_par) REFERENCES public.utilisateurs(id) ON DELETE SET NULL;
-
-
---
--- Name: audit_log audit_log_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.audit_log
-    ADD CONSTRAINT audit_log_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.utilisateurs(id) ON DELETE SET NULL;
 
 
 --
@@ -8707,27 +8690,1044 @@ ALTER TABLE ONLY public.user_sessions
 
 
 --
--- Name: utilisateur_locations utilisateur_locations_location_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.utilisateur_locations
-    ADD CONSTRAINT utilisateur_locations_location_id_fkey FOREIGN KEY (location_id) REFERENCES public.stock_locations(id) ON DELETE CASCADE;
-
-
---
--- Name: utilisateur_locations utilisateur_locations_utilisateur_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.utilisateur_locations
-    ADD CONSTRAINT utilisateur_locations_utilisateur_id_fkey FOREIGN KEY (utilisateur_id) REFERENCES public.utilisateurs(id) ON DELETE CASCADE;
-
-
---
 -- Name: utilisateurs utilisateurs_role_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.utilisateurs
     ADD CONSTRAINT utilisateurs_role_id_fkey FOREIGN KEY (role_id) REFERENCES public.roles(id);
+
+
+--
+-- Lot 08-G (migration 115) : une caisse (`magasins`) par emplacement « magasin »,
+-- tenue à jour par trigger. Corps identique à la migration (contrôle 28-E).
+--
+
+CREATE UNIQUE INDEX magasins_location_id_key ON public.magasins USING btree (location_id);
+
+CREATE FUNCTION public.sync_magasin_caisse() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_magasin magasins%ROWTYPE;
+  v_code    varchar(20);
+BEGIN
+  SELECT * INTO v_magasin FROM magasins WHERE location_id = NEW.id;
+
+  IF NEW.location_type = 'magasin' AND COALESCE(NEW.actif, true) THEN
+    IF v_magasin.id IS NULL THEN
+      v_code := NEW.code;
+      IF EXISTS (SELECT 1 FROM magasins WHERE code = v_code) THEN
+        v_code := 'MAG-' || NEW.id;
+      END IF;
+      INSERT INTO magasins (location_id, code, nom, adresse, actif)
+      VALUES (NEW.id, v_code, NEW.nom, NEW.adresse, true);
+    ELSE
+      UPDATE magasins
+         SET nom = NEW.nom,
+             adresse = NEW.adresse,
+             actif = true,
+             code = CASE
+                      WHEN NEW.code IS DISTINCT FROM code
+                       AND NOT EXISTS (SELECT 1 FROM magasins o WHERE o.code = NEW.code AND o.id <> v_magasin.id)
+                      THEN NEW.code ELSE code END
+       WHERE id = v_magasin.id;
+    END IF;
+  ELSIF v_magasin.id IS NOT NULL AND v_magasin.actif THEN
+    IF EXISTS (SELECT 1 FROM sessions_caisse WHERE magasin_id = v_magasin.id AND statut = 'ouverte') THEN
+      RAISE EXCEPTION 'La caisse de « % » est ouverte : clôturez-la avant de passer cet emplacement en dépôt ou de le désactiver.', NEW.nom
+        USING ERRCODE = 'P0001';
+    END IF;
+    UPDATE magasins SET actif = false WHERE id = v_magasin.id;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_sync_magasin_caisse AFTER INSERT OR UPDATE OF code, nom, adresse, actif, location_type ON public.stock_locations FOR EACH ROW EXECUTE FUNCTION public.sync_magasin_caisse();
+
+
+--
+-- Lot 10-E (migration 116) : référence produit donnée quand elle est laissée vide.
+--
+
+CREATE SEQUENCE public.produit_reference_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Lot 07-A (migration 117) : la clé d'une vente comptoir est portée par sa facture.
+--
+
+CREATE UNIQUE INDEX uq_factures_cle_vente ON public.factures USING btree (cle_vente) WHERE (cle_vente IS NOT NULL);
+
+
+--
+-- Lot 09-A (migration 118) : une dépense ne s'enregistre qu'une fois.
+--
+
+CREATE UNIQUE INDEX uq_depenses_cle_saisie ON public.depenses USING btree (cle_saisie) WHERE (cle_saisie IS NOT NULL);
+
+
+--
+-- Lot 26-B (migration 119) : le journal d'audit ne s'écrit qu'en ajout.
+--
+
+CREATE FUNCTION public.audit_log_ajout_seul() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  RAISE EXCEPTION 'Journal d''audit : ajout seul (% refusé)', TG_OP
+    USING HINT = 'Une ligne du journal ne se modifie ni ne s''efface.';
+END;
+$$;
+
+CREATE TRIGGER trg_audit_log_ajout_seul BEFORE DELETE OR UPDATE ON public.audit_log FOR EACH ROW EXECUTE FUNCTION public.audit_log_ajout_seul();
+
+CREATE TRIGGER trg_audit_log_ajout_seul_vidage BEFORE TRUNCATE ON public.audit_log FOR EACH STATEMENT EXECUTE FUNCTION public.audit_log_ajout_seul();
+
+
+--
+-- Lot 26-A1 (migration 120) : une ligne de journal dit le geste entier.
+--
+
+CREATE INDEX idx_audit_log_document_numero ON public.audit_log USING btree (document_numero) WHERE (document_numero IS NOT NULL);
+
+CREATE INDEX idx_audit_log_table_record ON public.audit_log USING btree (table_name, record_id);
+
+
+--
+-- Lot 10-A/2 (migration 122) : le stock d'un produit n'a plus qu'une source.
+-- (121, reprise du stock fantôme, n'écrit que des données.)
+--
+
+CREATE FUNCTION public.produits_stock_verrou() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF pg_trigger_depth() > 1 THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'INSERT' THEN
+    IF COALESCE(NEW.stock, 0) <> 0 THEN
+      RAISE EXCEPTION 'Stock d''un produit : il entre par un mouvement à un emplacement, pas à la création (produit %).', NEW.reference
+        USING ERRCODE = 'check_violation',
+              HINT = 'Créer le produit à 0, puis un mouvement « Stock initial » à un emplacement.';
+    END IF;
+  ELSIF NEW.stock IS DISTINCT FROM OLD.stock THEN
+    RAISE EXCEPTION 'Stock d''un produit : il change par un mouvement à un emplacement, jamais directement (produit %).', NEW.reference
+      USING ERRCODE = 'check_violation',
+            HINT = 'Passer par stock_par_location (vente, réception, transfert, ajustement).';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_produits_stock_verrou BEFORE INSERT OR UPDATE OF stock ON public.produits FOR EACH ROW EXECUTE FUNCTION public.produits_stock_verrou();
+
+CREATE FUNCTION public.sync_produits_stock_emplacement() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  UPDATE produits p
+  SET stock = stock_vendable(p.id)
+  WHERE p.id IN (SELECT produit_id FROM stock_par_location WHERE location_id = NEW.id);
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_sync_produits_stock_emplacement AFTER UPDATE OF actif ON public.stock_locations FOR EACH ROW WHEN ((old.actif IS DISTINCT FROM new.actif)) EXECUTE FUNCTION public.sync_produits_stock_emplacement();
+
+
+--
+-- Lot 12-C (migration 123) : gestes de comptage d'inventaire, par compteur, clé unique.
+--
+
+CREATE TABLE public.inventaire_comptages (
+    id integer NOT NULL,
+    ligne_id integer NOT NULL,
+    utilisateur_id integer,
+    quantite integer NOT NULL,
+    mode text NOT NULL,
+    cle_client character varying(80),
+    cree_le timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT inventaire_comptages_mode_check CHECK ((mode = ANY (ARRAY['fixer'::text, 'ajouter'::text]))),
+    CONSTRAINT inventaire_comptages_quantite_check CHECK (((quantite >= 0) AND ((mode = 'fixer'::text) OR (quantite > 0))))
+);
+
+COMMENT ON TABLE public.inventaire_comptages IS 'Gestes de comptage d''inventaire (lot 12-C) : par compteur, dernière saisie + ajouts suivants ; clé unique contre le double scan.';
+
+CREATE SEQUENCE public.inventaire_comptages_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE public.inventaire_comptages_id_seq OWNED BY public.inventaire_comptages.id;
+
+ALTER TABLE ONLY public.inventaire_comptages ALTER COLUMN id SET DEFAULT nextval('public.inventaire_comptages_id_seq'::regclass);
+
+ALTER TABLE ONLY public.inventaire_comptages
+    ADD CONSTRAINT inventaire_comptages_pkey PRIMARY KEY (id);
+
+CREATE UNIQUE INDEX uq_inventaire_comptages_cle ON public.inventaire_comptages USING btree (cle_client) WHERE (cle_client IS NOT NULL);
+
+CREATE INDEX idx_inventaire_comptages_ligne ON public.inventaire_comptages USING btree (ligne_id, utilisateur_id, id);
+
+ALTER TABLE ONLY public.inventaire_comptages
+    ADD CONSTRAINT inventaire_comptages_ligne_id_fkey FOREIGN KEY (ligne_id) REFERENCES public.inventaire_lignes(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.inventaire_comptages
+    ADD CONSTRAINT inventaire_comptages_utilisateur_id_fkey FOREIGN KEY (utilisateur_id) REFERENCES public.utilisateurs(id) ON DELETE SET NULL;
+
+
+--
+-- Lot 15-C (migration 126) : chaque mouvement de stock garde sa valeur.
+--
+
+COMMENT ON COLUMN public.mouvements_stock.valeur IS
+  'Variation de la valeur du stock du site causée par ce mouvement (signée), lot 15-C. NULL : mouvement antérieur ou sans variation enregistrée.';
+COMMENT ON COLUMN public.mouvements_stock.cout_unitaire IS
+  'Valeur / quantité, arrondie (lot 15-C).';
+COMMENT ON COLUMN public.mouvements_stock.cmp_apres IS
+  'Coût moyen (CMP) du site après ce mouvement (lot 15-C).';
+COMMENT ON COLUMN public.mouvements_stock.utilisateur_id IS
+  'Auteur du geste quand l''application le connaît (réglage transactionnel hitek.acteur_id), sans clé étrangère : un compte supprimé garde ses mouvements.';
+
+CREATE TABLE public.stock_valeur_ouverture (
+    produit_id integer NOT NULL,
+    location_id integer NOT NULL,
+    quantite integer NOT NULL,
+    valeur numeric(15,2) NOT NULL,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT stock_valeur_ouverture_pkey PRIMARY KEY (produit_id, location_id)
+);
+
+COMMENT ON TABLE public.stock_valeur_ouverture IS
+  'Valeur de chaque ligne de stock au passage du lot 15-C : ouverture + somme des valeurs des mouvements = valeur_stock (contrôle de verifier-base.mjs).';
+
+CREATE OR REPLACE FUNCTION public.noter_valeur_en_attente() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  v_produit integer := COALESCE(NEW.produit_id, OLD.produit_id);
+  v_location integer := COALESCE(NEW.location_id, OLD.location_id);
+  dq integer := COALESCE(NEW.quantite, 0) - COALESCE(OLD.quantite, 0);
+  dv numeric := COALESCE(NEW.valeur_stock, 0) - COALESCE(OLD.valeur_stock, 0);
+  cle text;
+  attente jsonb;
+  courant jsonb;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    dq := -COALESCE(OLD.quantite, 0);
+    dv := -COALESCE(OLD.valeur_stock, 0);
+  ELSIF TG_OP = 'INSERT' THEN
+    dq := COALESCE(NEW.quantite, 0);
+    dv := COALESCE(NEW.valeur_stock, 0);
+  END IF;
+  IF dq = 0 AND dv = 0 THEN
+    RETURN NULL;
+  END IF;
+  cle := v_produit || ':' || v_location;
+  attente := COALESCE(NULLIF(current_setting('hitek.valeur_en_attente', true), '')::jsonb, '{}'::jsonb);
+  courant := COALESCE(attente -> cle, '[0, 0]'::jsonb);
+  attente := jsonb_set(
+    attente, ARRAY[cle],
+    jsonb_build_array((courant ->> 0)::integer + dq, (courant ->> 1)::numeric + dv)
+  );
+  PERFORM set_config('hitek.valeur_en_attente', attente::text, true);
+  RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER trg_stock_valeur_en_attente
+  AFTER INSERT OR DELETE OR UPDATE ON public.stock_par_location
+  FOR EACH ROW EXECUTE FUNCTION public.noter_valeur_en_attente();
+
+CREATE OR REPLACE FUNCTION public.valoriser_mouvement() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  cle text;
+  attente jsonb;
+  courant jsonb;
+  pq integer;
+  pv numeric;
+  part numeric;
+  acteur text;
+BEGIN
+  acteur := current_setting('hitek.acteur_id', true);
+  IF NEW.utilisateur_id IS NULL AND acteur ~ '^[0-9]{1,9}$' THEN
+    NEW.utilisateur_id := acteur::integer;
+  END IF;
+
+  IF NEW.valeur IS NOT NULL OR NEW.location_id IS NULL OR NEW.produit_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  cle := NEW.produit_id || ':' || NEW.location_id;
+  attente := NULLIF(current_setting('hitek.valeur_en_attente', true), '')::jsonb;
+  courant := attente -> cle;
+  IF courant IS NULL THEN
+    RETURN NEW;
+  END IF;
+  pq := (courant ->> 0)::integer;
+  pv := (courant ->> 1)::numeric;
+
+  IF NEW.quantite = pq THEN
+    part := pv;
+    attente := attente - cle;
+  ELSIF pq <> 0 AND NEW.quantite <> 0 AND sign(NEW.quantite) = sign(pq) AND abs(NEW.quantite) < abs(pq) THEN
+    part := round(pv * NEW.quantite / pq, 2);
+    attente := jsonb_set(attente, ARRAY[cle], jsonb_build_array(pq - NEW.quantite, pv - part));
+  ELSE
+    -- La quantité ne correspond pas à la variation en attente : on ne devine pas.
+    RETURN NEW;
+  END IF;
+
+  PERFORM set_config('hitek.valeur_en_attente', attente::text, true);
+  NEW.valeur := round(part, 2);
+  IF NEW.quantite <> 0 THEN
+    NEW.cout_unitaire := round(abs(part) / abs(NEW.quantite), 2);
+  END IF;
+  SELECT spl.cmp INTO NEW.cmp_apres
+  FROM public.stock_par_location spl
+  WHERE spl.produit_id = NEW.produit_id AND spl.location_id = NEW.location_id;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_mouvement_valeur
+  BEFORE INSERT ON public.mouvements_stock
+  FOR EACH ROW EXECUTE FUNCTION public.valoriser_mouvement();
+
+
+--
+-- Lot 12-D/1 (migration 127) : motif d'une correction de stock.
+--
+
+COMMENT ON COLUMN public.mouvements_stock.motif_code IS
+  'Motif d''une correction de stock (lot 12-D) : casse, vol, perime, consommation, don (sorties), trouve (entrée), erreur, inventaire (validation d''un inventaire). NULL : mouvement qui n''est pas une correction, ou antérieur.';
+
+
+
+--
+-- Lot 03-B (migration 130) : une facture se compte en francs entiers.
+--
+
+CREATE FUNCTION public.facture_francs_entiers() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF TG_OP = 'UPDATE' AND NEW.total IS NOT DISTINCT FROM OLD.total THEN
+    RETURN NEW;
+  END IF;
+  IF NEW.total <> trunc(NEW.total) THEN
+    RAISE EXCEPTION 'Facture % : montant en centimes refusé (total %). Une facture se compte en francs entiers.',
+      COALESCE(NEW.numero_facture, 'nouvelle'), NEW.total
+      USING ERRCODE = 'HK422';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_facture_francs_entiers
+  BEFORE INSERT OR UPDATE OF total ON public.factures
+  FOR EACH ROW EXECUTE FUNCTION public.facture_francs_entiers();
+
+CREATE FUNCTION public.ligne_facture_francs_entiers() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF TG_OP = 'UPDATE' AND NEW.total_ligne IS NOT DISTINCT FROM OLD.total_ligne THEN
+    RETURN NEW;
+  END IF;
+  IF NEW.total_ligne <> trunc(NEW.total_ligne) THEN
+    RAISE EXCEPTION 'Ligne de facture : montant en centimes refusé (%). Une facture se compte en francs entiers.',
+      NEW.total_ligne
+      USING ERRCODE = 'HK422';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_ligne_facture_francs_entiers
+  BEFORE INSERT OR UPDATE OF total_ligne ON public.document_lignes
+  FOR EACH ROW WHEN (NEW.document_type = 'facture')
+  EXECUTE FUNCTION public.ligne_facture_francs_entiers();
+
+
+--
+-- Lot 02-A (migration 131) : livré cumulé par ligne de devis.
+--
+
+CREATE FUNCTION public.devis_livraison(p_devis_id integer, p_exclure_bl integer DEFAULT NULL, p_statuts text[] DEFAULT NULL)
+RETURNS TABLE (devis_ligne_id integer, produit_id integer, quantite integer, livre integer)
+LANGUAGE sql STABLE
+AS $$
+  WITH bons AS (
+    SELECT b.id
+      FROM bons_livraison b
+     WHERE b.devis_id = p_devis_id
+       AND b.deleted_at IS NULL
+       AND b.statut <> 'annule'
+       AND (p_exclure_bl IS NULL OR b.id <> p_exclure_bl)
+       AND (p_statuts IS NULL OR b.statut::text = ANY (p_statuts))
+  ),
+  lie AS (
+    SELECT l.parent_ligne_id AS ligne_id, SUM(COALESCE(l.quantite_livree, l.quantite))::integer AS qte
+      FROM document_lignes l
+      JOIN bons ON bons.id = l.document_id
+     WHERE l.document_type = 'bl' AND l.parent_ligne_id IS NOT NULL
+     GROUP BY l.parent_ligne_id
+  ),
+  non_lie AS (
+    SELECT l.produit_id, SUM(COALESCE(l.quantite_livree, l.quantite))::integer AS qte
+      FROM document_lignes l
+      JOIN bons ON bons.id = l.document_id
+     WHERE l.document_type = 'bl' AND l.parent_ligne_id IS NULL AND l.produit_id IS NOT NULL
+     GROUP BY l.produit_id
+  ),
+  lignes AS (
+    SELECT dl.id,
+           dl.produit_id,
+           dl.quantite,
+           COALESCE(lie.qte, 0) AS livre_lie,
+           COALESCE(nl.qte, 0) AS non_lie,
+           GREATEST(dl.quantite - COALESCE(lie.qte, 0), 0) AS place,
+           COALESCE(SUM(GREATEST(dl.quantite - COALESCE(lie.qte, 0), 0)) OVER (
+             PARTITION BY dl.produit_id ORDER BY dl.id
+             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+           ), 0) AS place_avant,
+           ROW_NUMBER() OVER (PARTITION BY dl.produit_id ORDER BY dl.id DESC) = 1 AS derniere
+      FROM document_lignes dl
+      LEFT JOIN lie ON lie.ligne_id = dl.id
+      LEFT JOIN non_lie nl ON nl.produit_id = dl.produit_id
+     WHERE dl.document_type = 'devis' AND dl.document_id = p_devis_id
+  )
+  SELECT lignes.id,
+         lignes.produit_id,
+         lignes.quantite,
+         (lignes.livre_lie + CASE
+            WHEN lignes.non_lie <= lignes.place_avant THEN 0
+            WHEN lignes.derniere THEN lignes.non_lie - lignes.place_avant
+            ELSE LEAST(lignes.place, lignes.non_lie - lignes.place_avant)
+          END)::integer
+    FROM lignes
+   ORDER BY lignes.id;
+$$;
+
+COMMENT ON FUNCTION public.devis_livraison(integer, integer, text[]) IS
+  'Lot 02-A : unités livrées (bons vivants) par ligne de devis ; lignes d''anciens bons non rattachées réparties par produit. Reste = quantite - livre.';
+
+
+--
+-- Lot 05-A/2 (migration 134) : chaque ligne de retour rend une ligne vendue.
+--
+
+CREATE INDEX idx_retour_lignes_document_ligne ON public.retour_lignes USING btree (document_ligne_id);
+
+ALTER TABLE ONLY public.retour_lignes
+    ADD CONSTRAINT retour_lignes_document_ligne_id_fkey FOREIGN KEY (document_ligne_id) REFERENCES public.document_lignes(id) ON DELETE RESTRICT;
+
+COMMENT ON COLUMN public.retour_lignes.document_ligne_id IS
+  'Lot 05-A/2 : la ligne de facture rendue. NULL pour une ligne d''avant le lot que le rattrapage n''a pas pu rattacher (même produit sur plusieurs lignes).';
+
+CREATE FUNCTION public.retour_ligne_vendue() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF NEW.document_ligne_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM document_lignes dl
+     WHERE dl.id = NEW.document_ligne_id
+       AND dl.document_type = 'facture'
+       AND dl.document_id = NEW.facture_id
+       AND dl.produit_id = NEW.produit_id
+  ) THEN
+    RAISE EXCEPTION 'Une ligne de retour rend une ligne de sa facture, du même produit.'
+      USING ERRCODE = 'HK422';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_retour_ligne_vendue
+  BEFORE INSERT OR UPDATE OF document_ligne_id, facture_id, produit_id ON public.retour_lignes
+  FOR EACH ROW EXECUTE FUNCTION public.retour_ligne_vendue();
+
+CREATE FUNCTION public.retours_par_ligne(
+  p_facture_id integer,
+  p_exclure_retour integer DEFAULT NULL
+)
+RETURNS TABLE (ligne_id integer, produit_id integer, quantite integer, prix_unitaire numeric, total_ligne numeric, rendu integer)
+LANGUAGE sql STABLE
+AS $$
+  WITH rl AS (
+    SELECT l.document_ligne_id, l.produit_id, l.quantite
+      FROM retour_lignes l
+      JOIN retours r ON r.id = l.retour_id
+     WHERE l.facture_id = p_facture_id
+       AND r.statut IS DISTINCT FROM 'annule'
+       AND (p_exclure_retour IS NULL OR r.id <> p_exclure_retour)
+  ),
+  lie AS (
+    SELECT rl.document_ligne_id AS ligne_id, SUM(rl.quantite)::integer AS qte
+      FROM rl
+     WHERE rl.document_ligne_id IS NOT NULL
+     GROUP BY rl.document_ligne_id
+  ),
+  non_lie AS (
+    SELECT rl.produit_id, SUM(rl.quantite)::integer AS qte
+      FROM rl
+     WHERE rl.document_ligne_id IS NULL
+     GROUP BY rl.produit_id
+  ),
+  lignes AS (
+    SELECT dl.id,
+           dl.produit_id,
+           dl.quantite,
+           dl.prix_unitaire,
+           dl.total_ligne,
+           COALESCE(lie.qte, 0) AS rendu_lie,
+           COALESCE(nl.qte, 0) AS non_lie,
+           GREATEST(dl.quantite - COALESCE(lie.qte, 0), 0) AS place,
+           COALESCE(SUM(GREATEST(dl.quantite - COALESCE(lie.qte, 0), 0)) OVER (
+             PARTITION BY dl.produit_id ORDER BY dl.id
+             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+           ), 0) AS place_avant,
+           ROW_NUMBER() OVER (PARTITION BY dl.produit_id ORDER BY dl.id DESC) = 1 AS derniere
+      FROM document_lignes dl
+      LEFT JOIN lie ON lie.ligne_id = dl.id
+      LEFT JOIN non_lie nl ON nl.produit_id = dl.produit_id
+     WHERE dl.document_type = 'facture'
+       AND dl.document_id = p_facture_id
+  )
+  SELECT lignes.id,
+         lignes.produit_id,
+         lignes.quantite,
+         lignes.prix_unitaire,
+         lignes.total_ligne,
+         (lignes.rendu_lie + CASE
+            WHEN lignes.non_lie <= lignes.place_avant THEN 0
+            WHEN lignes.derniere THEN lignes.non_lie - lignes.place_avant
+            ELSE LEAST(lignes.place, lignes.non_lie - lignes.place_avant)
+          END)::integer
+    FROM lignes
+   ORDER BY lignes.id;
+$$;
+
+COMMENT ON FUNCTION public.retours_par_ligne(integer, integer) IS
+  'Lot 05-A/2 : unités rendues (retours non annulés) par ligne d''une facture (une ligne sans produit ne se rend pas : 0) ; lignes de retours d''avant non rattachées réparties par produit. Reste = quantite - rendu.';
+
+
+--
+-- Lot 19-A (migration 135) : une dette ne disparaît pas avec son contact.
+--
+
+COMMENT ON COLUMN public.tiers.archive_le IS
+  'Lot 19-A : date d''archivage. Archivé = absent des listes et des recherches de contacts ; fiche, compte, paiements et « Crédit clients » le gardent.';
+
+CREATE FUNCTION public.tiers_pieces(p_tiers_id integer)
+RETURNS TABLE (piece text, cote text, nombre bigint)
+LANGUAGE sql STABLE
+AS $$
+  SELECT p.piece, p.cote, p.nombre
+    FROM (
+      SELECT 'factures'::text, 'client'::text, (SELECT count(*) FROM public.factures WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'devis', 'client', (SELECT count(*) FROM public.devis WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'bons_livraison', 'client', (SELECT count(*) FROM public.bons_livraison WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'factures_avoir', 'client', (SELECT count(*) FROM public.factures_avoir WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'retours', 'client', (SELECT count(*) FROM public.retours WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'acomptes_clients', 'client', (SELECT count(*) FROM public.acomptes_clients WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'compte_client_lignes', 'client', (SELECT count(*) FROM public.compte_client_lignes WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'commandes_fournisseur', 'fournisseur', (SELECT count(*) FROM public.commandes_fournisseur WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'factures_fournisseur', 'fournisseur', (SELECT count(*) FROM public.factures_fournisseur WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'acomptes_fournisseur', 'fournisseur', (SELECT count(*) FROM public.acomptes_fournisseur WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'compte_fournisseur_lignes', 'fournisseur', (SELECT count(*) FROM public.compte_fournisseur_lignes WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'produits', 'fournisseur', (SELECT count(*) FROM public.produits WHERE fournisseur_id = p_tiers_id)
+      UNION ALL SELECT 'depenses', 'fournisseur', (SELECT count(*) FROM public.depenses WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'compensations', 'autre', (SELECT count(*) FROM public.compensations WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'ecritures_comptables', 'autre', (SELECT count(*) FROM public.ecritures_comptables WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'crm_interactions', 'autre', (SELECT count(*) FROM public.crm_interactions WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'crm_taches', 'autre', (SELECT count(*) FROM public.crm_taches WHERE tiers_id = p_tiers_id)
+      UNION ALL SELECT 'solde_client', 'client',
+        (SELECT count(*) FROM public.tiers t
+          WHERE t.id = p_tiers_id
+            AND (COALESCE(t.solde_client_actuel, 0) <> 0 OR COALESCE(t.acompte_client_disponible, 0) <> 0))
+      UNION ALL SELECT 'solde_fournisseur', 'fournisseur',
+        (SELECT count(*) FROM public.tiers t
+          WHERE t.id = p_tiers_id AND COALESCE(t.solde_fournisseur_actuel, 0) <> 0)
+    ) AS p (piece, cote, nombre)
+   WHERE p.nombre > 0;
+$$;
+
+COMMENT ON FUNCTION public.tiers_pieces(integer) IS
+  'Lot 19-A : pièces d''un contact, une ligne par table qui le désigne (toute ligne compte) et par solde en cache non nul. Seule définition : suppression, perte du rôle client, rattrapage de la 135, verifier-base.mjs.';
+
+
+--
+-- Lot 04-A (migration 136) : un seul solde client, juste partout.
+--
+
+ALTER TABLE ONLY public.acomptes_clients
+    ADD CONSTRAINT acomptes_clients_avoir_id_fkey FOREIGN KEY (avoir_id) REFERENCES public.factures_avoir(id) ON DELETE RESTRICT;
+
+CREATE UNIQUE INDEX ux_acomptes_clients_avoir ON public.acomptes_clients USING btree (avoir_id) WHERE (avoir_id IS NOT NULL);
+
+COMMENT ON COLUMN public.acomptes_clients.avoir_id IS
+  'Lot 04-A : avoir dont cet acompte est le reste après imputation (« Issu de l''avoir … »). Au relevé, l''avoir porte le crédit ; cet acompte n''en est que le reste à utiliser.';
+
+CREATE VIEW public.soldes_clients AS
+ SELECT t.id AS tiers_id,
+    (COALESCE(f.du, (0)::numeric))::numeric(15,2) AS factures_dues,
+    (COALESCE(a.reste, (0)::numeric))::numeric(15,2) AS acomptes_disponibles,
+    (COALESCE(v.credit, (0)::numeric))::numeric(15,2) AS avoirs_disponibles,
+    (((COALESCE(f.du, (0)::numeric) - COALESCE(a.reste, (0)::numeric)) - COALESCE(v.credit, (0)::numeric)))::numeric(15,2) AS solde
+   FROM (((public.tiers t
+     LEFT JOIN ( SELECT factures.tiers_id,
+            sum(factures.remaining_due) AS du
+           FROM public.factures
+          WHERE (((factures.statut)::text <> 'annulee'::text) AND (factures.deleted_at IS NULL))
+          GROUP BY factures.tiers_id) f ON ((f.tiers_id = t.id)))
+     LEFT JOIN ( SELECT acomptes_clients.tiers_id,
+            sum(acomptes_clients.montant_restant) AS reste
+           FROM public.acomptes_clients
+          WHERE (((acomptes_clients.statut)::text <> 'rembourse'::text) AND (acomptes_clients.deleted_at IS NULL))
+          GROUP BY acomptes_clients.tiers_id) a ON ((a.tiers_id = t.id)))
+     LEFT JOIN ( SELECT factures_avoir.tiers_id,
+            sum(((factures_avoir.total - factures_avoir.montant_impute) - factures_avoir.montant_rembourse)) AS credit
+           FROM public.factures_avoir
+          WHERE (((factures_avoir.statut)::text = ANY (ARRAY[('valide'::character varying)::text, ('utilise'::character varying)::text])) AND (factures_avoir.deleted_at IS NULL))
+          GROUP BY factures_avoir.tiers_id) v ON ((v.tiers_id = t.id)));
+
+COMMENT ON VIEW public.soldes_clients IS
+  'Lot 04-A, 05-B : seule définition du solde client = reste dû des factures non annulées − reste des acomptes − reste des avoirs validés (positif : le client doit). Liste et fiche des contacts, crédit, Relances, accueil, verifier-base.mjs.';
+
+COMMENT ON FUNCTION public.calculer_solde_client(integer) IS
+  'Lot 04-A : solde client de la vue soldes_clients (reste dû − acomptes − avoirs à utiliser).';
+
+CREATE FUNCTION public.mouvements_client(p_tiers_id integer)
+ RETURNS TABLE(date timestamp without time zone, type text, reference text, libelle text, debit numeric, credit numeric, montant_mention numeric, document_id integer, facture_id integer, ordre integer, ligne_id integer)
+    LANGUAGE sql STABLE
+    AS $$
+  -- Factures non annulées : débit.
+  SELECT f.date_facture::timestamp, 'facture_client'::text, f.numero_facture::text,
+         ('Facture ' || f.numero_facture)::text,
+         f.total::numeric, 0::numeric, NULL::numeric, f.id, f.id, 1, f.id
+    FROM public.factures f
+   WHERE f.tiers_id = p_tiers_id AND f.statut <> 'annulee' AND f.deleted_at IS NULL
+  UNION ALL
+  -- Paiements reçus, facture annulée comprise (l'argent reste au client).
+  -- L'application d'un acompte ou l'imputation d'un avoir n'est qu'une mention.
+  SELECT p.date_paiement::timestamp, 'paiement_client', COALESCE(p.reference, 'PAY-' || p.id)::text,
+         ('Paiement sur ' || f.numero_facture || CASE WHEN f.statut = 'annulee' THEN ' (facture annulée)' ELSE '' END)::text,
+         0, p.montant, NULL, p.id, f.id, 2, p.id
+    FROM public.paiements p
+    JOIN public.factures f ON f.id = p.facture_id
+   WHERE f.tiers_id = p_tiers_id AND f.deleted_at IS NULL
+     AND p.source <> 'acompte_application' AND p.avoir_id IS NULL
+  UNION ALL
+  -- Acomptes reçus et compensations : crédit. L'acompte né d'un avoir n'est
+  -- que le reste de l'avoir : c'est l'avoir qui porte le crédit.
+  SELECT a.date_acompte::timestamp,
+         CASE WHEN a.methode_paiement = 'compensation' THEN 'compensation_client' ELSE 'acompte_client' END,
+         COALESCE(a.reference_number, 'ACO-' || a.id)::text,
+         CASE WHEN a.methode_paiement = 'compensation' THEN 'Compensation' ELSE 'Acompte n° ' || a.id END,
+         0, a.montant, NULL, a.id, NULL::integer, 3, a.id
+    FROM public.acomptes_clients a
+   WHERE a.tiers_id = p_tiers_id AND a.deleted_at IS NULL AND a.avoir_id IS NULL
+  UNION ALL
+  -- Avoirs validés ou utilisés : crédit (imputation et remboursement suivent).
+  SELECT fa.date_avoir::timestamp, 'avoir_client', fa.numero_avoir::text, ('Avoir ' || fa.numero_avoir)::text,
+         0, fa.total, NULL, fa.id, fa.facture_origine_id, 4, fa.id
+    FROM public.factures_avoir fa
+   WHERE fa.tiers_id = p_tiers_id AND fa.statut IN ('valide', 'utilise') AND fa.deleted_at IS NULL
+  UNION ALL
+  -- Application d'un acompte, ancienne imputation d'un avoir (par l'acompte né
+  -- de l'avoir) : mention.
+  SELECT aa.date_application::timestamp, 'application_client',
+         COALESCE(fa.numero_avoir, 'ACO-' || a.id)::text,
+         CASE WHEN fa.id IS NOT NULL THEN 'Avoir ' || fa.numero_avoir || ' imputé sur ' || f.numero_facture
+              ELSE 'Acompte n° ' || a.id || ' appliqué sur ' || f.numero_facture END,
+         0, 0, aa.montant, f.id, f.id, 5, aa.id
+    FROM public.acompte_applications aa
+    JOIN public.acomptes_clients a ON a.id = aa.acompte_id
+    JOIN public.factures f ON f.id = aa.facture_id
+    LEFT JOIN public.factures_avoir fa ON fa.id = a.avoir_id
+   WHERE a.tiers_id = p_tiers_id AND a.deleted_at IS NULL AND f.deleted_at IS NULL
+  UNION ALL
+  -- Lot 05-B : imputation d'un avoir (paiement d'origine « avoir ») : mention.
+  SELECT p.date_paiement::timestamp, 'application_client', fa.numero_avoir::text,
+         ('Avoir ' || fa.numero_avoir || ' déduit de ' || f.numero_facture)::text,
+         0, 0, p.montant, f.id, f.id, 5, p.id
+    FROM public.paiements p
+    JOIN public.factures f ON f.id = p.facture_id
+    JOIN public.factures_avoir fa ON fa.id = p.avoir_id
+   WHERE f.tiers_id = p_tiers_id AND f.deleted_at IS NULL
+  UNION ALL
+  -- Remboursement d'un acompte : débit, un par remboursement (ligne de compte).
+  SELECT l.date_operation::timestamp, 'remboursement_acompte', l.document_numero::text,
+         ('Remboursement de l''acompte n° ' || a.id)::text,
+         l.montant_debit, 0, NULL, a.id, NULL, 6, l.id
+    FROM public.compte_client_lignes l
+    JOIN public.acomptes_clients a ON a.id = l.document_id AND l.document_numero = 'REMB-ACO-' || a.id
+   WHERE a.tiers_id = p_tiers_id AND a.deleted_at IS NULL
+     AND l.tiers_id = p_tiers_id AND l.type_operation = 'ajustement'
+  UNION ALL
+  -- Remboursé sans ligne de compte (remboursements anciens) : le reste, à la
+  -- date du premier remboursement.
+  SELECT COALESCE(a.date_remboursement, a.updated_at, a.date_acompte)::timestamp, 'remboursement_acompte',
+         ('REMB-ACO-' || a.id)::text, ('Remboursement de l''acompte n° ' || a.id)::text,
+         a.montant_rembourse - COALESCE(r.somme, 0), 0, NULL, a.id, NULL, 6, a.id
+    FROM public.acomptes_clients a
+    LEFT JOIN LATERAL (SELECT sum(l.montant_debit) AS somme
+                         FROM public.compte_client_lignes l
+                        WHERE l.tiers_id = a.tiers_id AND l.type_operation = 'ajustement'
+                          AND l.document_id = a.id AND l.document_numero = 'REMB-ACO-' || a.id) r ON true
+   WHERE a.tiers_id = p_tiers_id AND a.deleted_at IS NULL
+     AND a.montant_rembourse > COALESCE(r.somme, 0)
+  UNION ALL
+  -- Remboursement d'un avoir : débit, un par remboursement (lot 05-B : un
+  -- avoir remboursé en partie reste validé).
+  SELECT l.date_operation::timestamp, 'remboursement_avoir', l.document_numero::text,
+         ('Remboursement de l''avoir ' || fa.numero_avoir)::text,
+         l.montant_debit, 0, NULL, fa.id, NULL, 6, l.id
+    FROM public.compte_client_lignes l
+    JOIN public.factures_avoir fa ON fa.id = l.document_id AND l.document_numero = left('REMB-' || fa.numero_avoir, 100)
+   WHERE fa.tiers_id = p_tiers_id AND fa.statut IN ('valide', 'utilise') AND fa.deleted_at IS NULL
+     AND l.tiers_id = p_tiers_id AND l.type_operation = 'ajustement'
+$$;
+
+COMMENT ON FUNCTION public.mouvements_client(integer) IS
+  'Lot 04-A, 05-B : mouvements du compte client (relevé écran et PDF, contrôle de verifier-base.mjs). Σ (debit − credit) = solde de soldes_clients quand les restes suivent les mouvements ; application d''acompte et imputation d''avoir en mention (montant_mention). Trier par date, ordre, ligne_id.';
+
+
+--
+-- Lot 05-B (migration 137) : rembourser ce qui est payé, déduire ce qui est dû.
+--
+
+COMMENT ON COLUMN public.factures_avoir.montant_impute IS
+  'Lot 05-B : part de l''avoir déduite de factures (paiements d''origine « avoir », avoir_id = cet avoir). Reste = total − imputé − remboursé.';
+
+COMMENT ON COLUMN public.factures_avoir.montant_rembourse IS
+  'Lot 05-B : part de l''avoir rendue en argent au client (une ligne REMB-<numéro> au compte client par remboursement, journal d''audit « rembourser »).';
+
+ALTER TABLE ONLY public.factures_avoir
+    ADD CONSTRAINT factures_avoir_montants_utilises CHECK (
+        montant_impute >= 0 AND montant_rembourse >= 0 AND montant_impute + montant_rembourse <= total
+      );
+
+ALTER TABLE ONLY public.paiements
+    ADD CONSTRAINT paiements_avoir_id_fkey FOREIGN KEY (avoir_id) REFERENCES public.factures_avoir(id) ON DELETE RESTRICT;
+
+CREATE INDEX idx_paiements_avoir ON public.paiements USING btree (avoir_id) WHERE (avoir_id IS NOT NULL);
+
+COMMENT ON COLUMN public.paiements.avoir_id IS
+  'Lot 05-B : avoir déduit de la facture (origine et mode « avoir ») — pas un encaissement : ni caisse, ni reçu, ni statistiques d''encaissement.';
+
+ALTER TABLE ONLY public.paiements
+    ADD CONSTRAINT chk_paiement_avoir CHECK (
+        (((source)::text = 'avoir') = (avoir_id IS NOT NULL))
+        AND (((methode_paiement)::text = 'avoir') = ((source)::text = 'avoir'))
+        AND (((source)::text <> 'avoir') OR (session_caisse_id IS NULL AND mouvement_caisse_id IS NULL))
+      );
+
+CREATE FUNCTION public.argent_recu_facture(p_facture_id integer) RETURNS numeric
+    LANGUAGE sql STABLE
+    AS $$
+  SELECT GREATEST(0,
+           COALESCE(f.montant_paye, 0)
+         - COALESCE((SELECT sum(p.montant) FROM public.paiements p
+                      WHERE p.facture_id = f.id AND p.avoir_id IS NOT NULL), 0)
+         - COALESCE((SELECT sum(p.montant) FROM public.paiements p
+                       JOIN public.acompte_applications aa ON aa.paiement_id = p.id
+                       JOIN public.acomptes_clients a ON a.id = aa.acompte_id
+                      WHERE p.facture_id = f.id
+                        AND (a.avoir_id IS NOT NULL OR a.methode_paiement = 'compensation')), 0)
+         )::numeric(15,2)
+    FROM public.factures f
+   WHERE f.id = p_facture_id
+$$;
+
+COMMENT ON FUNCTION public.argent_recu_facture(integer) IS
+  'Lot 05-B : argent reçu pour une vente = payé − imputations d''avoir (nouvelles et anciennes) − applications d''acomptes nés d''une compensation. Borne des remboursements d''avoir (CreditNoteService.rembourser, verifier-base.mjs).';
+
+
+--
+-- Lot 05-D (migration 138) : ventes_nettes, seule définition du chiffre
+-- d'affaires et de la marge (lignes de facture moins lignes d'avoir).
+--
+
+CREATE VIEW public.ventes_nettes AS
+ SELECT 'facture'::text AS origine,
+    f.id AS piece_id,
+    (f.numero_facture)::text AS numero,
+    f.id AS facture_id,
+    (f.date_facture)::date AS jour,
+    f.tiers_id,
+    f.location_id,
+    dl.id AS ligne_id,
+    dl.produit_id,
+    (dl.quantite)::numeric AS quantite,
+    dl.total_ligne AS montant,
+    ((dl.quantite)::numeric * COALESCE(dl.prix_achat_unitaire, (0)::numeric)) AS cout
+   FROM (public.factures f
+     JOIN public.document_lignes dl ON ((((dl.document_type)::text = 'facture'::text) AND (dl.document_id = f.id))))
+  WHERE (((f.statut)::text <> 'annulee'::text) AND (f.deleted_at IS NULL))
+UNION ALL
+ SELECT 'facture'::text AS origine,
+    f.id AS piece_id,
+    (f.numero_facture)::text AS numero,
+    f.id AS facture_id,
+    (f.date_facture)::date AS jour,
+    f.tiers_id,
+    f.location_id,
+    NULL::integer AS ligne_id,
+    NULL::integer AS produit_id,
+    (0)::numeric AS quantite,
+    (f.total - COALESCE(( SELECT sum(dl.total_ligne) AS sum
+           FROM public.document_lignes dl
+          WHERE (((dl.document_type)::text = 'facture'::text) AND (dl.document_id = f.id))), (0)::numeric)) AS montant,
+    (0)::numeric AS cout
+   FROM public.factures f
+  WHERE (((f.statut)::text <> 'annulee'::text) AND (f.deleted_at IS NULL))
+UNION ALL
+ SELECT 'avoir'::text AS origine,
+    fa.id AS piece_id,
+    (fa.numero_avoir)::text AS numero,
+    fa.facture_origine_id AS facture_id,
+    fa.date_avoir AS jour,
+    fa.tiers_id,
+    COALESCE(fa.location_id, fo.location_id) AS location_id,
+    dl.id AS ligne_id,
+    dl.produit_id,
+        CASE
+            WHEN ((fa.retour_id IS NOT NULL) AND (dl.produit_id IS NOT NULL)) THEN (- (dl.quantite)::numeric)
+            ELSE (0)::numeric
+        END AS quantite,
+    (- dl.total_ligne) AS montant,
+        CASE
+            WHEN ((fa.retour_id IS NOT NULL) AND (dl.produit_id IS NOT NULL)) THEN (- round(((dl.quantite)::numeric * COALESCE(( SELECT pl.prix_achat_unitaire
+               FROM public.document_lignes pl
+              WHERE ((pl.id = dl.parent_ligne_id) AND ((pl.document_type)::text = 'facture'::text))), ( SELECT (sum(((ol.quantite)::numeric * COALESCE(ol.prix_achat_unitaire, (0)::numeric))) / (NULLIF(sum(ol.quantite), 0))::numeric)
+               FROM public.document_lignes ol
+              WHERE (((ol.document_type)::text = 'facture'::text) AND (ol.document_id = fa.facture_origine_id) AND (ol.produit_id = dl.produit_id))), (0)::numeric)), 2))
+            ELSE (0)::numeric
+        END AS cout
+   FROM ((public.factures_avoir fa
+     JOIN public.document_lignes dl ON ((((dl.document_type)::text = 'avoir'::text) AND (dl.document_id = fa.id))))
+     LEFT JOIN public.factures fo ON ((fo.id = fa.facture_origine_id)))
+  WHERE (((fa.statut)::text = ANY ((ARRAY['valide'::character varying, 'utilise'::character varying])::text[])) AND (fa.deleted_at IS NULL) AND ((fa.facture_origine_id IS NULL) OR (((fo.statut)::text <> 'annulee'::text) AND (fo.deleted_at IS NULL))))
+UNION ALL
+ SELECT 'avoir'::text AS origine,
+    fa.id AS piece_id,
+    (fa.numero_avoir)::text AS numero,
+    fa.facture_origine_id AS facture_id,
+    fa.date_avoir AS jour,
+    fa.tiers_id,
+    COALESCE(fa.location_id, fo.location_id) AS location_id,
+    NULL::integer AS ligne_id,
+    NULL::integer AS produit_id,
+    (0)::numeric AS quantite,
+    (- (fa.total - COALESCE(( SELECT sum(dl.total_ligne) AS sum
+           FROM public.document_lignes dl
+          WHERE (((dl.document_type)::text = 'avoir'::text) AND (dl.document_id = fa.id))), (0)::numeric))) AS montant,
+    (0)::numeric AS cout
+   FROM (public.factures_avoir fa
+     LEFT JOIN public.factures fo ON ((fo.id = fa.facture_origine_id)))
+  WHERE (((fa.statut)::text = ANY ((ARRAY['valide'::character varying, 'utilise'::character varying])::text[])) AND (fa.deleted_at IS NULL) AND ((fa.facture_origine_id IS NULL) OR (((fo.statut)::text <> 'annulee'::text) AND (fo.deleted_at IS NULL))));
+
+COMMENT ON VIEW public.ventes_nettes IS
+  'Lot 05-D : seule définition du chiffre d''affaires et de la marge. Lignes de facture (non annulée, non supprimée) et lignes d''avoir (validé ou utilisé, daté de son jour) en négatif, plus une ligne d''en-tête par pièce pour l''écart total − Σ lignes. Un avoir de retour rend la quantité et le coût de l''article revenu ; un avoir libre ne rend que son prix. Σ montant = Σ factures comptées − Σ avoirs comptés.';
+
+
+--
+-- Lot 05-C/1 (migration 139) : la boutique du retour et l'emplacement
+-- où chaque ligne est rentrée.
+--
+
+ALTER TABLE ONLY public.retours
+    ADD CONSTRAINT retours_location_id_fkey FOREIGN KEY (location_id) REFERENCES public.stock_locations(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.retour_lignes
+    ADD CONSTRAINT retour_lignes_location_id_fkey FOREIGN KEY (location_id) REFERENCES public.stock_locations(id) ON DELETE RESTRICT;
+
+
+--
+-- Lot 05-C/2 (migration 140) : un emplacement « Défectueux » par boutique,
+-- hors de la vente, des alertes et de la valeur vendable ; l'état de chaque
+-- ligne de retour. Les corps de update_produits_stock_from_locations(),
+-- sync_produits_stock_emplacement() et valeur_stock_au_cout() plus haut sont
+-- ceux de la migration. Corps identiques à la migration (contrôle 28-E).
+--
+
+ALTER TABLE public.stock_locations DROP CONSTRAINT stock_locations_location_type_check;
+ALTER TABLE public.stock_locations
+  ADD CONSTRAINT stock_locations_location_type_check
+  CHECK (location_type IN ('depot', 'magasin', 'defectueux'));
+
+ALTER TABLE public.stock_locations ADD COLUMN boutique_id integer;
+
+ALTER TABLE public.stock_locations
+  ADD CONSTRAINT stock_locations_boutique_id_fkey FOREIGN KEY (boutique_id)
+  REFERENCES public.stock_locations(id) ON DELETE CASCADE;
+
+ALTER TABLE public.stock_locations
+  ADD CONSTRAINT stock_locations_defectueux_boutique
+  CHECK ((location_type = 'defectueux') = (boutique_id IS NOT NULL));
+
+ALTER TABLE public.stock_locations
+  ADD CONSTRAINT stock_locations_defectueux_non_principal
+  CHECK (location_type <> 'defectueux' OR NOT COALESCE(est_principal, false));
+
+CREATE UNIQUE INDEX ux_stock_locations_defectueux_boutique
+  ON public.stock_locations USING btree (boutique_id) WHERE ((location_type)::text = 'defectueux'::text);
+
+COMMENT ON COLUMN public.stock_locations.boutique_id IS
+  'Lot 05-C/2 : la boutique d''un emplacement « Défectueux » (type defectueux) ; NULL pour une boutique ou un dépôt.';
+
+ALTER TABLE public.retour_lignes ADD COLUMN etat character varying(12) DEFAULT 'revendable'::character varying NOT NULL;
+
+ALTER TABLE public.retour_lignes
+  ADD CONSTRAINT retour_lignes_etat_check CHECK (etat IN ('revendable', 'defectueux'));
+
+COMMENT ON COLUMN public.retour_lignes.etat IS
+  'Lot 05-C/2 : revendable = remis en rayon dans la boutique du retour ; defectueux = rangé dans son emplacement « Défectueux », hors de la vente.';
+
+CREATE FUNCTION public.stock_vendable(p_produit_id integer) RETURNS integer
+    LANGUAGE sql STABLE
+    AS $$
+  SELECT COALESCE(SUM(spl.quantite), 0)::integer
+  FROM public.stock_par_location spl
+  JOIN public.stock_locations sl ON sl.id = spl.location_id
+  WHERE spl.produit_id = p_produit_id
+    AND sl.actif
+    AND sl.location_type <> 'defectueux'
+$$;
+
+COMMENT ON FUNCTION public.stock_vendable(integer) IS
+  'Lot 05-C/2 : stock vendable d''un produit (emplacements actifs, hors « Défectueux ») — seule définition, tenue dans produits.stock par les triggers.';
+
+CREATE FUNCTION public.valeur_stock_defectueux() RETURNS numeric
+    LANGUAGE sql STABLE
+    AS $$
+  SELECT COALESCE(SUM(spl.valeur_stock), 0)::numeric(15,2)
+  FROM public.stock_par_location spl
+  JOIN public.stock_locations sl ON sl.id = spl.location_id AND sl.actif
+  JOIN public.produits p ON p.id = spl.produit_id AND p.deleted_at IS NULL
+  WHERE sl.location_type = 'defectueux'
+$$;
+
+COMMENT ON FUNCTION public.valeur_stock_defectueux() IS
+  'Lot 05-C/2 : valeur au coût des articles rangés dans les emplacements « Défectueux » actifs (hors valeur vendable).';
+
+CREATE FUNCTION public.sync_emplacement_defectueux() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  v_def  stock_locations%ROWTYPE;
+  v_code varchar(20);
+  v_nom  varchar(100);
+BEGIN
+  IF NEW.location_type = 'defectueux' THEN
+    RETURN NEW;
+  END IF;
+  v_nom := left('Défectueux · ' || NEW.nom, 100);
+  SELECT * INTO v_def FROM stock_locations
+   WHERE boutique_id = NEW.id AND location_type = 'defectueux';
+
+  IF v_def.id IS NULL THEN
+    IF NEW.location_type = 'magasin' THEN
+      v_code := left('DEF-' || NEW.code, 20);
+      IF EXISTS (SELECT 1 FROM stock_locations WHERE code = v_code) THEN
+        v_code := 'DEF-' || NEW.id;
+      END IF;
+      INSERT INTO stock_locations (code, nom, adresse, location_type, boutique_id, actif, est_principal)
+      VALUES (v_code, v_nom, NEW.adresse, 'defectueux', NEW.id, COALESCE(NEW.actif, true), false);
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF v_def.actif AND NOT COALESCE(NEW.actif, true)
+     AND EXISTS (SELECT 1 FROM stock_par_location WHERE location_id = v_def.id AND quantite > 0) THEN
+    RAISE EXCEPTION 'Le Défectueux de « % » contient encore des articles : sortez-les du stock avant de désactiver la boutique.', NEW.nom
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  UPDATE stock_locations
+     SET nom = v_nom,
+         adresse = NEW.adresse,
+         actif = COALESCE(NEW.actif, true)
+   WHERE id = v_def.id
+     AND (nom IS DISTINCT FROM v_nom
+          OR adresse IS DISTINCT FROM NEW.adresse
+          OR actif IS DISTINCT FROM COALESCE(NEW.actif, true));
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_sync_emplacement_defectueux AFTER INSERT OR UPDATE OF nom, adresse, actif, location_type ON public.stock_locations FOR EACH ROW EXECUTE FUNCTION public.sync_emplacement_defectueux();
+
+
+--
+-- Lot 16-A (migration 141) : données seulement — les factures fournisseur
+-- créées automatiquement à la commande sont annulées et contre-passées ; une
+-- base neuve n'en a pas.
+--
+
+--
+-- Lot 16-B (migration 142) : six statuts de commande en sens unique, et qui
+-- a annulé ou soldé, quand, pourquoi.
+--
+
+ALTER TABLE public.commandes_fournisseur DROP CONSTRAINT IF EXISTS commandes_fournisseur_statut_check;
+ALTER TABLE public.commandes_fournisseur DROP CONSTRAINT IF EXISTS commandes_fournisseur_cloture_check;
+
+ALTER TABLE public.commandes_fournisseur
+  ADD COLUMN IF NOT EXISTS cloture_par integer,
+  ADD COLUMN IF NOT EXISTS cloture_le timestamp without time zone,
+  ADD COLUMN IF NOT EXISTS motif_cloture text;
+
+COMMENT ON COLUMN public.commandes_fournisseur.cloture_par IS
+  'Lot 16-B : utilisateur qui a annulé ou soldé la commande (sans clé étrangère, comme audit_log).';
+COMMENT ON COLUMN public.commandes_fournisseur.motif_cloture IS
+  'Lot 16-B : pourquoi la commande est annulée ou soldée (facultatif).';
+
+ALTER TABLE public.commandes_fournisseur ALTER COLUMN statut SET DEFAULT 'brouillon';
+ALTER TABLE public.commandes_fournisseur ALTER COLUMN statut SET NOT NULL;
+
+ALTER TABLE public.commandes_fournisseur
+  ADD CONSTRAINT commandes_fournisseur_statut_check CHECK (
+    statut IN ('brouillon', 'envoyee', 'recue_partiel', 'recue', 'soldee', 'annulee')
+  );
+
+ALTER TABLE public.commandes_fournisseur
+  ADD CONSTRAINT commandes_fournisseur_cloture_check CHECK (
+    statut IN ('annulee', 'soldee')
+    OR (cloture_par IS NULL AND cloture_le IS NULL AND motif_cloture IS NULL)
+  );
+
+
+--
+-- Lot 17-A (migration 143) : une réception n'entre qu'une fois — clé de
+-- saisie, et une réception appartient à une commande qui existe.
+--
+
+ALTER TABLE public.receptions
+  ADD COLUMN IF NOT EXISTS cle_saisie varchar(80),
+  ADD COLUMN IF NOT EXISTS empreinte_saisie varchar(64);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_receptions_cle_saisie ON public.receptions (cle_saisie) WHERE cle_saisie IS NOT NULL;
+
+ALTER TABLE ONLY public.receptions
+    ADD CONSTRAINT receptions_commande_id_fkey FOREIGN KEY (commande_id) REFERENCES public.commandes_fournisseur(id) ON DELETE RESTRICT;
 
 
 --

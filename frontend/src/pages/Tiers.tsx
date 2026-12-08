@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { Download, MoreHorizontal, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { Archive, ArchiveRestore, Download, MoreHorizontal, Pencil, Plus, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { tiersService } from '../services/api';
 import type { Tiers } from '../types';
@@ -22,7 +22,7 @@ import { ResponsiveTable, DataCard, DataCardRow } from '@/components/ui/responsi
 import { ListSkeleton } from '@/components/ui/skeleton';
 import { Spinner } from '@/components/ui/loading';
 import { QueryState } from '@/components/ui/query-state';
-import { ToggleChip } from '@/components/ui/choice-chips';
+import { ChoiceGroup, ToggleChip } from '@/components/ui/choice-chips';
 import { Money } from '@/components/ui/money';
 import { DocumentCode } from '@/components/ui/document-code';
 import { FieldError, fieldErrorProps } from '@/components/ui/field-error';
@@ -37,8 +37,9 @@ import {
 import { TiersRoleBadge, TIERS_ROLE_LABEL } from '@/components/TiersRoleBadge';
 import { useExportExcel } from '../hooks/useExportExcel';
 import { getErrorMessage } from '@/utils/errors';
-import { formatCurrency, formatNumber, toNumber } from '@/utils/format';
+import { formatCurrency, formatDate, formatNumber, toNumber } from '@/utils/format';
 import { balanceDirection } from '@/utils/ledger';
+import { DESCRIPTION_ARCHIVAGE } from '@/utils/contacts';
 
 type RoleFilter = 'all' | 'client' | 'fournisseur' | 'mixte';
 type TiersSortKey = 'code' | 'raison_sociale' | 'solde_client_actuel' | 'solde_fournisseur_actuel';
@@ -46,6 +47,28 @@ type ContactFormErrors = Partial<Record<'raison_sociale' | 'email' | 'credit_max
 
 /** Plafond maximal accepté par le serveur (`createTiersSchema.credit_max`). */
 const CREDIT_MAX_LIMIT = 15_000_000;
+
+/**
+ * Lot 06-A : le crédit se donne. `credit_max` vaut 0 (pas de crédit, le
+ * défaut), un plafond, ou `null` (sans limite, un choix explicite).
+ */
+type CreditMode = 'aucun' | 'plafond' | 'sans_limite';
+const CREDIT_OPTIONS: ReadonlyArray<{ value: CreditMode; label: string }> = [
+  { value: 'aucun', label: 'Pas de crédit' },
+  { value: 'plafond', label: 'Plafond' },
+  { value: 'sans_limite', label: 'Sans limite' },
+];
+const CREDIT_HELP: Record<CreditMode, string> = {
+  aucun: 'Le client paie comptant : une facture impayée ou un bon de livraison à son nom est refusé',
+  plafond: `Une vente à crédit qui ferait dépasser ce montant est refusée. Maximum : ${formatCurrency(CREDIT_MAX_LIMIT)}.`,
+  sans_limite: 'Les ventes à crédit ne sont jamais refusées pour leur montant',
+};
+
+/** Le mode d'un contact enregistré : `null` est un choix, pas un 0. */
+function creditModeOf(creditMax: unknown): CreditMode {
+  if (creditMax === null) return 'sans_limite';
+  return (toNumber(creditMax as number | string | undefined) ?? 0) > 0 ? 'plafond' : 'aucun';
+}
 
 const PAGE_SIZE = 20;
 /** L'export parcourt la liste filtrée par pages de 100 (maximum du serveur). */
@@ -82,7 +105,8 @@ const BLANK_FORM = {
   rccm: '',
   est_client: true,
   est_fournisseur: false,
-  credit_max: '0',
+  credit_mode: 'aucun' as CreditMode,
+  credit_max: '',
   delai_livraison: 7,
   notes: '',
 };
@@ -136,13 +160,16 @@ function RoleTags({ t }: { t: ContactRow }) {
 export default function TiersPage() {
   const confirm = useConfirm();
   const { hasRole } = useAuth();
-  const canDelete = hasRole('admin');
+  // Lot 19-A : un contact ne se supprime plus depuis la liste, il s'archive
+  // (gérant et admin : l'API refuse les autres rôles).
+  const canArchive = hasRole('admin', 'manager');
   const { exportToExcel } = useExportExcel();
 
   const [tiers, setTiers] = useState<ContactRow[]>([]);
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [role, setRole] = useState<RoleFilter>('all');
+  const [archives, setArchives] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [page, setPage] = useState(1);
@@ -175,6 +202,7 @@ export default function TiersPage() {
       const res = (await tiersService.getAll({
         search: debouncedSearch,
         role,
+        archives,
         page,
         limit: PAGE_SIZE,
         sort: sort?.key,
@@ -194,7 +222,7 @@ export default function TiersPage() {
     } finally {
       if (seq === requestSeq.current) setLoading(false);
     }
-  }, [debouncedSearch, role, page, sort]);
+  }, [debouncedSearch, role, archives, page, sort]);
 
   useEffect(() => {
     void loadTiers();
@@ -205,10 +233,16 @@ export default function TiersPage() {
     setPage(1);
   };
 
+  const changeArchives = (value: boolean) => {
+    setArchives(value);
+    setPage(1);
+  };
+
   const clearFilters = () => {
     setSearch('');
     setDebouncedSearch('');
     setRole('all');
+    setArchives(false);
     setPage(1);
   };
 
@@ -225,6 +259,7 @@ export default function TiersPage() {
         const res = (await tiersService.getAll({
           search: debouncedSearch,
           role,
+          archives,
           page: p,
           limit: EXPORT_PAGE_SIZE,
           sort: sort?.key,
@@ -289,12 +324,16 @@ export default function TiersPage() {
       rccm: t.rccm || '',
       est_client: t.est_client,
       est_fournisseur: t.est_fournisseur,
-      credit_max: String(Math.round(toNumber(t.credit_max) ?? 0)),
+      credit_mode: creditModeOf(t.credit_max),
+      credit_max: creditModeOf(t.credit_max) === 'plafond' ? String(Math.round(toNumber(t.credit_max) ?? 0)) : '',
       delai_livraison: t.delai_livraison || 7,
       notes: t.notes || '',
     });
     setShowForm(true);
   };
+
+  /** Le client comptoir (code PASS) n'achète jamais à crédit : pas de choix. */
+  const estComptoir = editing?.code === 'PASS';
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -306,8 +345,13 @@ export default function TiersPage() {
     if (formData.email.trim() && !EMAIL_RE.test(formData.email.trim())) {
       nextErrors.email = 'Saisissez une adresse e-mail valide (ex. : nom@entreprise.ci).';
     }
-    if (formData.est_client && (creditMax < 0 || creditMax > CREDIT_MAX_LIMIT)) {
-      nextErrors.credit_max = `Le plafond doit être compris entre 0 et ${formatCurrency(CREDIT_MAX_LIMIT)}.`;
+    if (
+      formData.est_client &&
+      !estComptoir &&
+      formData.credit_mode === 'plafond' &&
+      (creditMax <= 0 || creditMax > CREDIT_MAX_LIMIT)
+    ) {
+      nextErrors.credit_max = `Saisissez un plafond entre 1 FCFA et ${formatCurrency(CREDIT_MAX_LIMIT)}.`;
     }
     if (!formData.est_client && !formData.est_fournisseur) {
       nextErrors.roles = 'Cochez au moins un type : client ou fournisseur.';
@@ -326,11 +370,20 @@ export default function TiersPage() {
       return;
     }
 
+    // Lot 06-A : « sans limite » part en `null` — un 0 couperait le crédit.
+    const { credit_mode: creditMode, ...champs } = formData;
     const payload = {
-      ...formData,
+      ...champs,
       raison_sociale: formData.raison_sociale.trim(),
       email: formData.email.trim(),
-      credit_max: formData.est_client ? creditMax : 0,
+      credit_max:
+        !formData.est_client || estComptoir
+          ? 0
+          : creditMode === 'sans_limite'
+            ? null
+            : creditMode === 'plafond'
+              ? creditMax
+              : 0,
     };
 
     setSaving(true);
@@ -347,28 +400,39 @@ export default function TiersPage() {
     }
   };
 
-  const handleDelete = async (t: ContactRow) => {
+  // Lot 19-A : archiver garde le contact, ses pièces et sa dette ; seul son
+  // nom sort des listes et des recherches.
+  const handleArchive = async (t: ContactRow) => {
     if (
       !(await confirm({
-        title: `Supprimer le contact «\u00A0${contactName(t)}\u00A0» ?`,
-        description:
-          'Il disparaîtra des listes et des recherches. Ses factures, paiements et acomptes existants sont conservés.',
-        confirmLabel: 'Supprimer le contact',
-        destructive: true,
+        title: `Archiver le contact «\u00A0${contactName(t)}\u00A0» ?`,
+        description: DESCRIPTION_ARCHIVAGE,
+        confirmLabel: 'Archiver le contact',
       }))
     )
       return;
     try {
-      await tiersService.delete(t.id);
-      toast.success('Contact supprimé');
+      await tiersService.archiver(t.id);
+      toast.success('Contact archivé : il n’apparaît plus dans les listes ni les recherches');
       void loadTiers();
     } catch (err) {
-      toast.error(getErrorMessage(err, 'Impossible de supprimer ce contact.'));
+      toast.error(getErrorMessage(err, 'Impossible d’archiver ce contact. Réessayez.'));
     }
   };
 
-  const hasFilters = !!debouncedSearch || role !== 'all';
-  const status = loading || error ? '' : total === 0 ? 'Aucun contact' : `${formatNumber(total)} ${total > 1 ? 'contacts' : 'contact'}`;
+  const handleReactivate = async (t: ContactRow) => {
+    try {
+      await tiersService.reactiver(t.id);
+      toast.success(`«\u00A0${contactName(t)}\u00A0» revient dans les listes et les recherches`);
+      void loadTiers();
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Impossible de réactiver ce contact. Réessayez.'));
+    }
+  };
+
+  const hasFilters = !!debouncedSearch || role !== 'all' || archives;
+  const unite = (n: number) => `${n > 1 ? 'contacts' : 'contact'}${archives ? (n > 1 ? ' archivés' : ' archivé') : ''}`;
+  const status = loading || error ? '' : total === 0 ? `Aucun ${unite(1)}` : `${formatNumber(total)} ${unite(total)}`;
 
   const rowActions = (t: ContactRow, touch: boolean) => (
     <>
@@ -381,7 +445,7 @@ export default function TiersPage() {
       >
         <Pencil className="h-4 w-4" aria-hidden="true" />
       </Button>
-      {canDelete && (
+      {canArchive && t.code !== 'PASS' && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
@@ -394,13 +458,17 @@ export default function TiersPage() {
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
-            <DropdownMenuItem
-              className={touch ? 'min-h-11 gap-2 text-danger-700 focus:text-danger-800' : 'gap-2 text-danger-700 focus:text-danger-800'}
-              onSelect={() => void handleDelete(t)}
-            >
-              <Trash2 className="h-4 w-4" aria-hidden="true" />
-              Supprimer le contact
-            </DropdownMenuItem>
+            {t.archive_le ? (
+              <DropdownMenuItem className={touch ? 'min-h-11 gap-2' : 'gap-2'} onSelect={() => void handleReactivate(t)}>
+                <ArchiveRestore className="h-4 w-4" aria-hidden="true" />
+                Réactiver le contact
+              </DropdownMenuItem>
+            ) : (
+              <DropdownMenuItem className={touch ? 'min-h-11 gap-2' : 'gap-2'} onSelect={() => void handleArchive(t)}>
+                <Archive className="h-4 w-4" aria-hidden="true" />
+                Archiver le contact
+              </DropdownMenuItem>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
       )}
@@ -408,15 +476,19 @@ export default function TiersPage() {
   );
 
   const emptyTitle = debouncedSearch
-    ? `Aucun contact ne correspond à «\u00A0${debouncedSearch}\u00A0»`
-    : role !== 'all'
-      ? 'Aucun contact de ce type'
-      : 'Aucun contact pour le moment';
+    ? `Aucun ${unite(1)} ne correspond à «\u00A0${debouncedSearch}\u00A0»`
+    : archives
+      ? 'Aucun contact archivé'
+      : role !== 'all'
+        ? 'Aucun contact de ce type'
+        : 'Aucun contact pour le moment';
   const emptyDescription = debouncedSearch
     ? 'Cherchez par nom, téléphone, NIF ou code'
-    : role !== 'all'
-      ? 'Aucun contact ne correspond au type choisi'
-      : 'Ajoutez vos clients et fournisseurs pour les facturer et suivre leur solde';
+    : archives
+      ? 'Un contact archivé sort des listes et des recherches : il se retrouve ici'
+      : role !== 'all'
+        ? 'Aucun contact ne correspond au type choisi'
+        : 'Ajoutez vos clients et fournisseurs pour les facturer et suivre leur solde';
   const emptyAction = hasFilters ? (
     <Button variant="outline" onClick={clearFilters} className="gap-1.5">
       <X className="h-4 w-4" aria-hidden="true" /> {debouncedSearch ? 'Effacer la recherche' : 'Afficher tous les contacts'}
@@ -466,12 +538,17 @@ export default function TiersPage() {
               className="pl-10"
             />
           </div>
-          <div className="flex flex-wrap gap-2" role="group" aria-label="Filtrer par type de contact">
-            {ROLE_FILTERS.map((f) => (
-              <ToggleChip key={f.value} pressed={role === f.value} onPressedChange={() => changeRole(f.value)}>
-                {f.label}
-              </ToggleChip>
-            ))}
+          <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-2" role="group" aria-label="Filtrer par type de contact">
+              {ROLE_FILTERS.map((f) => (
+                <ToggleChip key={f.value} pressed={role === f.value} onPressedChange={() => changeRole(f.value)}>
+                  {f.label}
+                </ToggleChip>
+              ))}
+            </div>
+            <ToggleChip pressed={archives} onPressedChange={changeArchives}>
+              Archivés
+            </ToggleChip>
           </div>
           {hasFilters && (
             <Button variant="ghost" onClick={clearFilters} className="gap-1.5 self-start text-muted-foreground lg:ms-auto lg:self-auto">
@@ -535,6 +612,9 @@ export default function TiersPage() {
                             {t.raison_sociale}
                           </Link>
                           {t.prenom && <div className="text-xs text-muted-foreground">{t.prenom}</div>}
+                          {t.archive_le && (
+                            <div className="text-xs text-muted-foreground">Archivé le {formatDate(t.archive_le)}</div>
+                          )}
                         </TableCell>
                         <TableCell>
                           <div className="whitespace-nowrap">{t.telephone || '—'}</div>
@@ -576,6 +656,7 @@ export default function TiersPage() {
                   <DataCardRow label="Code" value={<DocumentCode className="text-xs">{t.code}</DocumentCode>} />
                   <DataCardRow label="Coordonnées" value={t.telephone || t.email || '—'} />
                   <DataCardRow label="Solde net" value={<NetBalance t={t} align="inline" />} numeric />
+                  {t.archive_le && <DataCardRow label="Archivé le" value={formatDate(t.archive_le)} />}
                 </DataCard>
               ))}
             />
@@ -602,6 +683,11 @@ export default function TiersPage() {
             <DialogDescription>Les champs marqués d’un * sont obligatoires</DialogDescription>
           </DialogHeader>
           <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+            {estComptoir && (
+              <p className="text-sm text-muted-foreground">
+                Le client comptoir sert aux ventes de passage : il garde son nom, reste client et paie toujours comptant
+              </p>
+            )}
             <div className="space-y-1.5">
               <Label htmlFor="tiers-raison-sociale">
                 Nom ou raison sociale <RequiredMark />
@@ -614,6 +700,7 @@ export default function TiersPage() {
                   setFormErrors((p) => ({ ...p, raison_sociale: undefined }));
                 }}
                 autoComplete="organization"
+                disabled={estComptoir}
                 {...fieldErrorProps('tiers-raison-sociale', formErrors.raison_sociale)}
               />
               <FieldError id="tiers-raison-sociale">{formErrors.raison_sociale}</FieldError>
@@ -623,6 +710,7 @@ export default function TiersPage() {
                 <Label htmlFor="tiers-prenom">Prénom ou personne à contacter</Label>
                 <Input
                   id="tiers-prenom"
+                  disabled={estComptoir}
                   value={formData.prenom}
                   onChange={(e) => setFormData((p) => ({ ...p, prenom: e.target.value }))}
                 />
@@ -682,6 +770,7 @@ export default function TiersPage() {
                 <label htmlFor="tiers-role-client" className="flex min-h-9 cursor-pointer items-center gap-2 text-sm">
                   <Checkbox
                     id="tiers-role-client"
+                    disabled={estComptoir}
                     checked={formData.est_client}
                     onChange={(e) => {
                       setFormData((p) => ({ ...p, est_client: e.target.checked }));
@@ -694,6 +783,7 @@ export default function TiersPage() {
                 <label htmlFor="tiers-role-fournisseur" className="flex min-h-9 cursor-pointer items-center gap-2 text-sm">
                   <Checkbox
                     id="tiers-role-fournisseur"
+                    disabled={estComptoir}
                     checked={formData.est_fournisseur}
                     onChange={(e) => {
                       setFormData((p) => ({ ...p, est_fournisseur: e.target.checked }));
@@ -707,27 +797,42 @@ export default function TiersPage() {
               <FieldError id="tiers-roles">{formErrors.roles}</FieldError>
             </fieldset>
 
-            {formData.est_client && (
-              <div className="space-y-1.5">
-                <Label htmlFor="tiers-credit-max">Plafond de crédit (FCFA)</Label>
-                <MoneyInput
-                  id="tiers-credit-max"
-                  value={formData.credit_max}
-                  onChange={(v) => {
-                    setFormData((p) => ({ ...p, credit_max: v }));
+            {formData.est_client && !estComptoir && (
+              <div className="space-y-3">
+                <ChoiceGroup<CreditMode>
+                  label="Crédit"
+                  value={formData.credit_mode}
+                  onValueChange={(mode) => {
+                    setFormData((p) => ({ ...p, credit_mode: mode }));
                     setFormErrors((p) => ({ ...p, credit_max: undefined }));
                   }}
-                  placeholder="0"
-                  aria-invalid={formErrors.credit_max ? true : undefined}
-                  aria-describedby={
-                    formErrors.credit_max ? 'tiers-credit-max-help tiers-credit-max-error' : 'tiers-credit-max-help'
-                  }
+                  options={CREDIT_OPTIONS}
+                  aria-describedby="tiers-credit-help"
                 />
-                <p id="tiers-credit-max-help" className="text-xs text-muted-foreground">
-                  Laissez 0 pour ne fixer aucune limite. Au-delà du plafond, les bons de livraison et factures à crédit de ce
-                  client sont refusés. Maximum : {formatCurrency(CREDIT_MAX_LIMIT)}.
+                {formData.credit_mode === 'plafond' && (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="tiers-credit-max">
+                      Plafond de crédit (FCFA) <RequiredMark />
+                    </Label>
+                    <MoneyInput
+                      id="tiers-credit-max"
+                      value={formData.credit_max}
+                      onChange={(v) => {
+                        setFormData((p) => ({ ...p, credit_max: v }));
+                        setFormErrors((p) => ({ ...p, credit_max: undefined }));
+                      }}
+                      placeholder="500 000"
+                      aria-invalid={formErrors.credit_max ? true : undefined}
+                      aria-describedby={
+                        formErrors.credit_max ? 'tiers-credit-help tiers-credit-max-error' : 'tiers-credit-help'
+                      }
+                    />
+                    <FieldError id="tiers-credit-max">{formErrors.credit_max}</FieldError>
+                  </div>
+                )}
+                <p id="tiers-credit-help" className="text-xs text-muted-foreground">
+                  {CREDIT_HELP[formData.credit_mode]}
                 </p>
-                <FieldError id="tiers-credit-max">{formErrors.credit_max}</FieldError>
               </div>
             )}
 

@@ -72,7 +72,7 @@ describe('Dépôt : des quantités, pas d’argent (E2) — et stocke_ici', () =
     } as any);
     commandeId = commande.id;
     commandeIds.push(commandeId);
-    await commandeService.updateStatut(commandeId, 'validee');
+    await commandeService.updateStatut(commandeId, 'envoyee');
   });
 
   afterAll(async () => {
@@ -220,13 +220,19 @@ describe('Dépôt : des quantités, pas d’argent (E2) — et stocke_ici', () =
     const res = await request(app).get(`/api/produits/${produitId}/info-achat`).set(as('depot_staff'));
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({ prix_achat: null, price_stats: null, top_buyer: null });
-    const history = res.body.data.order_history as any[];
+    // Lot 16-A : un achat est une réception (ou une facture saisie seule),
+    // jamais une ligne de commande — les 2 puis 1 reçus plus haut.
+    const history = res.body.data.purchase_history as any[];
     expect(history.length).toBeGreaterThan(0);
     for (const h of history) expect(h).not.toHaveProperty('prix_unitaire');
-    expect(history.map((h) => h.quantite)).toContain(5);
+    expect(history.map((h) => h.quantite)).toContain(2);
+    expect(history.map((h) => h.quantite)).not.toContain(5);
+    expect(history.every((h) => h.source === 'reception')).toBe(true);
+    expect(res.body.data).not.toHaveProperty('order_history');
 
     const gerant = await request(app).get(`/api/produits/${produitId}/info-achat`).set(as('manager'));
-    expect((gerant.body.data.order_history as any[]).every((h) => h.prix_unitaire === 1000)).toBe(true);
+    expect((gerant.body.data.purchase_history as any[]).every((h) => h.prix_unitaire === 1000)).toBe(true);
+    expect(gerant.body.data.price_stats).toMatchObject({ total_achats: 2, prix_min: 1000, prix_max: 1000 });
   });
 
   it('le dépôt ne change pas un prix qu’il ne voit pas', async () => {

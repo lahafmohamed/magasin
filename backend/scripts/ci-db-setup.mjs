@@ -19,6 +19,8 @@
  *   ADMIN_USERNAME ADMIN_PASSWORD ADMIN_EMAIL ADMIN_FULLNAME
  *   ADMIN_MUST_CHANGE_PASSWORD=true   (force le changement au 1er login)
  *   MAGASIN_CODE MAGASIN_NAME
+ *   MODE_DEMO=true   (instance de démonstration : seule une base marquée peut
+ *                     être vidée par seed-hitek-demo.mjs — lot 28-G1)
  * Defaults are the historical CI values — CI behaviour is unchanged.
  */
 import { readFileSync } from 'node:fs';
@@ -53,15 +55,26 @@ const client = new pg.Client({
   database: databaseName,
 });
 
-/** Strip psql meta-commands (\restrict et al. from pg_dump 18) — not SQL. */
+/**
+ * Strip psql meta-commands (\restrict et al. from pg_dump 18) — not SQL — and
+ * the `SET transaction_timeout` line of the dump preamble: that setting only
+ * exists since PostgreSQL 17, and a client server on 16 refused the whole
+ * baseline on it (« unrecognized configuration parameter »).
+ */
 function loadSql(file) {
   return readFileSync(path.join(dbDir, file), 'utf8')
     .split('\n')
-    .filter((line) => !line.startsWith('\\'))
+    .filter((line) => !line.startsWith('\\') && !/^SET transaction_timeout\b/.test(line))
     .join('\n');
 }
 
 await client.connect();
+// Lot 28-I : DB_OWNER_ROLE = rôle propriétaire de la base (sans connexion).
+// L'utilisateur de déploiement, membre de ce rôle, s'y connecte par le socket
+// et agit en son nom : l'API (rôle de backend/.env) ne crée ni ne supprime rien.
+if (process.env.DB_OWNER_ROLE) {
+  await client.query(`SET ROLE ${client.escapeIdentifier(process.env.DB_OWNER_ROLE)}`);
+}
 
 if (resetTestDb) {
   console.log(`Resetting disposable test schema in ${databaseName}...`);
@@ -121,12 +134,34 @@ await client.query(
   [magasinCode, magasinName]
 );
 
+// Lot 28-G1 : marque « démo », sur demande explicite seulement
+// (provision-client.sh --demo). Seule une base marquée peut être vidée par
+// seed-hitek-demo.mjs ; un client normal ne l'est jamais.
+if (process.env.MODE_DEMO === 'true') {
+  console.log('Marking the database as a demo instance (company_settings.mode_demo)...');
+  await client.query(
+    `INSERT INTO company_settings (id, mode_demo) VALUES (1, true)
+     ON CONFLICT (id) DO UPDATE SET mode_demo = true`
+  );
+}
+
 await client.end();
 
-console.log('Marking migrations as applied (migrate.mjs --baseline)...');
+// Lot 28-E : seules les migrations contenues dans le baseline sont marquées
+// faites (ligne `-- nolyx-derniere-migration:` en tête de ci-baseline.sql) ;
+// les suivantes sont jouées. Avant, `--baseline` marquait tout fichier présent :
+// une migration oubliée dans le baseline n'arrivait jamais chez un client neuf.
 const { spawnSync } = await import('node:child_process');
-const res = spawnSync(process.execPath, [path.join(__dirname, '..', 'migrate.mjs'), '--baseline'], {
-  stdio: 'inherit',
-  env: process.env,
-});
+const migrate = (args) =>
+  spawnSync(process.execPath, [path.join(__dirname, '..', 'migrate.mjs'), ...args], { stdio: 'inherit', env: process.env });
+const marqueur = /^-- nolyx-derniere-migration: (\S+)/m.exec(readFileSync(path.join(dbDir, 'ci-baseline.sql'), 'utf8'));
+if (!marqueur) {
+  console.error('ci-db-setup: ci-baseline.sql ne nomme pas sa dernière migration (ligne « -- nolyx-derniere-migration: NNN_….sql »).');
+  process.exit(1);
+}
+console.log(`Marking migrations up to ${marqueur[1]} as applied (contained in the baseline)...`);
+let res = migrate(['--baseline', `--jusqua=${marqueur[1]}`]);
+if (res.status !== 0) process.exit(res.status ?? 1);
+console.log('Applying the migrations added after the baseline...');
+res = migrate([]);
 process.exit(res.status ?? 1);

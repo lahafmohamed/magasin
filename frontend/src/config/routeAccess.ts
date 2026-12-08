@@ -3,7 +3,6 @@ import {
   ArrowLeftRight,
   Barcode,
   Banknote,
-  BookOpen,
   BookUser,
   Building2,
   ChartColumn,
@@ -32,7 +31,6 @@ import {
   ShoppingCart,
   Truck,
   Undo2,
-  UserCog,
   UserRound,
   Users,
   Wallet,
@@ -59,6 +57,8 @@ export const ROLE_GROUPS = {
   managers: ['admin', 'manager'],
   /** Réceptions, transferts et emplacements : le travail du dépôt, en quantités. */
   stockOperations: ['admin', 'manager', 'depot_staff'],
+  /** Lot 13-E : la boutique voit et réceptionne les transferts qui lui arrivent. */
+  transfers: ['admin', 'manager', 'depot_staff', 'magasin_staff', 'caissier'],
   /**
    * Achats — commandes fournisseur, suggestions d'achat, factures
    * fournisseur : des montants par nature. Décision E2 (2026-10-24) : le
@@ -140,7 +140,7 @@ export const APP_ROUTES = [
   { path: '/demandes/:id', label: 'Demande', icon: ClipboardList, roles: R.demandes },
   { path: '/demandes/:id/edit', label: 'Modifier la demande', icon: ClipboardList, roles: R.demandeEdition },
   { path: '/receptions', label: 'Réceptions', icon: Truck, roles: R.stockOperations },
-  { path: '/stock-transfers', label: 'Transferts de stock', icon: ArrowLeftRight, roles: R.stockOperations },
+  { path: '/stock-transfers', label: 'Transferts de stock', icon: ArrowLeftRight, roles: R.transfers },
   { path: '/stock-locations', label: 'Emplacements', icon: MapPin, roles: R.stockOperations },
   { path: '/etiquettes', label: 'Étiquettes', icon: Barcode, roles: R.etiquettes },
   { path: '/inventaire-physique', label: 'Inventaire physique', icon: ClipboardCheck, roles: R.comptage },
@@ -162,12 +162,10 @@ export const APP_ROUTES = [
 
   // Gestion
   { path: '/tresorerie', label: 'Trésorerie', icon: Landmark, roles: R.managers },
-  { path: '/general-ledger', label: 'Comptabilité', icon: BookOpen, roles: R.managers },
   { path: '/reporting', label: 'Rapports', icon: ChartColumn, roles: R.managers },
 
   // Administration
   { path: '/admin/users', label: 'Utilisateurs', icon: Users, roles: R.admin },
-  { path: '/affectations-locations', label: 'Affectations', icon: UserCog, roles: R.managers },
   { path: '/settings', label: 'Paramètres de l’entreprise', icon: Building2, roles: R.managers },
   { path: '/admin/parametres-finance', label: 'Paramètres paie et achats', icon: Settings2, roles: R.admin },
   { path: '/admin/audit', label: 'Journal d’audit', icon: ScrollText, roles: R.admin },

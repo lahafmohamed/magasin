@@ -41,6 +41,22 @@ export async function generateDocumentNumber(
   return `${prefix}-${year}-${seq}`;
 }
 
+/**
+ * Lot 10-E : référence produit donnée quand le commerçant n'en saisit pas —
+ * « P-00001 » (séquence `produit_reference_seq`, migration 116). Une référence
+ * déjà prise, même écrite autrement (« p-00001 »), est sautée.
+ */
+export async function nextProduitReference(client?: any): Promise<string> {
+  const pgClient = client || pool;
+  for (let essai = 0; essai < 1000; essai++) {
+    const { rows } = await pgClient.query(`SELECT nextval('produit_reference_seq') AS num`);
+    const reference = `P-${String(rows[0].num).padStart(5, '0')}`;
+    const { rows: pris } = await pgClient.query('SELECT 1 FROM produits WHERE lower(reference) = lower($1) LIMIT 1', [reference]);
+    if (pris.length === 0) return reference;
+  }
+  throw new Error('Aucune référence produit libre trouvée (séquence produit_reference_seq)');
+}
+
 /** Clé de contrôle EAN-13 des 12 premiers chiffres (poids 1 et 3 en alternance). */
 export function ean13CheckDigit(first12: string): number {
   let sum = 0;

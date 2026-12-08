@@ -67,7 +67,7 @@ async function main() {
     const { rows: [{ id: locId }] } = await db.query(
       'SELECT id FROM stock_locations WHERE est_principal = TRUE AND actif = TRUE LIMIT 1');
     const { rows: clients } = await db.query(
-      `SELECT id FROM tiers WHERE est_client AND deleted_at IS NULL ORDER BY random() LIMIT 80`);
+      `SELECT id, code, credit_max::numeric AS credit_max FROM tiers WHERE est_client AND deleted_at IS NULL ORDER BY random() LIMIT 80`);
     const { rows: fournisseurs } = await db.query(
       `SELECT id, raison_sociale FROM tiers WHERE est_fournisseur AND deleted_at IS NULL ORDER BY random() LIMIT 12`);
     // produits vendables sur la location principale (stock + CMP connus)
@@ -85,6 +85,23 @@ async function main() {
     // suivi stock en mémoire pour des stock_avant/apres cohérents
     const stock = new Map(prods.map(p => [p.id, { qte: p.qte, cmp: Number(p.cmp), pv: Number(p.pv), pa: Number(p.pa), nom: p.nom }]));
 
+    // Lot 06-A : le crédit se donne. Le client comptoir (PASS) et un client sans
+    // crédit (plafond 0) paient comptant ; un client à plafond n'achète à crédit
+    // que tant que son encours reste dessous (NULL = sans limite). Sans cette
+    // règle, la démo affichait un client comptoir endetté.
+    const comptoir = clients.find(c => c.code === 'PASS') || null;
+    const nommes = clients.filter(c => c.code !== 'PASS');
+    const { rows: dus } = await db.query(
+      `SELECT tiers_id, COALESCE(SUM(remaining_due),0)::numeric AS du FROM factures
+       WHERE statut <> 'annulee' AND deleted_at IS NULL GROUP BY tiers_id`);
+    const encours = new Map(dus.map(r => [r.tiers_id, Number(r.du)]));
+    const clientVente = () => (comptoir && (!nommes.length || Math.random() < 0.35)) ? comptoir : pick(nommes.length ? nommes : clients);
+    const creditPossible = (c, montant) => {
+      if (c.code === 'PASS') return false;
+      if (c.credit_max === null) return true;
+      return (encours.get(c.id) || 0) + montant <= Number(c.credit_max);
+    };
+
     const num = async (seq) => (await db.query(`SELECT nextval('${seq}')::int AS n`)).rows[0].n;
 
     // ---------- planification des événements (tri chronologique) ----------
@@ -95,8 +112,10 @@ async function main() {
       const nbVentes = day.getDay() === 6 ? rnd(4, 9) : rnd(3, 7); // samedi plus chargé
       for (let i = 0; i < nbVentes; i++) events.push({ type: 'vente', at: ts(ago) });
     }
-    // ~6 commandes fournisseur réparties sur le mois
-    const cmdOffsets = [DAYS - 3, DAYS - 8, DAYS - 13, DAYS - 18, DAYS - 23, 4].filter(o => o >= 1);
+    // une commande fournisseur tous les 5 jours environ, la dernière il y a 4 jours
+    const cmdOffsets = [];
+    for (let o = DAYS - 3; o > 6; o -= 5) cmdOffsets.push(o);
+    cmdOffsets.push(4);
     cmdOffsets.forEach((o, i) => events.push({ type: 'achat', at: ts(o), idx: i }));
     // ~10 devis
     for (let i = 0; i < 10; i++) events.push({ type: 'devis', at: ts(rnd(1, DAYS - 1)) });
@@ -151,30 +170,35 @@ async function main() {
         if (!lignes.length) continue;
         const total = lignes.reduce((s, l) => s + l.qte * l.pu, 0);
 
+        const client = clientVente();
         const nFac = `FAC-${YEAR}-${pad5(await num('facture_numero_seq'))}`;
         const { rows: [{ id: facId }] } = await db.query(
           `INSERT INTO factures(numero_facture,tiers_id,date_facture,date_echeance,sous_total,tva,total,montant_paye,remaining_due,statut,type_facture,location_id,cree_par)
            VALUES($1,$2,$3,$4,$5,0,$5,0,$5,'en_attente','standard',$6,$7) RETURNING id`,
-          [nFac, pick(clients).id, ev.at, dateOnly(plusDays(ev.at, 30)), total, locId, userId]);
+          [nFac, client.id, ev.at, dateOnly(plusDays(ev.at, 30)), total, locId, userId]);
         cFac++; caFacture.total += total;
 
         for (const l of lignes) {
           await insereLigneVente(facId, l.id, l.qte, l.pu);
           const s = stock.get(l.id);
+          // Lot 15-C : le stock bouge d'abord, le mouvement prend ensuite sa valeur.
+          await db.query(
+            `UPDATE stock_par_location SET quantite = quantite - $1 WHERE produit_id=$2 AND location_id=$3`,
+            [l.qte, l.id, locId]);
           await db.query(
             `INSERT INTO mouvements_stock(produit_id,type_mouvement,quantite,stock_avant,stock_apres,raison,reference_liee,date_mouvement,location_id)
              VALUES($1,'vente',$2,$3,$4,$5,$6,$7,$8)`,
             [l.id, -l.qte, s.qte, s.qte - l.qte, `Vente — facture ${nFac}`, nFac, ev.at, locId]);
-          await db.query(
-            `UPDATE stock_par_location SET quantite = quantite - $1 WHERE produit_id=$2 AND location_id=$3`,
-            [l.qte, l.id, locId]);
           s.qte -= l.qte; cMvt++;
         }
 
-        // scénario paiement : 65% payée, 15% partielle, 20% impayée
-        const sc = pickW([['payee', 65], ['partielle', 15], ['impayee', 20]]);
+        // scénario paiement : comptant pour le comptoir et les clients sans crédit ;
+        // sinon 55% payée, 20% partielle, 25% impayée, dans la limite du plafond.
+        let sc = pickW([['payee', 55], ['partielle', 20], ['impayee', 25]]);
+        let montant = sc === 'payee' ? total : sc === 'partielle' ? Math.max(1000, Math.round(total * (rnd(30, 70) / 100) / 1000) * 1000) : 0;
+        if (montant >= total || !creditPossible(client, total - montant)) { sc = 'payee'; montant = total; }
+        encours.set(client.id, (encours.get(client.id) || 0) + total - montant);
         if (sc !== 'impayee') {
-          const montant = sc === 'payee' ? total : Math.max(1, Math.round(total * (rnd(30, 70) / 100)));
           const payAt = new Date(Math.min(plusDays(ev.at, rnd(0, 5)).getTime(), Date.now() - 3600e3));
           await db.query(
             `INSERT INTO paiements(facture_id,montant,methode_paiement,date_paiement,source,magasin_id,cree_par)
@@ -210,20 +234,18 @@ async function main() {
 
       else if (ev.type === 'achat' && fournisseurs.length) {
         const frn = pick(fournisseurs);
-        // 2 à 5 produits à réapprovisionner
+        // 4 à 8 produits à réapprovisionner : ceux dont le stock est le plus bas ce jour-là
         const lignes = [];
-        const vus = new Set();
-        for (let i = 0, n = rnd(2, 5); i < n; i++) {
-          const p = pick(prods);
-          if (vus.has(p.id)) continue;
-          vus.add(p.id);
+        const aRecommander = [...prods].sort((a, b) => stock.get(a.id).qte - stock.get(b.id).qte).slice(0, rnd(4, 8));
+        for (const p of aRecommander) {
           const s = stock.get(p.id);
           const cout = Math.round(s.cmp * (rnd(92, 105) / 100)); // coût proche du CMP
-          lignes.push({ id: p.id, qte: rnd(5, 30), cout, nom: s.nom });
+          lignes.push({ id: p.id, qte: cout > 100000 ? rnd(3, 8) : rnd(10, 40), cout, nom: s.nom });
         }
         const totalCmd = lignes.reduce((s, l) => s + l.qte * l.cout, 0);
         const recente = ev.idx >= cmdOffsets.length - 2; // 2 dernières non livrées
-        const statutCmd = recente ? pickW([['en_attente', 50], ['validee', 50]]) : 'livree';
+        // Lot 16-B : brouillon ou envoyée pour les deux dernières, reçue sinon.
+        const statutCmd = recente ? pickW([['brouillon', 50], ['envoyee', 50]]) : 'recue';
         const nCmd = `CMD-${YEAR}-${pad5(await num('commande_numero_seq'))}`;
         const { rows: [{ id: cmdId }] } = await db.query(
           `INSERT INTO commandes_fournisseur(numero_commande,tiers_id,date_commande,date_livraison_prevue,statut,sous_total)
@@ -236,7 +258,7 @@ async function main() {
           cLig++;
         }
         cCmd++;
-        if (statutCmd !== 'livree') continue;
+        if (statutCmd !== 'recue') continue;
 
         // réception 3-6 jours après la commande
         const recAt = plusDays(ev.at, rnd(3, 6));
@@ -251,10 +273,6 @@ async function main() {
             `INSERT INTO reception_lignes(reception_id,produit_id,quantite_commandee,quantite_recue,cout_unitaire,total_ligne,ecart)
              VALUES($1,$2,$3,$3,$4,$5,0)`, [recId, l.id, l.qte, l.cout, l.qte * l.cout]);
           const s = stock.get(l.id);
-          await db.query(
-            `INSERT INTO mouvements_stock(produit_id,type_mouvement,quantite,stock_avant,stock_apres,raison,reference_liee,date_mouvement,location_id)
-             VALUES($1,'commande',$2,$3,$4,$5,$6,$7,$8)`,
-            [l.id, l.qte, s.qte, s.qte + l.qte, `Réception — ${nRec}`, nRec, recAt, locId]);
           // restock + CMP moyen pondéré (le trigger recalcule valeur_stock)
           const { rows: [maj] } = await db.query(
             `UPDATE stock_par_location
@@ -262,6 +280,11 @@ async function main() {
                  quantite = quantite + $1
              WHERE produit_id=$3 AND location_id=$4
              RETURNING cmp::numeric AS cmp, quantite::int AS qte`, [l.qte, l.cout, l.id, locId]);
+          // Lot 15-C : mouvement écrit après la mise à jour du stock (il en prend la valeur).
+          await db.query(
+            `INSERT INTO mouvements_stock(produit_id,type_mouvement,quantite,stock_avant,stock_apres,raison,reference_liee,date_mouvement,location_id)
+             VALUES($1,'commande',$2,$3,$4,$5,$6,$7,$8)`,
+            [l.id, l.qte, s.qte, s.qte + l.qte, `Réception — ${nRec}`, nRec, recAt, locId]);
           s.cmp = Number(maj.cmp);
           s.qte = maj.qte; cMvt++; cLig++;
         }

@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { MapPin, Package, Plus, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
-import { stockLocationService } from '../services/api';
+import { stockLocationService, type MembreEquipe } from '../services/api';
 import { useAuth } from '@/lib/AuthContext';
 import { PageShell } from '@/components/ui/page-shell';
 import StatusBadge from '@/components/StatusBadge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
+import { ChoiceGroup } from '@/components/ui/choice-chips';
 import { DocumentCode } from '@/components/ui/document-code';
 import { EmptyState } from '@/components/ui/empty-state';
 import { FieldError, fieldErrorProps } from '@/components/ui/field-error';
@@ -23,7 +24,7 @@ import { ListSkeleton, TableSkeleton } from '@/components/ui/skeleton';
 import { DataCard, DataCardRow, ResponsiveTable } from '@/components/ui/responsive-table';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { fuzzyScore, formatNumber } from '../utils/format';
-import { formatLocationType } from '@/utils/roles';
+import { formatLocationType, formatRole } from '@/utils/roles';
 import { getErrorMessage } from '@/utils/errors';
 
 /** Création d'emplacement : `authorize(['admin', 'manager'])` côté API. */
@@ -55,11 +56,12 @@ interface FormValues {
   nom: string;
   adresse: string;
   est_principal: boolean;
+  location_type: 'magasin' | 'depot';
 }
 
 type FormErrors = Partial<Record<'code' | 'nom', string>>;
 
-const EMPTY_FORM: FormValues = { code: '', nom: '', adresse: '', est_principal: false };
+const EMPTY_FORM: FormValues = { code: '', nom: '', adresse: '', est_principal: false, location_type: 'magasin' };
 
 /**
  * Nom de l'emplacement, « · Principal » en texte secondaire. Une étoile de
@@ -216,7 +218,7 @@ export default function StockLocations() {
         </CardContent>
       </Card>
 
-      <LocationStockSheet location={selected} onClose={() => setSelected(null)} />
+      <LocationStockSheet location={selected} onClose={() => setSelected(null)} showEquipe={canManage} />
 
       {showCreate && (
         <CreateLocationDialog
@@ -236,7 +238,16 @@ export default function StockLocations() {
 // Tiroir : stock d'un emplacement. Remplace le panneau qui s'affichait sans
 // bruit sous la liste sur téléphone (VB-LOC-01) ; Radix gère focus et Échap.
 // ===========================================================================
-function LocationStockSheet({ location, onClose }: { location: StockLocation | null; onClose: () => void }) {
+function LocationStockSheet({
+  location,
+  onClose,
+  showEquipe = false,
+}: {
+  location: StockLocation | null;
+  onClose: () => void;
+  /** Lot 13-C : l'équipe de l'emplacement, en lecture (gérant, admin). */
+  showEquipe?: boolean;
+}) {
   const [levels, setLevels] = useState<StockLevel[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -359,11 +370,70 @@ function LocationStockSheet({ location, onClose }: { location: StockLocation | n
                   </TableBody>
                 </Table>
               )}
+              {showEquipe && <EquipeEmplacement locationId={location.id} nom={location.nom} />}
             </div>
           </>
         )}
       </SheetContent>
     </Sheet>
+  );
+}
+
+// ===========================================================================
+// Lot 13-C : qui travaille ici. En lecture : les affectations se modifient sur
+// la fiche de l'utilisateur (un seul écran).
+// ===========================================================================
+function EquipeEmplacement({ locationId, nom }: { locationId: number; nom: string }) {
+  const [membres, setMembres] = useState<MembreEquipe[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      setMembres(await stockLocationService.getEquipe(locationId));
+    } catch (err) {
+      setError(err);
+      setMembres([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [locationId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  return (
+    <section aria-labelledby="equipe-emplacement" className="space-y-2 border-t pt-4">
+      <h3 id="equipe-emplacement" className="text-sm font-semibold">
+        Équipe
+      </h3>
+      {loading ? (
+        <ListSkeleton items={2} />
+      ) : error ? (
+        <QueryErrorState error={error} title="Impossible de charger l’équipe de cet emplacement" onRetry={() => void load()} />
+      ) : membres.length === 0 ? (
+        <p className="text-sm text-muted-foreground">Personne n’est affecté à {nom}</p>
+      ) : (
+        <ul className="divide-y rounded-md border" aria-label={`Équipe — ${nom}`}>
+          {membres.map((m) => (
+            <li key={m.id} className="flex items-baseline justify-between gap-3 px-3 py-2 text-sm">
+              <span className={m.actif ? 'font-medium' : 'text-muted-foreground'}>
+                {m.nom_complet?.trim() || m.username}
+                {!m.actif && ' (désactivé)'}
+              </span>
+              <span className="text-xs text-muted-foreground">
+                {formatRole(m.role)}
+                {m.est_defaut ? ' · emplacement par défaut' : ''}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="text-xs text-muted-foreground">Les affectations se modifient sur la fiche de chaque utilisateur</p>
+    </section>
   );
 }
 
@@ -412,6 +482,7 @@ function CreateLocationDialog({
         nom: values.nom.trim(),
         adresse: values.adresse.trim(),
         est_principal: values.est_principal,
+        location_type: values.location_type,
       });
       toast.success(`Emplacement « ${values.nom.trim()} » créé`);
       onCreated();
@@ -464,6 +535,25 @@ function CreateLocationDialog({
               {...fieldErrorProps('emplacement-nom', errors.nom)}
             />
             <FieldError id="emplacement-nom">{errors.nom}</FieldError>
+          </div>
+          <div className="space-y-1.5">
+            <ChoiceGroup<FormValues['location_type']>
+              label="Type"
+              value={values.location_type}
+              onValueChange={(location_type) => setValues((v) => ({ ...v, location_type }))}
+              options={[
+                { value: 'magasin', label: 'Boutique' },
+                { value: 'depot', label: 'Dépôt' },
+              ]}
+              layout="grid-2"
+              shape="tile"
+              aria-describedby="emplacement-type-aide"
+            />
+            <p id="emplacement-type-aide" className="text-xs text-muted-foreground">
+              {values.location_type === 'magasin'
+                ? 'Une boutique vend et reçoit sa caisse dès sa création.'
+                : 'Un dépôt stocke et approvisionne les boutiques. Il ne vend pas.'}
+            </p>
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="emplacement-adresse">Adresse</Label>

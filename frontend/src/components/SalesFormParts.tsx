@@ -125,6 +125,8 @@ export function SalesLocationField({
   onRetry,
   value,
   onChange,
+  hint,
+  emptyMessage = 'Aucune boutique où vendre : l’administrateur doit activer un magasin et vous y affecter (fiche Utilisateurs).',
 }: {
   id: string;
   label: string;
@@ -134,6 +136,10 @@ export function SalesLocationField({
   onRetry: () => void;
   value: number | null;
   onChange: (id: number) => void;
+  /** Ce que le choix entraîne, sous la liste (lot 05-C : la boutique d'un retour). */
+  hint?: string;
+  /** Message quand aucune boutique n'est active (par défaut : celui de la vente). */
+  emptyMessage?: string;
 }) {
   // Chargement : rien plutôt qu'une ligne qui disparaîtrait aussitôt (un seul magasin).
   if (state === 'loading') return null;
@@ -145,11 +151,7 @@ export function SalesLocationField({
     );
   }
   if (locations.length === 0) {
-    return (
-      <InlineNotice tone="warning">
-        Aucun magasin actif : demandez à l’administrateur d’activer un magasin pour vendre.
-      </InlineNotice>
-    );
+    return <InlineNotice tone="warning">{emptyMessage}</InlineNotice>;
   }
   const selected = locations.find((l) => l.id === value) ?? null;
   if (locations.length === 1 && selected) return null;
@@ -157,7 +159,7 @@ export function SalesLocationField({
     <div className="max-w-sm space-y-1.5">
       <Label htmlFor={id}>{label}</Label>
       <Select value={value ? String(value) : ''} onValueChange={(v) => onChange(Number.parseInt(v, 10))}>
-        <SelectTrigger id={id} className="w-full">
+        <SelectTrigger id={id} className="w-full" aria-describedby={hint ? `${id}-aide` : undefined}>
           <SelectValue placeholder="Choisir un magasin" />
         </SelectTrigger>
         <SelectContent>
@@ -168,6 +170,11 @@ export function SalesLocationField({
           ))}
         </SelectContent>
       </Select>
+      {hint && (
+        <p id={`${id}-aide`} className="text-xs text-muted-foreground">
+          {hint}
+        </p>
+      )}
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import pool from '../db/connection';
-import { logAudit } from '../middleware/audit';
+import { AuditService } from './AuditService';
 import { logger } from '../utils/logger';
 import { businessError } from '../utils/errors';
 
@@ -209,9 +209,9 @@ export class PayrollService {
       await client.query('COMMIT');
 
       if (cree_par) {
-        await logAudit({
-          utilisateur_id: cree_par, action: 'create', table_name: 'payroll_runs',
-          record_id: runId, req, new_values: { numero, periode, employes: employes.length },
+        await AuditService.noter({
+          userId: cree_par, action: 'create', table: 'payroll_runs',
+          recordId: runId, req, apres: { numero, periode, employes: employes.length },
         });
       }
       logger.info({ runId, numero, periode, employes: employes.length }, 'Payroll run generated');
@@ -286,7 +286,7 @@ export class PayrollService {
       await this.recomputeRunTotals(client, ps.run_id);
       await client.query('COMMIT');
       if (userId) {
-        await logAudit({ utilisateur_id: userId, action: 'update', table_name: 'payslips', record_id: payslipId, req, new_values: { primes, deductions } });
+        await AuditService.noter({ userId: userId, action: 'update', table: 'payslips', recordId: payslipId, req, apres: { primes, deductions } });
       }
       return this.getRunById(ps.run_id);
     } catch (error) {
@@ -305,7 +305,7 @@ export class PayrollService {
       [id, userId || null]
     );
     if (!rowCount) { const err: any = new Error('Cycle introuvable ou non en brouillon'); err.statusCode = 422; throw err; }
-    if (userId) await logAudit({ utilisateur_id: userId, action: 'update', table_name: 'payroll_runs', record_id: id, req, new_values: { statut: 'valide' } });
+    if (userId) await AuditService.noter({ userId: userId, action: 'update', table: 'payroll_runs', recordId: id, req, apres: { statut: 'valide' } });
     return this.getRunById(id);
   }
 
@@ -327,7 +327,7 @@ export class PayrollService {
         [id]
       );
       await client.query('COMMIT');
-      if (userId) await logAudit({ utilisateur_id: userId, action: 'update', table_name: 'payroll_runs', record_id: id, req, new_values: { statut: 'paye' } });
+      if (userId) await AuditService.noter({ userId: userId, action: 'update', table: 'payroll_runs', recordId: id, req, apres: { statut: 'paye' } });
       return this.getRunById(id);
     } catch (error) {
       await client.query('ROLLBACK');
@@ -345,7 +345,7 @@ export class PayrollService {
       [id]
     );
     if (!rowCount) { const err: any = new Error('Cycle introuvable ou déjà payé/annulé'); err.statusCode = 422; throw err; }
-    if (userId) await logAudit({ utilisateur_id: userId, action: 'update', table_name: 'payroll_runs', record_id: id, req, new_values: { statut: 'annule' } });
+    if (userId) await AuditService.noter({ userId: userId, action: 'update', table: 'payroll_runs', recordId: id, req, apres: { statut: 'annule' } });
     return this.getRunById(id);
   }
 
@@ -353,7 +353,7 @@ export class PayrollService {
   async deleteRun(id: number, userId?: number, req?: any): Promise<boolean> {
     const { rowCount } = await pool.query(`DELETE FROM payroll_runs WHERE id=$1 AND statut='brouillon'`, [id]);
     if (!rowCount) { const err: any = new Error('Seuls les cycles en brouillon peuvent être supprimés'); err.statusCode = 422; throw err; }
-    if (userId) await logAudit({ utilisateur_id: userId, action: 'delete', table_name: 'payroll_runs', record_id: id, req });
+    if (userId) await AuditService.noter({ userId: userId, action: 'delete', table: 'payroll_runs', recordId: id, req });
     return true;
   }
 
@@ -394,13 +394,13 @@ export class PayrollService {
       }
       throw error;
     }
-    await logAudit({
-      utilisateur_id: userId ?? null,
+    await AuditService.noter({
+      userId: userId ?? null,
       action: 'create',
-      table_name: 'payroll_cotisations',
-      record_id: row.id,
+      table: 'payroll_cotisations',
+      recordId: row.id,
       req,
-      new_values: row,
+      apres: row,
     });
     return row;
   }

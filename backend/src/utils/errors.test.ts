@@ -76,6 +76,22 @@ describe('utils/errors', () => {
       expect(res.body).toEqual({ success: false, error: 'Le matricule EMP-1 existe déjà' });
     });
 
+    it('joins the business code and details (lot 12-B)', () => {
+      const res = mockRes();
+      respondWithError(
+        res,
+        businessError(409, 'Recomptez 2 produits', 'RECOMPTAGE_REQUIS', { a_recompter: [{ produit_id: 1 }, { produit_id: 2 }] }),
+        'ctx'
+      );
+      expect(res.statusCode).toBe(409);
+      expect(res.body).toEqual({
+        success: false,
+        error: 'Recomptez 2 produits',
+        code: 'RECOMPTAGE_REQUIS',
+        a_recompter: [{ produit_id: 1 }, { produit_id: 2 }],
+      });
+    });
+
     it('never leaks a raw pg/internal error to the client', () => {
       const res = mockRes();
       // A pg unique-violation error carries no statusCode and its text names the

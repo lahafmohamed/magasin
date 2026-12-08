@@ -1,23 +1,37 @@
 {
-  "version": 1,
+  "version": 2,
   "skills": {
     "ERP Domain Knowledge": {
       "source": "danhvb/my-ba-skills",
       "sourceType": "github",
       "skillPath": "multi-agent-ba/.agent/skills/domain-knowledge/erp/SKILL.md",
-      "computedHash": "7e109014b0f4be824468b7b67c520acc23929af85b60a8d3ed0829319a3a8085"
+      "computedHash": "0b6aab9a229e7f965b18f9fc9246449a8bcbc291559b9e8336412ce92553c6e8"
     },
     "erpnext": {
       "source": "membranedev/application-skills",
       "sourceType": "github",
       "skillPath": "skills/erpnext/SKILL.md",
-      "computedHash": "6f9fbc6f1461705ba1237f0c715bb41a9755613899df979a50d4e15bee1d5f37"
+      "computedHash": ""
     },
     "find-skills": {
       "source": "vercel-labs/skills",
       "sourceType": "github",
       "skillPath": "skills/find-skills/SKILL.md",
-      "computedHash": "781bd6d3f9b19f8c9af6b53d8d0e4876d0183841b565db34ca7092ffa412d111"
+      "computedHash": ""
+    },
+    "grill-me": {
+      "source": "mattpocock/skills",
+      "commit": "d65391149dbb5fe76478e76fa8d5122b2aa5a70e",
+      "sourceType": "github",
+      "skillPath": "skills/productivity/grill-me/SKILL.md",
+      "computedHash": "ab1acb9fbd9eaee03da254abb8a8de228d1e7a07475fe959da4a5eefa34ea4b9"
+    },
+    "grilling": {
+      "source": "mattpocock/skills",
+      "commit": "d65391149dbb5fe76478e76fa8d5122b2aa5a70e",
+      "sourceType": "github",
+      "skillPath": "skills/productivity/grilling/SKILL.md",
+      "computedHash": "485451958784497cd4c4dbea13cb5bbb579da58fac0d0e45f3bcb310fab68ac7"
     }
   }
 }

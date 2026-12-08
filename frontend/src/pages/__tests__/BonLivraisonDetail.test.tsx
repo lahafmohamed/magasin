@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import BonLivraisonDetail from '../BonLivraisonDetail';
 
@@ -10,8 +11,9 @@ vi.mock('@/lib/AuthContext', () => ({
   useOptionalAuth: () => ({ user: auth.user }),
 }));
 
+const confirmSpy = vi.hoisted(() => vi.fn());
 vi.mock('@/components/ui/confirm-dialog', () => ({
-  useConfirm: () => vi.fn(),
+  useConfirm: () => confirmSpy,
 }));
 
 vi.mock('sonner', () => ({
@@ -92,5 +94,59 @@ describe('BonLivraisonDetail — ligne d’en-tête (T2)', () => {
     renderPage();
     const client = await screen.findByRole('link', { name: 'BAMBA Souleymane' });
     expect(textOf(client.closest('p'))).toBe('BAMBA Souleymane · 23 oct. 2026');
+  });
+});
+
+describe('BonLivraisonDetail — lot 03-A : ce qui est livré, remises du devis comprises', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    auth.user = { id: 2, role: 'manager' };
+  });
+
+  it('une ligne livrée à 0 ne compte pas dans les unités qui sortent du stock', async () => {
+    vi.mocked(bonLivraisonService.getById).mockResolvedValue(
+      bon({
+        total: '14000',
+        lignes: [
+          { id: 1, produit_id: 3, produit_nom: 'Écran Dell 24', quantite: 4, quantite_livree: 4, prix_unitaire: '3500', total_ligne: '14000' },
+          { id: 2, produit_id: 4, produit_nom: 'Clavier K120', quantite: 5, quantite_livree: 0, prix_unitaire: '3500', total_ligne: '0' },
+        ],
+      })
+    );
+    confirmSpy.mockResolvedValue(false);
+    renderPage();
+    const user = userEvent.setup({ delay: null });
+    await user.click(await screen.findByRole('button', { name: 'Marquer comme livré' }));
+    // Avant : « 9 unités sortiront » (le 0 comptait pour 5).
+    expect(confirmSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ description: expect.stringMatching(/^4 unités sortiront du stock de Hitek Plateau/) })
+    );
+  });
+
+  it('montre la remise reprise du devis et le net de chaque ligne', async () => {
+    vi.mocked(bonLivraisonService.getById).mockResolvedValue(
+      bon({
+        total: '132525',
+        lignes: [
+          {
+            id: 1,
+            produit_id: 3,
+            produit_nom: 'Riz parfumé 25 kg',
+            quantite: 10,
+            quantite_livree: 10,
+            prix_unitaire: '15500',
+            remise_pct: '10',
+            remise_montant: '6975',
+            total_ligne: '132525',
+          },
+        ],
+      })
+    );
+    renderPage();
+    const table = await screen.findByRole('table', { name: /Produits du bon de livraison/ });
+    expect(within(table).getByRole('columnheader', { name: 'Net' })).toBeInTheDocument();
+    const ligne = within(table).getByText('Riz parfumé 25 kg').closest('tr');
+    expect(textOf(ligne)).toContain('−22 475 FCFA10 %');
+    expect(textOf(ligne)).toContain('132 525 FCFA');
   });
 });

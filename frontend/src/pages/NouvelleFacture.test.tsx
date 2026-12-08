@@ -383,4 +383,100 @@ describe('NouvelleFacture', () => {
     expect(screen.getByRole('button', { name: 'Augmenter la quantité — HP ProBook 450 G10' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Retirer HP ProBook 450 G10 de la facture' })).toBeInTheDocument();
   });
+
+  describe('lot 03-B : francs entiers et remises', () => {
+    /** Récapitulatif (colonne de droite) : le premier bloc « Totaux de la facture ». */
+    const totaux = () => within(screen.getAllByLabelText('Totaux de la facture')[0]);
+
+    it('33,3 % sur 3 × 3 500 : affiche 7 004 et envoie le prix saisi avec sa remise', async () => {
+      const user = userEvent.setup({ delay: null });
+      renderPage('manager');
+      await locationsLoaded();
+      await scan(user, BARCODE);
+      await screen.findByRole('table', { name: 'Lignes de la facture' });
+
+      const qty = screen.getByRole('textbox', { name: 'Quantité — HP ProBook 450 G10' });
+      await user.clear(qty);
+      await user.type(qty, '3');
+      const prix = screen.getByRole('textbox', { name: 'Prix unitaire — HP ProBook 450 G10' });
+      await user.clear(prix);
+      await user.type(prix, '3500');
+      const remise = screen.getByRole('textbox', { name: 'Remise en % — HP ProBook 450 G10' });
+      await user.clear(remise);
+      await user.type(remise, '33,3');
+
+      // Le montant affiché est celui que le client pourra payer : 7 004, jamais 7 003,5.
+      expect(totaux().getByText(/^10\s500/)).toBeInTheDocument();
+      expect(totaux().getByText(/7\s004/)).toBeInTheDocument();
+      expect(screen.queryByText(/7\s003,5/)).not.toBeInTheDocument();
+    });
+
+    it('remise ronde sur le total (810 000 → 800 000) : envoyée telle quelle, lignes au prix saisi', async () => {
+      const user = userEvent.setup({ delay: null });
+      renderPage('caissier');
+      await screen.findByRole('button', { name: 'Changer de client' });
+      await locationsLoaded();
+      mocked(ventesService.searchFuzzy).mockImplementation(async (q: string) =>
+        q === laserjet.code_barre ? [laserjet] : q === BARCODE ? [probook] : []
+      );
+      await scan(user, BARCODE);
+      await screen.findByRole('textbox', { name: 'Quantité — HP ProBook 450 G10' });
+      await scan(user, laserjet.code_barre);
+      await screen.findByRole('textbox', { name: 'Quantité — HP LaserJet Pro M404dn' });
+
+      const remiseTotale = screen.getByRole('textbox', { name: 'Remise sur le total' });
+      await user.clear(remiseTotale);
+      await user.type(remiseTotale, '10000');
+      expect(totaux().getByText('Remise sur le total')).toBeInTheDocument();
+      expect(totaux().getByText(/800\s000/)).toBeInTheDocument();
+
+      await user.click(screen.getAllByRole('button', { name: 'Créer la facture' })[0]);
+      await waitFor(() => expect(factureService.create).toHaveBeenCalledTimes(1));
+      expect(factureService.create).toHaveBeenCalledWith({
+        tiers_id: 28,
+        location_id: 1,
+        lignes: [
+          { produit_id: 1, quantite: 1, prix_unitaire: 595000 },
+          { produit_id: 22, quantite: 1, prix_unitaire: 215000 },
+        ],
+        remise_globale: 10000,
+        notes: undefined,
+      });
+    });
+
+    it('une remise sur le total plus grande que les lignes est refusée avant l’envoi', async () => {
+      const user = userEvent.setup({ delay: null });
+      renderPage('caissier');
+      await screen.findByRole('button', { name: 'Changer de client' });
+      await locationsLoaded();
+      await scan(user, BARCODE);
+      const remiseTotale = await screen.findByRole('textbox', { name: 'Remise sur le total' });
+      await user.clear(remiseTotale);
+      await user.type(remiseTotale, '600000');
+
+      await user.click(screen.getAllByRole('button', { name: 'Créer la facture' })[0]);
+      expect(
+        await screen.findByText('La remise dépasse le montant des lignes.', { selector: '[role="alert"]' })
+      ).toBeInTheDocument();
+      await waitFor(() => expect(remiseTotale).toHaveFocus());
+      expect(factureService.create).not.toHaveBeenCalled();
+    });
+
+    it('une remise sur le total en centimes est refusée (francs entiers)', async () => {
+      const user = userEvent.setup({ delay: null });
+      renderPage('caissier');
+      await screen.findByRole('button', { name: 'Changer de client' });
+      await locationsLoaded();
+      await scan(user, BARCODE);
+      const remiseTotale = await screen.findByRole('textbox', { name: 'Remise sur le total' });
+      await user.clear(remiseTotale);
+      await user.type(remiseTotale, '500,5');
+
+      await user.click(screen.getAllByRole('button', { name: 'Créer la facture' })[0]);
+      expect(
+        await screen.findByText('Saisissez une remise en francs entiers : 0 pour aucune.', { selector: '[role="alert"]' })
+      ).toBeInTheDocument();
+      expect(factureService.create).not.toHaveBeenCalled();
+    });
+  });
 });

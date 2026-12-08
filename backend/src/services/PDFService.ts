@@ -1,5 +1,6 @@
 import PDFDocument from 'pdfkit';
 import pool from '../db/connection';
+import { businessError } from '../utils/errors';
 
 /**
  * Formate un nombre à la française pour un PDF.
@@ -24,6 +25,80 @@ export function formatNombrePdf(value: unknown): string {
 }
 
 const SEPARATEURS_PDF = /[\u202F\u00A0\u2009]/g;
+
+type DocumentVente = 'facture' | 'devis' | 'bl' | 'avoir' | 'commande';
+
+/** Bandeau d'un document annulé : il ne doit jamais être payé ni livré tel quel (lot 27-A). */
+const BANDEAU_ANNULE: Record<DocumentVente, { statuts: string[]; texte: string }> = {
+  facture: { statuts: ['annulee'], texte: 'FACTURE ANNULÉE – NE PAS PAYER' },
+  devis: { statuts: ['annule'], texte: 'DEVIS ANNULÉ' },
+  bl: { statuts: ['annule'], texte: 'BON DE LIVRAISON ANNULÉ – NE PAS LIVRER' },
+  avoir: { statuts: ['annule'], texte: 'AVOIR ANNULÉ' },
+  commande: { statuts: ['annulee'], texte: 'COMMANDE ANNULÉE' },
+};
+
+const nombre = (v: unknown): number => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+
+/**
+ * Lot 27-A : une ligne telle qu'elle est enregistrée. La quantité d'un bon de
+ * livraison est la quantité **livrée** (D6) ; le montant est `total_ligne`
+ * (remises comprises), jamais quantité × prix ; la remise est ce qui sépare
+ * les deux (au franc près).
+ */
+export function lignePourPdf(ligne: any, type: DocumentVente) {
+  const quantite =
+    type === 'bl'
+      ? nombre(ligne.quantite_livree ?? ligne.quantite)
+      : type === 'commande'
+        ? nombre(ligne.quantite_recue || ligne.quantite)
+        : nombre(ligne.quantite);
+  const prix = nombre(ligne.cout_unitaire || ligne.prix_unitaire);
+  const brut = Math.round(quantite * prix * 100) / 100;
+  const montant = ligne.total_ligne != null ? nombre(ligne.total_ligne) : brut;
+  const pct = nombre(ligne.remise_pct);
+  const remise = type !== 'commande' && brut - montant >= 0.5 ? brut - montant : 0;
+  return { quantite, prix, montant, remise, pct: remise > 0 ? pct : 0 };
+}
+
+/**
+ * Lot 27-A : les totaux imprimés sont ceux **enregistrés** sur le document
+ * (`total`, `remise_globale`, `montant_paye`, `remaining_due`). Le sous-total
+ * est reconstitué pour que les lignes s'additionnent : sous-total − remises −
+ * remise sur le total = total enregistré. Avant : le PDF additionnait ses
+ * lignes (devis à 1 176 000 imprimé 1 181 000, remise globale perdue) et une
+ * facture payée en partie n'avait ni déjà payé ni reste dû.
+ */
+export function totauxPourPdf(header: any, lignes: Array<{ remise: number; montant: number }>, type: DocumentVente) {
+  const enregistre = header.total ?? header.sous_total;
+  const total = enregistre != null ? nombre(enregistre) : lignes.reduce((s, l) => s + l.montant, 0);
+  const remisesLignes = lignes.reduce((s, l) => s + l.remise, 0);
+  const remiseGlobale = type === 'facture' || type === 'devis' ? Math.max(0, nombre(header.remise_globale)) : 0;
+  const pctGlobal = nombre(header.remise_globale_pct);
+  const lignesTotaux: Array<{ libelle: string; valeur: number; fort?: boolean }> = [];
+  if (remisesLignes > 0 || remiseGlobale > 0) {
+    lignesTotaux.push({ libelle: 'Sous-total', valeur: total + remiseGlobale + remisesLignes });
+    if (remisesLignes > 0) lignesTotaux.push({ libelle: 'Remises', valeur: -remisesLignes });
+    if (remiseGlobale > 0) {
+      lignesTotaux.push({
+        libelle: pctGlobal > 0 ? `Remise sur le total (${formatNombrePdf(pctGlobal)} %)` : 'Remise sur le total',
+        valeur: -remiseGlobale,
+      });
+    }
+  }
+  const annule = BANDEAU_ANNULE[type].statuts.includes(String(header.statut ?? ''));
+  const paye = type === 'facture' && !annule ? nombre(header.montant_paye) : 0;
+  if (paye > 0) {
+    lignesTotaux.push({ libelle: 'Total de la facture', valeur: total });
+    lignesTotaux.push({ libelle: 'Déjà payé', valeur: paye });
+    lignesTotaux.push({ libelle: 'Reste dû', valeur: nombre(header.remaining_due), fort: true });
+  } else {
+    lignesTotaux.push({ libelle: type === 'avoir' ? 'Montant de l’avoir' : 'Total', valeur: total, fort: true });
+  }
+  return { lignes: lignesTotaux, annule, bandeau: annule ? BANDEAU_ANNULE[type].texte : null };
+}
 
 /** `Date` d'une valeur d'API ; une date seule (« 2026-10-01 ») est lue en heure locale, jamais la veille. */
 function toPdfDate(value: string | Date): Date {
@@ -85,33 +160,6 @@ export function formatMoisPdf(periode: string | null | undefined): string {
     .replace(SEPARATEURS_PDF, ' ');
 }
 
-interface LedgerRow {
-  numero_piece?: string;
-  date_ecriture?: string;
-  journal?: string;
-  compte_numero?: string;
-  compte_intitule?: string;
-  description?: string;
-  debit?: string | number;
-  credit?: string | number;
-}
-
-interface ChartRow {
-  numero: string;
-  intitule: string;
-  type_compte: string;
-  categorie?: string;
-  actif: boolean;
-}
-
-interface BalanceRow {
-  compte_numero: string;
-  compte_intitule: string;
-  total_debit: string;
-  total_credit: string;
-  solde: string;
-}
-
 async function getSettings() {
   const { rows } = await pool.query(
     'SELECT devise, taux_conversion, nom, adresse, telephone, nif, rc, ai, cb, logo_url FROM company_settings WHERE id = 1'
@@ -128,88 +176,243 @@ export function companyName(settings: { nom?: string | null } | null | undefined
   return settings?.nom?.trim() || '';
 }
 
-export class PDFService {
-  static generateLedgerPDF(
-    data: LedgerRow[] | ChartRow[] | BalanceRow[],
-    type: 'ecritures' | 'chart' | 'balance',
-    title: string,
-    dateDebut?: string,
-    dateFin?: string
-  ): PDFKit.PDFDocument {
-    const doc = new PDFDocument({ margin: 40, size: 'A4' });
+/** Lot 27-B1 : les réglages de la boutique que lit le relevé. */
+export interface ReglagesReleve {
+  devise?: string | null;
+  nom?: string | null;
+  adresse?: string | null;
+  telephone?: string | null;
+  nif?: string | null;
+  rc?: string | null;
+  ai?: string | null;
+  logo_url?: string | null;
+}
 
-    doc.fontSize(16).font('Helvetica-Bold').text(title, { align: 'center' });
-    doc.moveDown(0.5);
-    const periode = formatPeriodePdf(dateDebut, dateFin);
-    if (periode) {
-      doc.fontSize(10).font('Helvetica').text(periode, { align: 'center' });
+/** Montant signé à la française, avec le signe moins ASCII (WinAnsi n'a pas U+2212). */
+function montantSignePdf(v: unknown): string {
+  const n = Number(v ?? 0);
+  return (n < -0.004 ? '-' : '') + formatNombrePdf(Math.abs(n));
+}
+
+/**
+ * Lot 27-B1 — relevé de compte client, A4 paysage.
+ *
+ * Mêmes mouvements et même solde que l'écran (`TiersService.getReleveDetaille`,
+ * lu sur `mouvements_client`). En-tête : la boutique à gauche (logo, adresse,
+ * téléphone, mentions légales), le client à droite ; période et date d'édition
+ * dessous. Dates à la française, colonnes Débit / Crédit comme à l'écran (un
+ * avoir n'est pas un versement). La hauteur de chaque ligne suit son texte le
+ * plus long ; une page pleine continue sur la suivante avec l'en-tête du
+ * tableau ; la dernière ligne ne se sépare pas des totaux. Chaque page porte
+ * « Page i / N ». Sans accès à la base : testable sur un relevé fictif.
+ */
+export function relevePdf(releve: any, settings: ReglagesReleve, options: { edition?: Date } = {}): Promise<Buffer> {
+  const devise = settings.devise || 'FCFA';
+  const edition = options.edition ?? new Date();
+  const fmt = (v: unknown) => (v == null || v === '' ? '' : formatNombrePdf(v));
+  const tiers = releve.tiers ?? {};
+  const nomClient: string = tiers.raison_sociale || '';
+  const lignes: any[] = releve.lignes ?? [];
+
+  return new Promise((resolve, reject) => {
+    const MARGE = 30;
+    const doc = new PDFDocument({ margin: MARGE, size: 'A4', layout: 'landscape', bufferPages: true });
+    const chunks: Buffer[] = [];
+    doc.on('data', (c: Buffer) => chunks.push(c));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+
+    const largeur = doc.page.width - 2 * MARGE;
+    // Sous cette ligne : le pied de page. Rien du tableau n'y descend.
+    const BAS = doc.page.height - MARGE - 18;
+    const largeurBloc = 360;
+
+    // En-tête, à gauche : la boutique.
+    let yGauche = MARGE;
+    const logoUrl = settings.logo_url;
+    if (logoUrl && logoUrl.startsWith('data:image/')) {
+      try {
+        const base64Data = logoUrl.split(';base64,').pop();
+        if (base64Data) {
+          doc.image(Buffer.from(base64Data, 'base64'), MARGE, MARGE, { fit: [120, 50] });
+          yGauche = MARGE + 56;
+        }
+      } catch (err) {
+        console.error('Erreur lors du décodage du logo PDF:', err);
+      }
     }
-    doc.moveDown(1);
+    const nomBoutique = companyName(settings);
+    doc.fillColor('#111');
+    if (nomBoutique) {
+      doc.font('Helvetica-Bold').fontSize(13).text(nomBoutique, MARGE, yGauche, { width: largeurBloc });
+      yGauche = doc.y;
+    }
+    doc.font('Helvetica').fontSize(9);
+    if (settings.adresse) {
+      doc.text(settings.adresse, MARGE, yGauche, { width: largeurBloc });
+      yGauche = doc.y;
+    }
+    if (settings.telephone) {
+      doc.text(`Tél. : ${settings.telephone}`, MARGE, yGauche, { width: largeurBloc });
+      yGauche = doc.y;
+    }
+    const mentions = formatMentionsLegalesPdf(settings);
+    if (mentions) {
+      doc.fontSize(7).fillColor('#444').text(mentions, MARGE, yGauche, { width: largeurBloc });
+      yGauche = doc.y;
+    }
 
-    const columns = type === 'ecritures'
-      ? ['N° pièce', 'Date', 'Journal', 'Compte', 'Description', 'Débit', 'Crédit']
-      : type === 'chart'
-      ? ['N°', 'Intitulé', 'Type', 'Catégorie', 'Statut']
-      : ['N°', 'Compte', 'Total Débit', 'Total Crédit', 'Solde'];
+    // En-tête, à droite : le titre et le client.
+    const xDroite = MARGE + largeur - largeurBloc;
+    doc.fillColor('#111').font('Helvetica-Bold').fontSize(15);
+    doc.text('Relevé de compte client', xDroite, MARGE, { width: largeurBloc, align: 'right' });
+    let yDroite = doc.y + 4;
+    doc.fontSize(11).text(nomClient, xDroite, yDroite, { width: largeurBloc, align: 'right' });
+    yDroite = doc.y;
+    doc.font('Helvetica').fontSize(9);
+    for (const detail of [
+      tiers.code ? `Code client : ${tiers.code}` : null,
+      tiers.adresse || null,
+      tiers.telephone ? `Tél. : ${tiers.telephone}` : null,
+    ]) {
+      if (!detail) continue;
+      doc.text(detail, xDroite, yDroite, { width: largeurBloc, align: 'right' });
+      yDroite = doc.y;
+    }
 
-    const colWidths = type === 'ecritures'
-      ? [60, 50, 50, 40, 80, 50, 50]
-      : type === 'chart'
-      ? [40, 100, 60, 60, 50]
-      : [40, 100, 60, 60, 50];
+    // Période et date d'édition, sous un filet.
+    let y = Math.max(yGauche, yDroite) + 10;
+    doc.moveTo(MARGE, y).lineTo(MARGE + largeur, y).lineWidth(0.5).strokeColor('#999').stroke();
+    y += 6;
+    doc.fillColor('#111').font('Helvetica').fontSize(9);
+    doc.text(formatPeriodePdf(releve.from, releve.to) || 'Toutes opérations', MARGE, y, { width: largeur / 2, lineBreak: false });
+    doc.text(`Édité le ${formatDatePdf(edition)}`, MARGE + largeur / 2, y, { width: largeur / 2, align: 'right', lineBreak: false });
+    y += 20;
 
-    const totalColWidth = colWidths.reduce((a, b) => a + b, 0);
-    const startX = 40;
+    const cols: Array<{ k: string; label: string; w: number; align: 'left' | 'right' }> = [
+      { k: 'date', label: 'Date', w: 62, align: 'left' },
+      { k: 'facture', label: 'Pièce', w: 112, align: 'left' },
+      { k: 'designation', label: 'Désignation', w: 236, align: 'left' },
+      { k: 'quantite', label: 'Qté', w: 36, align: 'right' },
+      { k: 'prix_unitaire', label: 'Prix unit.', w: 81, align: 'right' },
+      { k: 'montant', label: 'Débit', w: 84, align: 'right' },
+      { k: 'versement', label: 'Crédit', w: 84, align: 'right' },
+      { k: 'solde', label: 'Solde', w: 86, align: 'right' },
+    ];
+    const totalW = cols.reduce((a, c) => a + c.w, 0);
 
-    let y = doc.y;
-    doc.fontSize(8).font('Helvetica-Bold');
-    doc.rect(startX, y, totalColWidth, 18).fill('#f0f0f0');
-    doc.fill('#111');
-    let x = startX;
-    columns.forEach((col, i) => {
-      doc.text(col, x + 2, y + 4, { width: colWidths[i], align: 'left' });
-      x += colWidths[i];
+    const enTeteTableau = (yy: number) => {
+      doc.rect(MARGE, yy, totalW, 16).fill('#222');
+      doc.fillColor('#fff').font('Helvetica-Bold').fontSize(8);
+      let x = MARGE;
+      for (const c of cols) {
+        doc.text(c.label, x + 3, yy + 4, { width: c.w - 6, align: c.align, lineBreak: false });
+        x += c.w;
+      }
+      doc.fillColor('#111').font('Helvetica').fontSize(8);
+      return yy + 16;
+    };
+
+    // Ce que la ligne imprime ; une imputation (mention) cite son montant sans toucher au solde.
+    const valeurs = (l: any): Record<string, string> => ({
+      date: formatDatePdf(l.date),
+      facture: l.facture ?? '',
+      designation: l.ouverture
+        ? `Solde au ${formatDatePdf(l.date)}`
+        : l.mention != null
+          ? `${l.designation ?? ''} (${fmt(l.mention)} ${devise})`
+          : (l.designation ?? ''),
+      quantite: fmt(l.quantite),
+      prix_unitaire: fmt(l.prix_unitaire),
+      montant: l.montant ? fmt(l.montant) : '',
+      versement: l.versement ? fmt(l.versement) : '',
+      solde: montantSignePdf(l.solde),
     });
-    doc.moveDown(1.5);
+    const hauteurLigne = (v: Record<string, string>) => {
+      let h = 0;
+      for (const c of cols) {
+        if (v[c.k]) h = Math.max(h, doc.heightOfString(v[c.k], { width: c.w - 6, align: c.align }));
+      }
+      return Math.max(14, Math.ceil(h) + 6);
+    };
 
-    doc.font('Helvetica').fontSize(7);
-    (data as any[]).forEach((row, index) => {
-      y = doc.y;
-      if (y > 750) {
+    // Totaux : débit, crédit, puis ce que le client doit — ou ce que la boutique lui doit.
+    const fin = formatDatePdf(releve.to || edition);
+    const solde = Number(releve.solde_final) || 0;
+    const totaux: Array<[string, string]> = [];
+    if (releve.solde_ouverture != null) {
+      const veille = lignes[0]?.ouverture ? formatDatePdf(lignes[0].date) : '';
+      totaux.push([`Solde au ${veille}`, `${montantSignePdf(releve.solde_ouverture)} ${devise}`]);
+    }
+    totaux.push(['Total débit', `${fmt(releve.total_facture)} ${devise}`]);
+    totaux.push(['Total crédit', `${fmt(releve.total_versement)} ${devise}`]);
+    totaux.push(
+      solde < 0
+        ? [`En faveur du client au ${fin}`, `${fmt(-solde)} ${devise}`]
+        : [`Solde dû au ${fin}`, `${fmt(solde)} ${devise}`]
+    );
+    const hauteurTotaux = 10 + totaux.length * 15;
+
+    y = enTeteTableau(y);
+    if (lignes.length === 0) {
+      doc.fillColor('#666').text('Aucun mouvement sur la période', MARGE + 3, y + 4, { width: totalW - 6 });
+      y += 20;
+    }
+    lignes.forEach((l, i) => {
+      doc.font('Helvetica').fontSize(8);
+      const v = valeurs(l);
+      const h = hauteurLigne(v);
+      const besoin = i === lignes.length - 1 ? h + hauteurTotaux : h;
+      if (y + besoin > BAS) {
         doc.addPage();
-        y = doc.y;
+        y = enTeteTableau(MARGE);
       }
-
-      const values = type === 'ecritures'
-        ? [(row as LedgerRow).numero_piece || '',
-           (row as LedgerRow).date_ecriture ? new Date((row as LedgerRow).date_ecriture!).toLocaleDateString('fr-FR') : '',
-           (row as LedgerRow).journal || '',
-           `${(row as LedgerRow).compte_numero || ''} ${(row as LedgerRow).compte_intitule || ''}`.trim(),
-           (row as LedgerRow).description || '',
-           (row as LedgerRow).debit ? Number((row as LedgerRow).debit).toFixed(0) : '',
-           (row as LedgerRow).credit ? Number((row as LedgerRow).credit).toFixed(0) : '']
-        : type === 'chart'
-        ? [(row as ChartRow).numero, (row as ChartRow).intitule, (row as ChartRow).type_compte, (row as ChartRow).categorie || '', (row as ChartRow).actif ? 'Actif' : 'Inactif']
-        : [(row as BalanceRow).compte_numero, (row as BalanceRow).compte_intitule,
-           Number((row as BalanceRow).total_debit).toFixed(0), Number((row as BalanceRow).total_credit).toFixed(0),
-           Number((row as BalanceRow).solde).toFixed(0)];
-
-      if (index % 2 === 0) {
-        doc.rect(startX, y, totalColWidth, 14).fill('#fafafa');
-        doc.fill('#111');
+      if (i % 2 === 1) doc.rect(MARGE, y, totalW, h).fill('#f4f4f5');
+      doc.fillColor(l.mention != null ? '#666' : '#111');
+      let x = MARGE;
+      for (const c of cols) {
+        if (v[c.k]) doc.text(v[c.k], x + 3, y + 3, { width: c.w - 6, align: c.align });
+        x += c.w;
       }
-      x = startX;
-      values.forEach((val, i) => {
-        doc.text(String(val || '-'), x + 2, y + 3, { width: colWidths[i], align: 'left' });
-        x += colWidths[i];
-      });
-      doc.y = y + 14;
+      y += h;
     });
 
-    doc.fontSize(8).text(`Généré le ${new Date().toLocaleDateString('fr-FR')}`, { align: 'center' });
-    return doc;
-  }
+    y += 10;
+    const largeurTotaux = 330;
+    const xTotaux = MARGE + totalW - largeurTotaux;
+    totaux.forEach(([libelle, montant], i) => {
+      const dernier = i === totaux.length - 1;
+      if (dernier) {
+        doc.moveTo(xTotaux, y - 2).lineTo(xTotaux + largeurTotaux, y - 2).lineWidth(0.5).strokeColor('#111').stroke();
+      }
+      doc.fillColor('#111').font(dernier ? 'Helvetica-Bold' : 'Helvetica').fontSize(9);
+      doc.text(libelle, xTotaux, y + 1, { width: largeurTotaux - 120, lineBreak: false });
+      doc.text(montant, xTotaux + largeurTotaux - 120, y + 1, { width: 120, align: 'right', lineBreak: false });
+      y += 15;
+    });
 
+    // Pied de chaque page. La marge basse est levée le temps de l'écrire :
+    // sinon pdfkit ouvrirait une page de plus.
+    const pages = doc.bufferedPageRange();
+    for (let i = 0; i < pages.count; i++) {
+      doc.switchToPage(pages.start + i);
+      const marge = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
+      const yPied = doc.page.height - MARGE - 10;
+      doc.font('Helvetica').fontSize(7).fillColor('#666');
+      doc.text(`Relevé de compte client · ${nomClient}`, MARGE, yPied, { width: largeur / 2, lineBreak: false });
+      doc.text(`Page ${i + 1} / ${pages.count}`, MARGE + largeur / 2, yPied, {
+        width: largeur / 2,
+        align: 'right',
+        lineBreak: false,
+      });
+      doc.page.margins.bottom = marge;
+    }
+    doc.end();
+  });
+}
+
+export class PDFService {
   /**
    * Lignes d'un document de vente.
    *
@@ -246,7 +449,7 @@ export class PDFService {
 
     const lignes = await this.getDocumentLignes('facture', factureId);
 
-    return this.buildDocumentPDF(facture, lignes, 'FACTURE', facture.numero_facture || facture.numero);
+    return this.buildDocumentPDF(facture, lignes, 'FACTURE', facture.numero_facture || facture.numero, { type: 'facture' });
   }
 
   async generateDevisPDF(devisId: number): Promise<Buffer> {
@@ -260,7 +463,7 @@ export class PDFService {
 
     const lignes = await this.getDocumentLignes('devis', devisId);
 
-    return this.buildDocumentPDF(doc, lignes, 'DEVIS', doc.numero_devis || doc.numero);
+    return this.buildDocumentPDF(doc, lignes, 'DEVIS', doc.numero_devis || doc.numero, { type: 'devis' });
   }
 
   async generateBLPDF(blId: number): Promise<Buffer> {
@@ -274,7 +477,7 @@ export class PDFService {
 
     const lignes = await this.getDocumentLignes('bl', blId);
 
-    return this.buildDocumentPDF(doc, lignes, 'BON DE LIVRAISON', doc.numero_bl || doc.numero);
+    return this.buildDocumentPDF(doc, lignes, 'BON DE LIVRAISON', doc.numero_bl || doc.numero, { type: 'bl' });
   }
 
   async generateAvoirPDF(avoirId: number): Promise<Buffer> {
@@ -289,7 +492,7 @@ export class PDFService {
 
     const lignes = await this.getDocumentLignes('avoir', avoirId);
 
-    return this.buildDocumentPDF(doc, lignes, 'AVOIR', doc.numero_avoir || doc.numero);
+    return this.buildDocumentPDF(doc, lignes, 'AVOIR', doc.numero_avoir || doc.numero, { type: 'avoir' });
   }
 
   /**
@@ -314,9 +517,10 @@ export class PDFService {
       [commandeId]
     );
 
+    // Lot 16-B : les six états d'une commande.
     const STATUT_LABELS: Record<string, string> = {
-      en_attente: 'En attente', validee: 'Validée', expediee: 'Expédiée',
-      livree: 'Livrée', annulee: 'Annulée',
+      brouillon: 'Brouillon', envoyee: 'Envoyée', recue_partiel: 'Reçue en partie',
+      recue: 'Reçue', soldee: 'Soldée', annulee: 'Annulée',
     };
     const extraInfo: string[] = [
       `Date de commande : ${new Date(cmd.date_commande).toLocaleDateString('fr-FR')}`,
@@ -330,6 +534,7 @@ export class PDFService {
     if (cmd.notes) extraInfo.push(`Notes : ${cmd.notes}`);
 
     return this.buildDocumentPDF(cmd, lignes, 'BON DE COMMANDE', cmd.numero_commande, {
+      type: 'commande',
       counterpartyLabel: 'Fournisseur',
       extraInfo,
     });
@@ -525,178 +730,30 @@ export class PDFService {
     });
   }
 
-  /** Two-column financial-statement PDF (bilan / compte de résultat). */
-  private static buildStatementPDF(
-    settings: any,
-    title: string,
-    leftTitle: string,
-    leftRows: Array<{ compte_numero: string; compte_intitule: string; montant: number }>,
-    leftTotal: number,
-    rightTitle: string,
-    rightRows: Array<{ compte_numero: string; compte_intitule: string; montant: number }>,
-    rightTotal: number,
-    subtitle: string
-  ): Promise<Buffer> {
-    const devise = settings.devise || 'FCFA';
-    const fmt = (v: number) => formatNombrePdf(v);
+  // Lot 22-A : PDF du grand livre, de la balance, du plan comptable, du
+  // bilan et du compte de résultat retirés avec l'écran Comptabilité.
 
-    return new Promise((resolve, reject) => {
-      const doc = new PDFDocument({ margin: 40, size: 'A4' });
-      const chunks: Buffer[] = [];
-      doc.on('data', (c: Buffer) => chunks.push(c));
-      doc.on('end', () => resolve(Buffer.concat(chunks)));
-      doc.on('error', reject);
-
-      doc.fontSize(16).font('Helvetica-Bold').text(companyName(settings), { align: 'center' });
-      doc.fontSize(14).font('Helvetica-Bold').text(title, { align: 'center' });
-      doc.fontSize(9).font('Helvetica').text(subtitle, { align: 'center' });
-      doc.moveDown(1);
-
-      const colW = 255;
-      const leftX = 40;
-      const rightX = 40 + colW + 10;
-      const numW = 45;
-      const amtW = 75;
-
-      const renderColumn = (x: number, header: string, rows: typeof leftRows, total: number) => {
-        let y = 120;
-        doc.fontSize(10).font('Helvetica-Bold');
-        doc.rect(x, y, colW, 18).fill('#f0f0f0'); doc.fill('#111');
-        doc.text(header, x + 4, y + 5, { width: colW - 8 });
-        y += 20;
-        doc.fontSize(8).font('Helvetica');
-        rows.forEach((r, i) => {
-          if (y > 760) { doc.addPage(); y = 40; }
-          if (i % 2 === 0) { doc.rect(x, y, colW, 13).fill('#fafafa'); doc.fill('#111'); }
-          doc.text(r.compte_numero, x + 2, y + 2, { width: numW });
-          doc.text(r.compte_intitule, x + numW + 2, y + 2, { width: colW - numW - amtW - 4, align: 'left' });
-          doc.text(fmt(r.montant), x + colW - amtW, y + 2, { width: amtW - 2, align: 'right' });
-          y = y + 13;
-        });
-        doc.fontSize(9).font('Helvetica-Bold');
-        doc.rect(x, y, colW, 16).fill('#e8e8e8'); doc.fill('#111');
-        doc.text('TOTAL', x + 4, y + 3, { width: colW - amtW - 6 });
-        doc.text(`${fmt(total)} ${devise}`, x + colW - amtW - 30, y + 3, { width: amtW + 26, align: 'right' });
-      };
-
-      renderColumn(leftX, leftTitle, leftRows, leftTotal);
-      renderColumn(rightX, rightTitle, rightRows, rightTotal);
-
-      doc.y = 40;
-      doc.fontSize(7).font('Helvetica').fillColor('#666');
-      doc.text(`Généré le ${new Date().toLocaleDateString('fr-FR')}`, 40, 800, { align: 'center' });
-      doc.end();
-    });
-  }
-
-  static async generateIncomeStatementPDF(dateDebut: string, dateFin: string): Promise<Buffer> {
-    const settings = await getSettings();
-    const { generalLedgerService } = await import('./GeneralLedgerService');
-    const r = await generalLedgerService.getIncomeStatement(dateDebut, dateFin);
-    const charges = [...r.charges, { compte_numero: '', compte_intitule: 'Résultat (bénéfice)', montant: r.resultat > 0 ? r.resultat : 0 }];
-    const produits = [...r.produits, { compte_numero: '', compte_intitule: 'Résultat (perte)', montant: r.resultat < 0 ? -r.resultat : 0 }];
-    return this.buildStatementPDF(
-      settings, 'COMPTE DE RÉSULTAT',
-      'Charges', charges, r.total_charges + (r.resultat > 0 ? r.resultat : 0),
-      'Produits', produits, r.total_produits + (r.resultat < 0 ? -r.resultat : 0),
-      formatPeriodePdf(dateDebut, dateFin)
-    );
-  }
-
-  static async generateBalanceSheetPDF(dateFin: string): Promise<Buffer> {
-    const settings = await getSettings();
-    const { generalLedgerService } = await import('./GeneralLedgerService');
-    const r = await generalLedgerService.getBalanceSheet(dateFin);
-    const passif = [...r.passif, { compte_numero: '', compte_intitule: 'Résultat net de l\'exercice', montant: r.resultat }];
-    return this.buildStatementPDF(
-      settings, 'BILAN',
-      'Actif', r.actif, r.total_actif,
-      'Passif', passif, r.total_passif,
-      `Arrêté au ${formatDatePdf(dateFin)}`
-    );
-  }
-
-  /** Relevé de compte client détaillé (lignes produits + versements + solde cumulé). */
+  /**
+   * Relevé de compte client (lot 27-B1) : 404 pour un contact inconnu, 422
+   * `RELEVE_SANS_MOUVEMENT_CLIENT` pour un contact qui n'est pas client et n'a
+   * aucun mouvement client (un fournisseur seul : son relevé est l'affaire du
+   * lot 27-B2) — la fiche contact n'offre le bouton qu'à ceux qui en ont un.
+   */
   async generateRelevePDF(tiersId: number, from?: string, to?: string): Promise<Buffer> {
-    const settings = await getSettings();
-    const devise = settings.devise || 'FCFA';
     const { tiersService } = await import('./TiersService');
     const releve = await tiersService.getReleveDetaille(tiersId, { from, to });
-    if (!releve) throw new Error('Tiers introuvable');
-    const fmt = (v: any) => (v == null || v === '' ? '' : formatNombrePdf(v));
-
-    return new Promise((resolve, reject) => {
-      const doc = new PDFDocument({ margin: 30, size: 'A4', layout: 'landscape' });
-      const chunks: Buffer[] = [];
-      doc.on('data', (c: Buffer) => chunks.push(c));
-      doc.on('end', () => resolve(Buffer.concat(chunks)));
-      doc.on('error', reject);
-
-      doc.fontSize(15).font('Helvetica-Bold').text(companyName(settings), { align: 'center' });
-      doc.fontSize(13).font('Helvetica-Bold').text('RELEVÉ DE COMPTE', { align: 'center' });
-      doc.fontSize(10).font('Helvetica').text(`Client : ${releve.tiers.raison_sociale || ''}`, { align: 'center' });
-      const periode = formatPeriodePdf(from, to) || 'Toutes opérations';
-      doc.fontSize(9).text(periode, { align: 'center' });
-      doc.moveDown(0.8);
-
-      const startX = 30;
-      // A4 paysage = 841.89 pt ; avec 30 pt de marge de chaque côté il reste
-      // 781.89 pt utiles. Les largeurs précédentes totalisaient 840 pt : la
-      // colonne SOLDE — la plus importante d'un relevé — sortait de la page et
-      // était tronquée à l'impression. Total actuel : 778 pt.
-      const cols = [
-        { k: 'date', label: 'DATE', w: 60, align: 'left' },
-        { k: 'facture', label: 'FACTURE N°', w: 92, align: 'left' },
-        { k: 'designation', label: 'DÉSIGNATION', w: 210, align: 'left' },
-        { k: 'quantite', label: 'QTÉ', w: 40, align: 'right' },
-        { k: 'prix_unitaire', label: 'PRIX UNIT.', w: 94, align: 'right' },
-        { k: 'montant', label: 'MONTANT', w: 94, align: 'right' },
-        { k: 'versement', label: 'VERSEMENT', w: 94, align: 'right' },
-        { k: 'solde', label: 'SOLDE', w: 94, align: 'right' },
-      ];
-      const totalW = cols.reduce((a, c) => a + c.w, 0);
-
-      const header = (y: number) => {
-        doc.fontSize(8).font('Helvetica-Bold');
-        doc.rect(startX, y, totalW, 16).fill('#222'); doc.fillColor('#fff');
-        let x = startX;
-        for (const c of cols) { doc.text(c.label, x + 3, y + 4, { width: c.w - 6, align: c.align as any }); x += c.w; }
-        doc.fillColor('#111');
-        return y + 16;
-      };
-
-      let y = header(doc.y);
-      doc.font('Helvetica').fontSize(8);
-      releve.lignes.forEach((l: any, i: number) => {
-        if (y > 540) { doc.addPage(); y = header(40); doc.font('Helvetica').fontSize(8); }
-        const isPay = l.versement > 0;
-        if (isPay) { doc.rect(startX, y, totalW, 14).fill('#fde8e8'); doc.fillColor('#b91c1c'); }
-        else if (i % 2 === 0) { doc.rect(startX, y, totalW, 14).fill('#fafafa'); doc.fillColor('#111'); }
-        else doc.fillColor('#111');
-        let x = startX;
-        const vals: any = {
-          date: l.date, facture: l.facture, designation: l.designation,
-          quantite: fmt(l.quantite), prix_unitaire: fmt(l.prix_unitaire),
-          montant: l.montant ? fmt(l.montant) : '', versement: l.versement ? fmt(l.versement) : '',
-          solde: fmt(l.solde),
-        };
-        for (const c of cols) { doc.text(String(vals[c.k] ?? ''), x + 3, y + 3, { width: c.w - 6, align: c.align as any }); x += c.w; }
-        doc.fillColor('#111');
-        y += 14;
-      });
-
-      // Totaux
-      y += 6;
-      if (y > 540) { doc.addPage(); y = 40; }
-      doc.font('Helvetica-Bold').fontSize(9).fillColor('#111');
-      doc.text(`Total facturé : ${fmt(releve.total_facture)} ${devise} · Total payé : ${fmt(releve.total_versement)} ${devise} · Solde dû : ${fmt(releve.solde_final)} ${devise}`,
-        startX, y, { width: totalW, align: 'right' });
-
-      doc.moveDown(1.5);
-      doc.fontSize(7).font('Helvetica').fillColor('#666');
-      doc.text(`Généré le ${new Date().toLocaleDateString('fr-FR')}`, { align: 'center' });
-      doc.end();
-    });
+    if (!releve) throw businessError(404, 'Contact introuvable');
+    // Un client sans mouvement reçoit un relevé vide (« Aucun mouvement ») ; un
+    // contact qui n'est pas client et n'a aucun mouvement client n'en a pas.
+    if (!releve.a_des_mouvements && !releve.tiers?.est_client) {
+      throw businessError(
+        422,
+        `${releve.tiers?.raison_sociale || 'Ce contact'} n’a aucun mouvement client : il n’y a rien à porter sur un relevé client.`,
+        'RELEVE_SANS_MOUVEMENT_CLIENT'
+      );
+    }
+    const settings = await getSettings();
+    return relevePdf(releve, settings, { edition: new Date() });
   }
 
   private async buildDocumentPDF(
@@ -708,9 +765,12 @@ export class PDFService {
      * `counterpartyLabel` : « Client » pour les documents de vente, « Fournisseur »
      * pour un bon de commande. `extraInfo` : lignes libres sous le bloc tiers.
      */
-    options?: { counterpartyLabel?: string; extraInfo?: string[] }
+    options: { type: DocumentVente; counterpartyLabel?: string; extraInfo?: string[] }
   ): Promise<Buffer> {
-    const counterpartyLabel = options?.counterpartyLabel || 'Client';
+    const counterpartyLabel = options.counterpartyLabel || 'Client';
+    const type = options.type;
+    const lignesPdf = lignes.map((l) => lignePourPdf(l, type));
+    const totaux = totauxPourPdf(header, lignesPdf, type);
     const settings = await getSettings();
     const devise = settings.devise || 'FCFA';
 
@@ -768,6 +828,17 @@ export class PDFService {
       doc.fontSize(14).font('Helvetica-Bold').text(`${title} N° ${numero}`, { align: 'center' });
       doc.moveDown(0.5);
 
+      // Lot 27-A : un document annulé le dit en tête, en toutes lettres.
+      if (totaux.bandeau) {
+        const yBandeau = doc.y;
+        doc.rect(40, yBandeau, 515, 22).fill('#b91c1c');
+        doc.fillColor('#ffffff').fontSize(11).font('Helvetica-Bold');
+        doc.text(totaux.bandeau, 40, yBandeau + 6, { width: 515, align: 'center' });
+        doc.fillColor('#111');
+        doc.x = 40;
+        doc.y = yBandeau + 30;
+      }
+
       // Bloc tiers (client ou fournisseur selon le document)
       if (header.client_nom) {
         doc.fontSize(9).font('Helvetica');
@@ -777,7 +848,7 @@ export class PDFService {
         doc.moveDown(0.5);
       }
 
-      if (options?.extraInfo?.length) {
+      if (options.extraInfo?.length) {
         doc.fontSize(9).font('Helvetica');
         options.extraInfo.forEach((line) => doc.text(line));
         doc.moveDown(0.5);
@@ -792,7 +863,7 @@ export class PDFService {
       let y = tableTop;
       doc.rect(40, y, totalWidth, 16).fill('#f0f0f0');
       doc.fill('#111');
-      ['#', 'Produit', 'Qté', 'PU', 'Remise', 'Total'].forEach((col, i) => {
+      ['#', 'Produit', type === 'bl' ? 'Qté livrée' : 'Qté', 'PU', 'Remise', 'Total'].forEach((col, i) => {
         const x = 40 + colWidths.slice(0, i).reduce((a, b) => a + b, 0);
         doc.text(col, x + 2, y + 4, { width: colWidths[i], align: 'left' });
       });
@@ -805,13 +876,15 @@ export class PDFService {
           doc.addPage();
           y = doc.y;
         }
+        const l = lignesPdf[index];
         const values = [
           String(index + 1),
           ligne.produit_nom || ligne.description || '-',
-          String(ligne.quantite_recue || ligne.quantite || 0),
-          formatNombrePdf(ligne.cout_unitaire || ligne.prix_unitaire || 0),
-          ligne.remise ? `${ligne.remise}%` : '-',
-          formatNombrePdf(ligne.total_ligne || (ligne.quantite * ligne.prix_unitaire) || 0),
+          formatNombrePdf(l.quantite),
+          formatNombrePdf(l.prix),
+          // Lot 27-A : la colonne lisait `ligne.remise`, qui n'existe pas : toujours « - ».
+          l.remise > 0 ? `-${formatNombrePdf(l.remise)}${l.pct > 0 ? ` (${formatNombrePdf(l.pct)} %)` : ''}` : '-',
+          formatNombrePdf(l.montant),
         ];
         if (index % 2 === 0) {
           doc.rect(40, y, totalWidth, 14).fill('#fafafa');
@@ -825,13 +898,18 @@ export class PDFService {
         doc.y = y + 14;
       });
 
-      // Total
+      // Totaux enregistrés (lot 27-A) : libellé à gauche, montant à droite,
+      // jamais « Total : 1 181 000 / FCFA » coupé sur deux lignes.
       doc.moveDown(1);
-      const total = Array.isArray(lignes) ? lignes.reduce((sum, l) => {
-        return sum + Number(l.total_ligne || (l.quantite * l.prix_unitaire) || 0);
-      }, 0) : 0;
-      doc.fontSize(10).font('Helvetica-Bold');
-      doc.text(`Total : ${formatNombrePdf(total)} ${devise}`, { align: 'right' });
+      for (const t of totaux.lignes) {
+        if (doc.y > 760) doc.addPage();
+        const yTotal = doc.y;
+        doc.fontSize(t.fort ? 10 : 9).font(t.fort ? 'Helvetica-Bold' : 'Helvetica');
+        doc.text(t.libelle, 260, yTotal, { width: 170, align: 'right' });
+        doc.text(`${formatNombrePdf(t.valeur)} ${devise}`, 435, yTotal, { width: 120, align: 'right' });
+        doc.x = 40;
+        doc.y = yTotal + (t.fort ? 15 : 13);
+      }
 
       // Footer
       doc.moveDown(2);

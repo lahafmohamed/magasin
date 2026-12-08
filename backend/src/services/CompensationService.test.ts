@@ -50,10 +50,12 @@ describe('CompensationService', () => {
             raison_sociale: 'Tiers mixte',
             est_client: true,
             est_fournisseur: true,
-            solde_client: '100000',
-            solde_fourn: '335000',
           }],
         };
+      }
+      // Lot 04-A : les soldes sont lus après le verrou du contact, à part.
+      if (sql.includes('calculer_solde_client($1)')) {
+        return { rows: [{ solde_client: '100000', solde_fourn: '335000' }] };
       }
       if (sql.includes('FROM plan_comptable')) {
         return { rows: [{ numero: '401' }, { numero: '411' }] };

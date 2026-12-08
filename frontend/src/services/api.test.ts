@@ -1,13 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios';
+import { AxiosError, type AxiosAdapter, type InternalAxiosRequestConfig } from 'axios';
 import {
   api,
   auditService,
   caisseService,
   creditNoteService,
+  devisService,
   factureService,
   failedEnvelopeError,
-  generalLedgerService,
   normalizeApiResponseBody,
   paiementService,
   reportService,
@@ -15,6 +15,7 @@ import {
   tiersService,
 } from './api';
 import { getErrorMessage, OFFLINE_MESSAGE } from '../utils/errors';
+import { estEnLigne, reinitialiserReseauPourTests } from '../hooks/useNetworkStatus';
 
 /** Faux serveur : répond `body` avec `status` à toute requête de l'instance `api`. */
 function respondWith(status: number, body: unknown, seen?: InternalAxiosRequestConfig[]): AxiosAdapter {
@@ -83,17 +84,40 @@ describe('enveloppes des services', () => {
     await tiersService.createClient({ raison_sociale: 'Kouamé', telephone: '0700000000' });
     expect(JSON.parse(seen[0].data as string)).toMatchObject({ est_client: true, est_fournisseur: false });
   });
+
+  it('confirmation d’un devis : l’avertissement de crédit arrive à l’écran (lot 01-A)', async () => {
+    const seen: InternalAxiosRequestConfig[] = [];
+    const avertissement =
+      'Un bon de livraison de ce devis serait refusé aujourd’hui. Plafond de crédit dépassé pour AUDIT6 Kouassi.';
+    api.defaults.adapter = respondWith(
+      200,
+      {
+        success: true,
+        message: 'Statut mis à jour',
+        data: { statut: 'accepte', avertissement, credit: { plafond: 1000000, apres: 1255000 } },
+      },
+      seen
+    );
+    await expect(devisService.updateStatut(28, 'accepte')).resolves.toEqual({
+      statut: 'accepte',
+      avertissement,
+      credit: { plafond: 1000000, apres: 1255000 },
+    });
+    expect(JSON.parse(seen[0].data as string)).toEqual({ statut: 'accepte' });
+
+    // Prolongation : la nouvelle date part avec la confirmation.
+    api.defaults.adapter = respondWith(200, { success: true, data: { statut: 'accepte' } }, seen);
+    await expect(devisService.updateStatut(28, 'accepte', { prolongerJusquAu: '2027-01-20' })).resolves.toEqual({
+      statut: 'accepte',
+    });
+    expect(JSON.parse(seen[1].data as string)).toEqual({ statut: 'accepte', prolonger_jusqu_au: '2027-01-20' });
+  });
 });
 
 describe('enveloppes gardées (champs hors de `data`)', () => {
   it('journal d’audit : `total` à la racine', async () => {
     api.defaults.adapter = respondWith(200, { success: true, data: [{ id: 1 }], total: 158 });
     await expect(auditService.getLogs({ page: 2 })).resolves.toEqual({ data: [{ id: 1 }], total: 158 });
-  });
-
-  it('export du grand livre : `truncated` signale un export plafonné', async () => {
-    api.defaults.adapter = respondWith(200, { success: true, data: [{ id: 1 }], truncated: true });
-    await expect(generalLedgerService.exportAll({})).resolves.toEqual({ data: [{ id: 1 }], truncated: true });
   });
 
   it('export des créances : `truncated` conservé, faux par défaut', async () => {
@@ -254,5 +278,57 @@ describe('enveloppe en échec sous un statut 200 (lot 29-A)', () => {
     const config = {} as InternalAxiosRequestConfig;
     expect(failedEnvelopeError({ data: [{ id: 1 }], status: 200, statusText: 'OK', headers: {}, config })).toBeNull();
     expect(failedEnvelopeError({ data: 'texte', status: 200, statusText: 'OK', headers: {}, config })).toBeNull();
+  });
+});
+
+describe('lot 29-B : l’intercepteur tient l’état du réseau', () => {
+  afterEach(() => reinitialiserReseauPourTests(true));
+
+  it('aucune réponse → hors ligne ; un refus du serveur (409) → en ligne', async () => {
+    api.defaults.adapter = async (config) => {
+      throw Object.assign(new AxiosError('Network Error', AxiosError.ERR_NETWORK, config), { response: undefined });
+    };
+    await expect(api.get('/caisse/session-active')).rejects.toBeTruthy();
+    expect(estEnLigne()).toBe(false);
+
+    api.defaults.adapter = respondWith(409, { success: false, error: 'Une session est déjà ouverte.' });
+    await expect(api.post('/caisse/ouvrir', {})).rejects.toBeTruthy();
+    expect(estEnLigne()).toBe(true);
+  });
+
+  it('corps « Hors ligne » de l’ancien service worker → hors ligne', async () => {
+    api.defaults.adapter = respondWith(200, { success: false, error: 'Hors ligne' });
+    await expect(api.get('/factures')).rejects.toBeTruthy();
+    expect(estEnLigne()).toBe(false);
+    api.defaults.adapter = respondWith(200, { success: true, data: [] });
+    await api.get('/factures');
+    expect(estEnLigne()).toBe(true);
+  });
+
+  it('relecture des paiements d’une facture : la clé anti-doublon est rendue', async () => {
+    api.defaults.adapter = respondWith(200, { success: true, data: [{ id: 4, montant: '5000.00', idempotency_key: 'paiement-abc' }] });
+    await expect(paiementService.listForFacture(12)).resolves.toEqual([
+      { id: 4, montant: '5000.00', idempotency_key: 'paiement-abc' },
+    ]);
+  });
+});
+
+describe('téléchargements refusés : la raison du serveur (lot 27-B1)', () => {
+  const corps = (erreur: Record<string, unknown>) =>
+    new Blob([JSON.stringify({ success: false, ...erreur })], { type: 'application/json' });
+
+  it('relevé d’un contact sans mouvement client', async () => {
+    const message = 'HP n’a aucun mouvement client : il n’y a rien à porter sur un relevé client.';
+    api.defaults.adapter = respondWith(422, corps({ code: 'RELEVE_SANS_MOUVEMENT_CLIENT', error: message }));
+    const err = await tiersService.downloadRelevePdf(3, 'HP').catch((e: unknown) => e);
+    expect(getErrorMessage(err, 'Impossible de générer le relevé. Réessayez.')).toBe(message);
+    expect((err as { response: { data: { code: string } } }).response.data.code).toBe('RELEVE_SANS_MOUVEMENT_CLIENT');
+  });
+
+  it('reçu d’une déduction d’avoir (lot 05-B)', async () => {
+    const message = 'Pas de reçu pour la déduction de l’avoir AVOIR-2026-00012 : ce n’est pas un encaissement. Imprimez l’avoir.';
+    api.defaults.adapter = respondWith(422, corps({ code: 'RECU_AVOIR', error: message }));
+    const err = await paiementService.downloadRecu(7).catch((e: unknown) => e);
+    expect(getErrorMessage(err, 'Impossible de télécharger le reçu.')).toBe(message);
   });
 });

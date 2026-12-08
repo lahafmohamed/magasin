@@ -19,6 +19,10 @@ const plain = (text: string) => text.split(String.fromCharCode(0xa0)).join(' ');
  *
  * P-M4 : les mouvements de caisse disent à qui est l'argent et quel document
  * il règle (numéro, nom), y compris les anciennes lignes « #id ».
+ *
+ * Lot 05-B : un avoir se rembourse dans la limite de l'argent reçu pour sa
+ * vente, et l'écran renvoie le reste qu'il a lu (`reste_lu`). Chaque avoir de
+ * ce fichier a donc sa facture d'origine, payée (rembourser.test : D1).
  */
 describe('Avoirs — rembourser (E3) et libellés de caisse (P-M4)', () => {
   const suffix = `${Date.now() % 1000000}-${Math.floor(Math.random() * 1000)}`;
@@ -36,15 +40,28 @@ describe('Avoirs — rembourser (E3) et libellés de caisse (P-M4)', () => {
   const factureIds: number[] = [];
   let seq = 0;
 
+  /** Un avoir sur une vente payée (l'argent reçu peut être rendu). */
   async function newAvoir(total: number, opts: { statut?: string; locationId?: number | null } = {}) {
     seq += 1;
     const numero = `AVT-E3-${suffix}-${seq}`;
-    const { rows: [a] } = await pool.query(
-      `INSERT INTO factures_avoir (numero_avoir, tiers_id, date_avoir, statut, sous_total, tva, total, avoir_type, location_id)
-       VALUES ($1, $2, CURRENT_DATE, $3, $4, 0, $4, 'retour', $5) RETURNING id`,
-      [numero, tiersId, opts.statut ?? 'valide', total, opts.locationId === undefined ? locationId : opts.locationId]
+    const location = opts.locationId === undefined ? locationId : opts.locationId;
+    const { rows: [f] } = await pool.query(
+      `INSERT INTO factures (numero_facture, tiers_id, sous_total, total, remaining_due, statut, location_id)
+       VALUES ($1, $2, $3, $3, $3, 'en_attente', $4) RETURNING id`,
+      [`TEST-FAC-E3-${suffix}-V${seq}`, tiersId, total, location]
     );
-    return { id: a.id as number, numero };
+    factureIds.push(f.id);
+    await pool.query(
+      `INSERT INTO paiements (facture_id, montant, methode_paiement, date_paiement, reference)
+       VALUES ($1, $2, 'virement', CURRENT_TIMESTAMP, $3)`,
+      [f.id, total, `VIR-E3-${suffix}-${seq}`]
+    );
+    const { rows: [a] } = await pool.query(
+      `INSERT INTO factures_avoir (numero_avoir, tiers_id, facture_origine_id, date_avoir, statut, sous_total, tva, total, avoir_type, location_id)
+       VALUES ($1, $2, $3, CURRENT_DATE, $4, $5, 0, $5, 'retour', $6) RETURNING id`,
+      [numero, tiersId, f.id, opts.statut ?? 'valide', total, location]
+    );
+    return { id: a.id as number, numero, total };
   }
 
   async function avoirStatut(id: number): Promise<string> {
@@ -52,8 +69,12 @@ describe('Avoirs — rembourser (E3) et libellés de caisse (P-M4)', () => {
     return a.statut;
   }
 
-  const rembourser = (id: number, body: Record<string, unknown>, role: SupportedTestRole | 'root' = 'manager') =>
-    request(app).post(`/api/avoirs/${id}/rembourser`).set(as(role)).send(body);
+  /** Rembourse avec le reste lu à l'écran : un avoir neuf a tout son montant. */
+  const rembourser = (
+    avoir: { id: number; total: number },
+    body: Record<string, unknown>,
+    role: SupportedTestRole | 'root' = 'manager'
+  ) => request(app).post(`/api/avoirs/${avoir.id}/rembourser`).set(as(role)).send({ reste_lu: avoir.total, ...body });
 
   beforeAll(async () => {
     fixtures = await createRoleFixtures();
@@ -73,11 +94,12 @@ describe('Avoirs — rembourser (E3) et libellés de caisse (P-M4)', () => {
     );
     locationId = locs[0].id;
     autreLocationId = locs[1].id;
+    // Lot 08-G : la caisse de chaque boutique est créée par le trigger.
     const { rows: mags } = await pool.query(
-      `INSERT INTO magasins (location_id, code, nom, actif)
-       VALUES ($1, $2, $3, true), ($4, $5, $6, true) RETURNING id`,
-      [locationId, `ME3A-${suffix}`.slice(0, 20), magasinNom, autreLocationId, `ME3B-${suffix}`.slice(0, 20), `Magasin E3 bis ${suffix}`]
+      `SELECT id FROM magasins WHERE location_id = $1`,
+      [locationId]
     );
+    expect(mags).toHaveLength(1);
     magasinId = mags[0].id;
 
     tiersNom = `E3 Client ${suffix}`;
@@ -86,8 +108,9 @@ describe('Avoirs — rembourser (E3) et libellés de caisse (P-M4)', () => {
 
   afterAll(async () => {
     try {
-      await TestDB.deleteInvoicesByIds(factureIds);
+      // Les avoirs pointent leur facture d'origine (clé RESTRICT) : tout se retire en douceur.
       await pool.query('UPDATE factures_avoir SET deleted_at = CURRENT_TIMESTAMP WHERE tiers_id = $1', [tiersId]);
+      await pool.query('UPDATE factures SET deleted_at = CURRENT_TIMESTAMP WHERE id = ANY($1::int[])', [factureIds]);
       await pool.query('DELETE FROM acomptes_clients WHERE tiers_id = $1', [tiersId]);
       await pool.query('DELETE FROM compte_client_lignes WHERE tiers_id = $1', [tiersId]);
       await pool.query('UPDATE tiers SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1', [tiersId]);
@@ -101,7 +124,7 @@ describe('Avoirs — rembourser (E3) et libellés de caisse (P-M4)', () => {
 
   it('refuse les espèces quand la caisse du magasin de l’avoir est fermée (409 CAISSE_FERMEE)', async () => {
     const avoir = await newAvoir(25000);
-    const res = await rembourser(avoir.id, { methode_paiement: 'espece' });
+    const res = await rembourser(avoir, { methode_paiement: 'espece' });
     expect(res.status).toBe(409);
     expect(res.body).toMatchObject({
       success: false,
@@ -116,10 +139,10 @@ describe('Avoirs — rembourser (E3) et libellés de caisse (P-M4)', () => {
   it('est réservé au gérant et à l’administrateur', async () => {
     const avoir = await newAvoir(1000);
     for (const role of ['caissier', 'magasin_staff', 'depot_staff'] as const) {
-      const res = await rembourser(avoir.id, { methode_paiement: 'virement' }, role);
+      const res = await rembourser(avoir, { methode_paiement: 'virement' }, role);
       expect(res.status, role).toBe(403);
     }
-    const invalide = await rembourser(avoir.id, { methode_paiement: 'bitcoin' });
+    const invalide = await rembourser(avoir, { methode_paiement: 'bitcoin' });
     expect(invalide.status).toBe(400);
     expect(await avoirStatut(avoir.id)).toBe('valide');
   });
@@ -133,7 +156,7 @@ describe('Avoirs — rembourser (E3) et libellés de caisse (P-M4)', () => {
     sessionId = (ouverture.body.data ?? ouverture.body).id;
 
     const avoir = await newAvoir(25000);
-    const res = await rembourser(avoir.id, { methode_paiement: 'espece', reference: 'RET-42', notes: 'Écran défectueux' });
+    const res = await rembourser(avoir, { methode_paiement: 'espece', reference: 'RET-42', notes: 'Écran défectueux' });
 
     expect(res.status).toBe(201);
     expect(res.body.data).toMatchObject({
@@ -201,21 +224,25 @@ describe('Avoirs — rembourser (E3) et libellés de caisse (P-M4)', () => {
       mouvement_caisse_id: mouvementId,
     });
 
-    const encore = await rembourser(avoir.id, { methode_paiement: 'espece' });
+    const encore = await rembourser(avoir, { methode_paiement: 'espece', reste_lu: 0 });
     expect(encore.status).toBe(409);
     expect(encore.body.code).toBe('AVOIR_DEJA_UTILISE');
+    // Le même envoi une deuxième fois (reste lu périmé) : refusé, rien ne sort.
+    const renvoi = await rembourser(avoir, { methode_paiement: 'espece' });
+    expect(renvoi.status).toBe(409);
+    expect(renvoi.body).toMatchObject({ code: 'AVOIR_MODIFIE', reste: 0 });
   });
 
   it('un autre mode de paiement passe par la caisse quand elle est ouverte, sinon sans mouvement', async () => {
     const avecCaisse = await newAvoir(7000);
-    const ouverte = await rembourser(avecCaisse.id, { methode_paiement: 'orange_money' });
+    const ouverte = await rembourser(avecCaisse, { methode_paiement: 'orange_money' });
     expect(ouverte.status).toBe(201);
     expect(plain(ouverte.body.message)).toBe(`Avoir ${avecCaisse.numero} remboursé : 7 000 FCFA par Orange Money.`);
     const { rows: [mvt] } = await pool.query('SELECT methode_paiement, type FROM mouvements_caisse WHERE id = $1', [ouverte.body.data.mouvement_caisse_id]);
     expect(mvt).toEqual({ methode_paiement: 'orange_money', type: 'decaissement' });
 
     const sansCaisse = await newAvoir(3000, { locationId: autreLocationId });
-    const fermee = await rembourser(sansCaisse.id, { methode_paiement: 'virement' }, 'root');
+    const fermee = await rembourser(sansCaisse, { methode_paiement: 'virement' }, 'root');
     expect(fermee.status).toBe(201);
     expect(fermee.body.data.mouvement_caisse_id).toBeNull();
     expect(await avoirStatut(sansCaisse.id)).toBe('utilise');
@@ -223,22 +250,22 @@ describe('Avoirs — rembourser (E3) et libellés de caisse (P-M4)', () => {
 
   it('refuse un avoir non validé, et les espèces pour un avoir sans magasin', async () => {
     const brouillon = await newAvoir(2000, { statut: 'brouillon' });
-    const res = await rembourser(brouillon.id, { methode_paiement: 'virement' });
+    const res = await rembourser(brouillon, { methode_paiement: 'virement' });
     expect(res.status).toBe(409);
     expect(res.body.code).toBe('AVOIR_NON_VALIDE');
 
     const sansMagasin = await newAvoir(2000, { locationId: null });
-    const especes = await rembourser(sansMagasin.id, { methode_paiement: 'espece' });
+    const especes = await rembourser(sansMagasin, { methode_paiement: 'espece' });
     expect(especes.status).toBe(422);
     expect(especes.body.code).toBe('CAISSE_INTROUVABLE');
 
-    const inconnu = await rembourser(999999999, { methode_paiement: 'virement' });
+    const inconnu = await rembourser({ id: 999999999, total: 0 }, { methode_paiement: 'virement' });
     expect(inconnu.status).toBe(404);
   });
 
   it('un avoir utilisé ne repasse plus « validé » par le changement de statut', async () => {
     const avoir = await newAvoir(1500);
-    expect((await rembourser(avoir.id, { methode_paiement: 'virement' })).status).toBe(201);
+    expect((await rembourser(avoir, { methode_paiement: 'virement' })).status).toBe(201);
     const res = await request(app).patch(`/api/avoirs/${avoir.id}/statut`).set(as('manager')).send({ statut: 'valide' });
     expect(res.status).toBe(409);
     expect(await avoirStatut(avoir.id)).toBe('utilise');

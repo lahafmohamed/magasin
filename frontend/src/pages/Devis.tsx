@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Download, FilePlus, Pencil, Plus, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -8,11 +9,14 @@ import { DocumentCode } from '@/components/ui/document-code';
 import { DataCard, DataCardRow } from '@/components/ui/responsive-table';
 import { type StatTile } from '@/components/ui/stats-bar';
 import { useConfirm } from '@/components/ui/confirm-dialog';
-import { devisService } from '@/services/api';
+import { devisService, type PrixChangeDevis } from '@/services/api';
+import { ProlongerDevisDialog } from '@/components/ProlongerDevisDialog';
 import { useAuth } from '@/lib/AuthContext';
+import { useRouteAccess } from '@/hooks/useRouteAccess';
 import { cn } from '@/lib/utils';
 import { downloadCsv } from '@/utils/csv';
-import { getErrorMessage } from '@/utils/errors';
+import { getErrorCode, getErrorMessage } from '@/utils/errors';
+import { annoncerConfirmation, prixChangesDeLErreur } from '@/utils/devisConfirmation';
 import { formatCurrency, formatDate, formatDateNumeric, formatNumber, toNumber } from '@/utils/format';
 import {
   DocumentListPage,
@@ -30,6 +34,8 @@ interface Devis {
   date_devis: string;
   date_validite: string | null;
   statut: string;
+  /** Lot 01-A : validité dépassée d'un brouillon ou d'un envoyé (calculé par l'API). */
+  expire?: boolean;
   total: number | string;
   notes: string | null;
 }
@@ -38,11 +44,6 @@ interface DevisStats {
   total: { count: number; montant: number };
   en_cours: { count: number };
   mois: { count: number; montant: number };
-}
-
-interface DevisDetailLinks {
-  bl_id?: number | null;
-  bl_numero?: string | null;
 }
 
 const STATUS_CHIPS = [{ value: 'all', label: 'Tous' }, ...getStatusOptions('devis')];
@@ -54,6 +55,8 @@ const isEditable = (statut: string) => statut === 'brouillon' || statut === 'env
 const isDeletable = (statut: string) => ['brouillon', 'envoye', 'refuse', 'annule'].includes(statut);
 
 const clientOf = (d: Devis) => `${d.client_nom || ''} ${d.client_prenom || ''}`.trim();
+/** Lot 01-A : « Expiré » se calcule, il n'est jamais enregistré. */
+const statutAffiche = (d: Devis) => (d.expire ? 'expire' : d.statut);
 
 const csvRow = (d: Devis) => [
   d.numero_devis,
@@ -61,15 +64,18 @@ const csvRow = (d: Devis) => [
   formatDateNumeric(d.date_devis),
   d.date_validite ? formatDateNumeric(d.date_validite) : '',
   toNumber(d.total) ?? 0,
-  getStatusLabel('devis', d.statut),
+  getStatusLabel('devis', statutAffiche(d)),
 ];
 
 export default function Devis() {
   const navigate = useNavigate();
   const confirm = useConfirm();
   const { user } = useAuth();
+  const canOpen = useRouteAccess();
   // `DELETE /devis/:id` est réservé à l'administrateur : le bouton n'apparaît pas ailleurs.
   const isAdmin = user?.role === 'admin';
+  // Lot 01-A : « Confirmer » sur un devis expiré ouvre « Prolonger ».
+  const [prolongation, setProlongation] = useState<{ devis: Devis; prixChanges?: PrixChangeDevis[] } | null>(null);
 
   const list = useDocumentList<Devis, DevisStats>({
     defaultSortKey: 'date_devis',
@@ -79,34 +85,34 @@ export default function Devis() {
     loadErrorMessage: 'Impossible de charger les devis.',
   });
 
+  const livrerVers = (devisId: number) =>
+    canOpen('/bons-livraison/nouveau') ? () => navigate(`/bons-livraison/nouveau?devis=${devisId}`) : undefined;
+
   const handleConfirm = async (devis: Devis) => {
+    if (devis.expire) {
+      setProlongation({ devis });
+      return;
+    }
     const ok = await confirm({
       title: `Confirmer le devis ${devis.numero_devis} ?`,
-      description: `Un bon de livraison sera créé pour ${clientOf(devis) || 'le client'} et le devis ne pourra plus être modifié.`,
+      description: `Le devis ne pourra plus être modifié. Vous livrerez ${clientOf(devis) || 'le client'} ensuite par « Livrer », en une ou plusieurs fois.`,
       confirmLabel: 'Confirmer le devis',
     });
     if (!ok) return;
     try {
-      await devisService.updateStatut(devis.id, 'accepte');
+      const resultat = await devisService.updateStatut(devis.id, 'accepte');
       list.reload();
-      // Le bon de livraison créé : proposé tout de suite (U-25).
-      let links: DevisDetailLinks | null = null;
-      try {
-        links = (await devisService.getById(devis.id)) as DevisDetailLinks;
-      } catch {
-        links = null;
-      }
-      const blId = links?.bl_id;
-      toast.success(
-        links?.bl_numero
-          ? `Devis ${devis.numero_devis} confirmé : bon de livraison ${links.bl_numero} créé`
-          : `Devis ${devis.numero_devis} confirmé : bon de livraison créé`,
-        blId
-          ? { action: { label: 'Ouvrir le bon de livraison', onClick: () => navigate(`/bons-livraison/${blId}`) } }
-          : undefined
-      );
+      // Lot 02-A : la confirmation ne crée plus de bon ; « Livrer » est proposé tout de suite
+      // (lot 01-A : sauf si un bon serait refusé pour le crédit — le message le dit).
+      annoncerConfirmation(devis.numero_devis, resultat, livrerVers(devis.id));
     } catch (error) {
-      toast.error(getErrorMessage(error, 'Impossible de confirmer le devis. Réessayez.'));
+      if (getErrorCode(error) === 'DEVIS_EXPIRE') {
+        // Expiré depuis le chargement de la liste (minuit passé).
+        setProlongation({ devis, prixChanges: prixChangesDeLErreur(error) });
+        list.reload();
+      } else {
+        toast.error(getErrorMessage(error, 'Impossible de confirmer le devis. Réessayez.'));
+      }
     }
   };
 
@@ -153,9 +159,16 @@ export default function Devis() {
     if (!ok) return;
     const results = await Promise.allSettled(deletable.map((d) => devisService.delete(d.id)));
     const done = results.filter((r) => r.status === 'fulfilled').length;
-    const failed = deletable.length - done;
+    const refus = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (done) toast.success(`${done} devis supprimé${done > 1 ? 's' : ''}`);
-    if (failed) toast.error(`${failed} devis n’${failed > 1 ? 'ont' : 'a'} pas pu être supprimé${failed > 1 ? 's' : ''}.`);
+    // Lot 01-A : un devis livré ou facturé ne se supprime pas — le serveur dit pourquoi.
+    if (refus.length === 1) {
+      toast.error(getErrorMessage(refus[0].reason, 'Un devis n’a pas pu être supprimé.'));
+    } else if (refus.length > 1) {
+      toast.error(`${refus.length} devis n’ont pas pu être supprimés.`, {
+        description: getErrorMessage(refus[0].reason, 'Réessayez.'),
+      });
+    }
     list.reload();
   };
 
@@ -250,7 +263,7 @@ export default function Devis() {
     {
       header: 'Statut',
       card: 'badge',
-      render: (d) => <StatusBadge type="devis" statut={d.statut} />,
+      render: (d) => <StatusBadge type="devis" statut={statutAffiche(d)} />,
     },
     {
       header: 'Total',
@@ -273,7 +286,7 @@ export default function Devis() {
       key={d.id}
       href={`/devis/${d.id}`}
       title={<DocumentCode className="font-normal">{d.numero_devis}</DocumentCode>}
-      badge={<StatusBadge type="devis" statut={d.statut} />}
+      badge={<StatusBadge type="devis" statut={statutAffiche(d)} />}
       actions={rowActions(d, 'card')}
     >
       <DataCardRow label="Client" value={clientOf(d) || '—'} />
@@ -286,62 +299,81 @@ export default function Devis() {
   const createLinkClass = cn(buttonVariants({ size: 'touch' }), 'gap-2');
 
   return (
-    <DocumentListPage
-      list={list}
-      title="Devis"
-      subtitle="Propositions de prix à vos clients ; une fois confirmé, un devis devient un bon de livraison"
-      createButton={
-        <Link to="/devis/nouveau" className={createLinkClass}>
-          <Plus className="h-4 w-4" aria-hidden="true" /> Nouveau devis
-        </Link>
-      }
-      statTiles={statTiles}
-      searchPlaceholder="Numéro ou client"
-      searchLabel="Rechercher un devis par numéro ou client"
-      statusChips={STATUS_CHIPS}
-      shortcuts={{ newRoute: '/devis/nouveau', newDescription: 'Nouveau devis' }}
-      csv={{
-        filenamePrefix: 'devis',
-        headers: CSV_HEADERS,
-        row: csvRow,
-        fetchAll: async (search, statut) => (await devisService.exportAll(search, statut)) || [],
-      }}
-      bulkActions={
-        <>
-          <Button variant="outline" size="sm" onClick={exportSelection} className="gap-1.5">
-            <Download className="h-4 w-4" aria-hidden="true" /> Exporter la sélection
-          </Button>
-          {isAdmin && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void handleBulkDelete()}
-              className="gap-1.5 text-muted-foreground hover:bg-danger-50 hover:text-danger-700"
-            >
-              <Trash2 className="h-4 w-4" aria-hidden="true" /> Supprimer la sélection
-            </Button>
-          )}
-        </>
-      }
-      columns={columns}
-      detailPath={(d) => `/devis/${d.id}`}
-      // Seule action groupée réelle : la suppression, réservée à l'administrateur.
-      selectable={isAdmin}
-      rowAriaLabel={(d) => `Sélectionner le devis ${d.numero_devis}`}
-      itemNoun={{ one: 'devis', many: 'devis' }}
-      emptyState={{
-        icon: FilePlus,
-        title: 'Aucun devis pour le moment',
-        description: 'Préparez un devis pour un client ; une fois confirmé, il devient un bon de livraison',
-        filteredTitle: 'Aucun devis ne correspond à ces filtres',
-        filteredDescription: 'Vérifiez le numéro ou le nom du client, ou changez de statut',
-        createAction: (
+    <>
+      <DocumentListPage
+        list={list}
+        title="Devis"
+        subtitle="Propositions de prix à vos clients ; une fois confirmé, un devis se livre en un ou plusieurs bons"
+        createButton={
           <Link to="/devis/nouveau" className={createLinkClass}>
-            <Plus className="h-4 w-4" aria-hidden="true" /> Créer un devis
+            <Plus className="h-4 w-4" aria-hidden="true" /> Nouveau devis
           </Link>
-        ),
-      }}
-      renderCard={renderCard}
-    />
+        }
+        statTiles={statTiles}
+        searchPlaceholder="Numéro ou client"
+        searchLabel="Rechercher un devis par numéro ou client"
+        statusChips={STATUS_CHIPS}
+        shortcuts={{ newRoute: '/devis/nouveau', newDescription: 'Nouveau devis' }}
+        csv={{
+          filenamePrefix: 'devis',
+          headers: CSV_HEADERS,
+          row: csvRow,
+          fetchAll: async (search, statut) => (await devisService.exportAll(search, statut)) || [],
+        }}
+        bulkActions={
+          <>
+            <Button variant="outline" size="sm" onClick={exportSelection} className="gap-1.5">
+              <Download className="h-4 w-4" aria-hidden="true" /> Exporter la sélection
+            </Button>
+            {isAdmin && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void handleBulkDelete()}
+                className="gap-1.5 text-muted-foreground hover:bg-danger-50 hover:text-danger-700"
+              >
+                <Trash2 className="h-4 w-4" aria-hidden="true" /> Supprimer la sélection
+              </Button>
+            )}
+          </>
+        }
+        columns={columns}
+        detailPath={(d) => `/devis/${d.id}`}
+        // Seule action groupée réelle : la suppression, réservée à l'administrateur.
+        selectable={isAdmin}
+        rowAriaLabel={(d) => `Sélectionner le devis ${d.numero_devis}`}
+        itemNoun={{ one: 'devis', many: 'devis' }}
+        emptyState={{
+          icon: FilePlus,
+          title: 'Aucun devis pour le moment',
+          description: 'Préparez un devis pour un client ; une fois confirmé, il se livre en un ou plusieurs bons',
+          filteredTitle: 'Aucun devis ne correspond à ces filtres',
+          filteredDescription: 'Vérifiez le numéro ou le nom du client, ou changez de statut',
+          createAction: (
+            <Link to="/devis/nouveau" className={createLinkClass}>
+              <Plus className="h-4 w-4" aria-hidden="true" /> Créer un devis
+            </Link>
+          ),
+        }}
+        renderCard={renderCard}
+      />
+      {prolongation && (
+        <ProlongerDevisDialog
+          devis={{
+            id: prolongation.devis.id,
+            numero: prolongation.devis.numero_devis,
+            date_validite: prolongation.devis.date_validite,
+          }}
+          prixChanges={prolongation.prixChanges}
+          onClose={() => setProlongation(null)}
+          onDone={(resultat) => {
+            const { devis } = prolongation;
+            setProlongation(null);
+            list.reload();
+            annoncerConfirmation(devis.numero_devis, resultat, livrerVers(devis.id));
+          }}
+        />
+      )}
+    </>
   );
 }

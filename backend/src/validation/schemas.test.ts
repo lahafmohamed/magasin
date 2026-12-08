@@ -175,14 +175,26 @@ describe('Zod Validation Schemas', () => {
       expect(result.success).toBe(true);
     });
 
-    it('should reject empty reference', () => {
+    it('accepts an empty reference (lot 10-E: the API assigns P-00001…)', () => {
       const result = createProduitSchema.safeParse({
         reference: '',
         nom: 'Test Product',
         prix_achat: 1000,
         prix_vente: 2000,
       });
+      expect(result.success).toBe(true);
+    });
+
+    it('accepts a null category and trims the name (lot 10-E)', () => {
+      const result = createProduitSchema.safeParse({ nom: '  Riz  ', categorie: null, prix_achat: 1, prix_vente: 2 });
+      expect(result.success).toBe(true);
+      if (result.success) expect(result.data.nom).toBe('Riz');
+    });
+
+    it('rejects a price beyond the NUMERIC(15,2) cap with a French message (lot 10-E)', () => {
+      const result = createProduitSchema.safeParse({ nom: 'Cher', prix_achat: 1, prix_vente: 1e14 });
       expect(result.success).toBe(false);
+      if (!result.success) expect(result.error.issues[0].message).toContain('999 999 999 999 FCFA');
     });
 
     it('should reject empty name', () => {
@@ -300,65 +312,76 @@ describe('Zod Validation Schemas', () => {
 
   describe('adjustStockSchema', () => {
     it('should accept positive adjustment', () => {
-      const result = adjustStockSchema.safeParse({ quantite: 10 });
+      const result = adjustStockSchema.safeParse({ quantite: 10, motif_code: 'trouve' });
       expect(result.success).toBe(true);
     });
 
     it('should accept negative adjustment', () => {
-      const result = adjustStockSchema.safeParse({ quantite: -5 });
+      const result = adjustStockSchema.safeParse({ quantite: -5, motif_code: 'casse' });
       expect(result.success).toBe(true);
     });
 
     it('should reject zero adjustment', () => {
-      const result = adjustStockSchema.safeParse({ quantite: 0 });
+      const result = adjustStockSchema.safeParse({ quantite: 0, motif_code: 'erreur' });
       expect(result.success).toBe(false);
     });
 
     it('should coerce string numbers', () => {
-      const result = adjustStockSchema.safeParse({ quantite: '10' });
+      const result = adjustStockSchema.safeParse({ quantite: '10', motif_code: 'erreur' });
       expect(result.success).toBe(true);
     });
 
     it('should accept location-aware adjustment', () => {
-      const result = adjustStockSchema.safeParse({ quantite: 10, location_id: 2 });
+      const result = adjustStockSchema.safeParse({ quantite: 10, location_id: 2, motif_code: 'erreur' });
       expect(result.success).toBe(true);
+    });
+
+    it('lot 12-D : refuse un ajustement sans motif, ou au motif de sens contraire', () => {
+      expect(adjustStockSchema.safeParse({ quantite: 10 }).success).toBe(false);
+      expect(adjustStockSchema.safeParse({ quantite: 10, motif_code: 'casse' }).success).toBe(false);
+      expect(adjustStockSchema.safeParse({ quantite: -1, motif_code: 'trouve' }).success).toBe(false);
+      expect(adjustStockSchema.safeParse({ quantite: -1, motif_code: 'inventaire' }).success).toBe(false);
     });
   });
 
   describe('stockMovementSchema', () => {
     it('should validate valid movement', () => {
       const result = stockMovementSchema.safeParse({
-        type_mouvement: 'vente',
+        type_mouvement: 'perte',
         quantite: -5,
-        raison: 'Sale to customer',
-        reference_liee: 'FAC-2024-00001',
+        motif_code: 'perime',
+        raison: 'Date dépassée',
       });
       expect(result.success).toBe(true);
     });
 
-    it('should accept all movement types', () => {
-      const types = ['vente', 'ajustement', 'retour', 'commande', 'perte', 'autre'];
-      types.forEach((type) => {
-        const result = stockMovementSchema.safeParse({
-          type_mouvement: type,
-          quantite: 10,
-        });
-        expect(result.success).toBe(true);
-      });
+    it('lot 12-D : seuls « ajustement » et « perte » se saisissent', () => {
+      expect(stockMovementSchema.safeParse({ type_mouvement: 'ajustement', quantite: 10, motif_code: 'trouve' }).success).toBe(true);
+      expect(stockMovementSchema.safeParse({ type_mouvement: 'perte', quantite: -10, motif_code: 'don' }).success).toBe(true);
+      for (const type of ['vente', 'retour', 'commande', 'autre', 'transfert', 'reevaluation']) {
+        expect(stockMovementSchema.safeParse({ type_mouvement: type, quantite: -1, motif_code: 'erreur' }).success, type).toBe(false);
+      }
+    });
+
+    it('lot 12-D : une perte retire, avec un motif de sortie', () => {
+      expect(stockMovementSchema.safeParse({ type_mouvement: 'perte', quantite: 2, motif_code: 'vol' }).success).toBe(false);
+      expect(stockMovementSchema.safeParse({ type_mouvement: 'perte', quantite: -2, motif_code: 'erreur' }).success).toBe(false);
     });
 
     it('should reject invalid movement type', () => {
       const result = stockMovementSchema.safeParse({
         type_mouvement: 'invalid_type',
         quantite: 10,
+        motif_code: 'erreur',
       });
       expect(result.success).toBe(false);
     });
 
     it('should reject zero quantity', () => {
       const result = stockMovementSchema.safeParse({
-        type_mouvement: 'vente',
+        type_mouvement: 'ajustement',
         quantite: 0,
+        motif_code: 'erreur',
       });
       expect(result.success).toBe(false);
     });

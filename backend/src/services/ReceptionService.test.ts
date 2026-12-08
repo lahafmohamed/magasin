@@ -75,11 +75,14 @@ describe('ReceptionService (intégration)', () => {
     return id;
   }
 
-  /** Purchase order covering the given quantities, so the 3-way match lets the receipt through. */
+  /**
+   * Purchase order covering the given quantities, so the 3-way match lets the
+   * receipt through. Lot 16-B : envoyée (un brouillon ne se réceptionne pas).
+   */
   async function newCommande(lignes: { produit_id: number; quantite: number; prix_unitaire: number }[]): Promise<number> {
     const { rows: [cmd] } = await pool.query(
-      `INSERT INTO commandes_fournisseur (numero_commande, tiers_id, sous_total)
-       VALUES ($1, $2, $3) RETURNING id`,
+      `INSERT INTO commandes_fournisseur (numero_commande, tiers_id, sous_total, statut)
+       VALUES ($1, $2, $3, 'envoyee') RETURNING id`,
       [`CMD-TEST-${Date.now()}-${createdCommandeIds.length}`.slice(0, 40), tiersId,
         lignes.reduce((s, l) => s + l.quantite * l.prix_unitaire, 0)]
     );
@@ -354,7 +357,6 @@ describe('ReceptionService (intégration)', () => {
   it('une réception partielle laisse la commande à réceptionner ; la dernière la clôt', async () => {
     const produitId = await newProduct();
     const commandeId = await newCommande([{ produit_id: produitId, quantite: 10, prix_unitaire: 500 }]);
-    await pool.query(`UPDATE commandes_fournisseur SET statut = 'validee' WHERE id = $1`, [commandeId]);
 
     const first = await receptionService.create({
       commande_id: commandeId,
@@ -365,7 +367,8 @@ describe('ReceptionService (intégration)', () => {
 
     const statut = async () =>
       (await pool.query('SELECT statut FROM commandes_fournisseur WHERE id = $1', [commandeId])).rows[0].statut;
-    expect(await statut()).toBe('validee');
+    // Lot 16-B : « reçue en partie », toujours à réceptionner.
+    expect(await statut()).toBe('recue_partiel');
     expect((await receptionService.getPendingOrders()).map((c: any) => c.id)).toContain(commandeId);
 
     const second = await receptionService.create({
@@ -374,6 +377,7 @@ describe('ReceptionService (intégration)', () => {
       lignes: [{ produit_id: produitId, quantite_commandee: 10, quantite_recue: 4, cout_unitaire: 500 }],
     });
     createdReceptionIds.push(second.id);
-    expect(await statut()).toBe('livree');
+    expect(await statut()).toBe('recue');
+    expect((await receptionService.getPendingOrders()).map((c: any) => c.id)).not.toContain(commandeId);
   });
 });

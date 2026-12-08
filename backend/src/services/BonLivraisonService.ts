@@ -1,13 +1,16 @@
 import pool from '../db/connection';
-import { logAudit } from '../middleware/audit';
+import { AuditService } from './AuditService';
 import { logger } from '../utils/logger';
 import { businessError } from '../utils/errors';
-import { assertPositiveSalePrices, calculateTotals } from './PricingService';
+import { assertPositiveSalePrices } from './PricingService';
 import { generateDocumentNumber } from './NumberingService';
 import { ClientAllocationService } from './ClientAllocationService';
 import { convertBlToFactureInTx } from './DocumentConversion';
 import { creditService } from './CreditService';
 import { listSalesDocuments, salesDocumentStats, SalesDocumentConfig } from './SalesDocumentQuery';
+import { costedStockIn, declarerActeur } from './StockCostingService';
+import { exigerBoutiqueDeVente } from './StockMagasinService';
+import { insererLignesDuBon, lignesDuBon, lignesNettesDuDevis, synchroniserStatutDevis, totalDuBon } from './LivraisonDevis';
 
 export interface BonLivraisonLigneInput {
   produit_id?: number;
@@ -15,6 +18,8 @@ export interface BonLivraisonLigneInput {
   quantite_commandee: number;
   quantite_livree?: number;
   prix_unitaire: number;
+  /** Lot 03-A : ligne du devis livrée (à défaut, la première ligne libre du même produit). */
+  devis_ligne_id?: number;
 }
 
 export interface CreateBonLivraisonInput {
@@ -39,6 +44,22 @@ const BL_QUERY_CONFIG: SalesDocumentConfig = {
   extraSelect: 'd.numero_devis',
   extraJoins: 'LEFT JOIN devis d ON bl.devis_id = d.id',
 };
+
+/**
+ * Lot 02-B : changements de statut permis. Le stock ne bouge qu'à deux gestes :
+ * « livré » (sortie) et l'annulation d'un bon livré (retour). Un bon livré ne
+ * revient jamais « à livrer » : livré → valide → livré sortait le stock deux
+ * fois. « Facturé » vient de la conversion seule. `brouillon` est un ancien
+ * statut, traité comme « à livrer ».
+ */
+const TRANSITIONS_BL: Record<string, string[]> = {
+  brouillon: ['valide', 'livre', 'annule'],
+  valide: ['livre', 'annule'],
+  livre: ['annule'],
+};
+
+/** Un bon dont les lignes, le client et l'emplacement se modifient encore. */
+const BL_MODIFIABLE = ['brouillon', 'valide'];
 
 export class BonLivraisonService {
   private normalizeStatutInput(statut: string): string {
@@ -148,7 +169,7 @@ export class BonLivraisonService {
       }
 
       const { rows: devisRows } = await client.query(
-        `SELECT id, tiers_id, statut, location_id
+        `SELECT id, numero_devis, tiers_id, statut, location_id
          FROM devis
          WHERE id = $1
          FOR UPDATE`,
@@ -157,6 +178,16 @@ export class BonLivraisonService {
 
       if (devisRows.length === 0) {
         throw new Error('Devis non trouvé');
+      }
+
+      // Lot 01-A : un devis « Facturé » a tout livré et tout facturé.
+      if (devisRows[0].statut === 'converti') {
+        throw businessError(
+          409,
+          `Le devis ${devisRows[0].numero_devis} est facturé : tout ce qu’il prévoyait a été livré et facturé. ` +
+            'Pour livrer davantage, faites un nouveau devis.',
+          'DEVIS_FACTURE'
+        );
       }
 
       if (devisRows[0].statut !== 'accepte') {
@@ -172,65 +203,44 @@ export class BonLivraisonService {
       // used to keep location_id NULL, so delivery always drew on the
       // principal location, whatever shop the devis was made in.
       const effectiveLocationId: number | null = location_id || devisRows[0].location_id || null;
+      // Lot 13-D1 : un vendeur ne livre que depuis ses boutiques.
+      await exigerBoutiqueDeVente(cree_par ?? req?.user?.id, effectiveLocationId, client);
+
+      // Lot 03-A : chaque ligne vient de sa ligne de devis — prix du devis,
+      // remises reprises, part de la remise sur le total au prorata de ce qui
+      // est livré. Une ligne livrée à 0 vaut 0 ; un bon tout à 0 est refusé.
+      const lignesCalculees = lignesDuBon(lignes, await lignesNettesDuDevis(client, devis_id));
+      assertPositiveSalePrices(lignesCalculees);
+      const total = totalDuBon(lignesCalculees);
+
+      // Le bon avance la marchandise à crédit (la facture suit) : contrôle du
+      // crédit, encours compris les bons non facturés (lot 02-C), sous le
+      // verrou du client contre les documents simultanés.
+      await creditService.assertWithinCreditLimit(client, tiers_id, total, { document: 'ce bon' });
 
       // Generate BL number
       const numeroBL = await generateDocumentNumber('bl', client);
 
-      // Calculate totals
-      const pricingLignes = lignes.map(l => ({
-        quantite: l.quantite_livree ?? l.quantite_commandee,
-        prix_unitaire: l.prix_unitaire,
-      }));
-      const { sousTotal, total } = calculateTotals(pricingLignes);
-
-      // Enforce client credit limit before extending credit (goods ship on the BL,
-      // invoice follows). Locks the tiers row against concurrent credit documents.
-      await creditService.assertWithinCreditLimit(client, tiers_id, total);
-
-      // Insert delivery note
+      // Insert delivery note (la remise sur le total est dans les lignes : sous-total = total)
       const { rows: blResult } = await client.query(
         'INSERT INTO bons_livraison (numero_bl, tiers_id, devis_id, date_bl, sous_total, tva, total, notes, adresse_livraison, date_livraison_prevue, location_id, statut, cree_par) VALUES ($1, $2, $3, CURRENT_DATE, $4, 0, $5, $6, $7, $8, $9, $10, $11) RETURNING id',
-        [numeroBL, tiers_id, devis_id, sousTotal, total, notes || null, adresse_livraison || null, date_livraison_prevue || null, effectiveLocationId, 'valide', cree_par || null]
+        [numeroBL, tiers_id, devis_id, total, total, notes || null, adresse_livraison || null, date_livraison_prevue || null, effectiveLocationId, 'valide', cree_par || null]
       );
 
       const blId = blResult[0].id;
-
-      // Batch insert lines
-      const produitIds: (number | null)[] = [];
-      const descriptions: (string | null)[] = [];
-      const quantitesCommandees: number[] = [];
-      const quantitesLivrees: number[] = [];
-      const prices: number[] = [];
-      const totals: number[] = [];
-
-      for (const ligne of lignes) {
-        produitIds.push(ligne.produit_id || null);
-        descriptions.push(ligne.description || null);
-        quantitesCommandees.push(ligne.quantite_commandee);
-        quantitesLivrees.push(ligne.quantite_livree || ligne.quantite_commandee);
-        prices.push(ligne.prix_unitaire);
-
-        const totalLigne = (ligne.quantite_livree || ligne.quantite_commandee) * ligne.prix_unitaire;
-        totals.push(totalLigne);
-      }
-
-      await client.query(
-        `INSERT INTO document_lignes (document_type, document_id, produit_id, description, quantite, quantite_livree, prix_unitaire, total_ligne)
-         SELECT 'bl', $1, unnest($2::int[]), unnest($3::text[]), unnest($4::int[]), unnest($5::int[]), unnest($6::numeric[]), unnest($7::numeric[])`,
-        [blId, produitIds, descriptions, quantitesCommandees, quantitesLivrees, prices, totals]
-      );
+      await insererLignesDuBon(client, blId, lignesCalculees);
 
       await client.query('COMMIT');
 
       // Audit log
       if (cree_par) {
-        await logAudit({
-          utilisateur_id: cree_par,
+        await AuditService.noter({
+          userId: cree_par,
           action: 'create',
-          table_name: 'bons_livraison',
-          record_id: blId,
+          table: 'bons_livraison',
+          recordId: blId,
           req,
-          new_values: { numero_bl: numeroBL, tiers_id, total },
+          apres: { numero_bl: numeroBL, tiers_id, total },
         });
       }
 
@@ -260,16 +270,34 @@ export class BonLivraisonService {
 
       // Check if BL exists and is editable
       const { rows: existingRows } = await client.query(
-        'SELECT id, statut FROM bons_livraison WHERE id = $1',
+        'SELECT id, statut, location_id, devis_id, tiers_id, total FROM bons_livraison WHERE id = $1 FOR UPDATE',
         [id]
       );
 
       if (existingRows.length === 0) {
         throw businessError(404, 'Bon de livraison introuvable.');
       }
+      // Lot 13-D1 : un vendeur ne modifie que les bons de ses boutiques…
+      await exigerBoutiqueDeVente(req?.user?.id, existingRows[0].location_id, client);
 
       if (['facture', 'annule'].includes(existingRows[0].statut)) {
         throw businessError(409, 'Impossible de modifier un bon de livraison facturé ou annulé.');
+      }
+      // Lot 02-B : un bon livré est figé, ses notes exceptées. Le modifier
+      // (livré 1 au lieu de 5, emplacement dépôt) puis l'annuler rendait le
+      // stock au mauvais endroit et dans la mauvaise quantité.
+      if (!BL_MODIFIABLE.includes(existingRows[0].statut)) {
+        const champs = Object.entries(input)
+          .filter(([cle, valeur]) => valeur !== undefined && cle !== 'notes' && cle !== 'cree_par')
+          .map(([cle]) => cle);
+        if (champs.length > 0) {
+          throw businessError(
+            409,
+            'Ce bon est livré : seules ses notes se modifient encore. Si la livraison est fausse, annulez le bon (la marchandise revient en stock) et refaites-en un.',
+            'BL_LIVRE_FIGE',
+            { champs }
+          );
+        }
       }
 
       const upd_tiers_id = input.tiers_id ?? input.client_id;
@@ -295,6 +323,8 @@ export class BonLivraisonService {
         updates.push(`date_livraison_prevue = $${params.length}`);
       }
       if (location_id !== undefined) {
+        // … et ne le déplace pas hors d'elles (le stock sortira de là).
+        await exigerBoutiqueDeVente(req?.user?.id, location_id, client);
         params.push(location_id);
         updates.push(`location_id = $${params.length}`);
       }
@@ -308,56 +338,54 @@ export class BonLivraisonService {
       }
 
       // Recalculate totals if lines provided
+      let nouveauTotal = Number(existingRows[0].total);
       if (lignes && lignes.length > 0) {
-        // Delete old lines
-        await client.query("DELETE FROM document_lignes WHERE document_type = 'bl' AND document_id = $1", [id]);
-
-        // Recalculate
-        const produitIds: (number | null)[] = [];
-        const descriptions: (string | null)[] = [];
-        const quantitesCommandees: number[] = [];
-        const quantitesLivrees: number[] = [];
-        const prices: number[] = [];
-
-        for (const ligne of lignes) {
-          produitIds.push(ligne.produit_id || null);
-          descriptions.push(ligne.description || null);
-          quantitesCommandees.push(ligne.quantite_commandee);
-          quantitesLivrees.push(ligne.quantite_livree || ligne.quantite_commandee);
-          prices.push(ligne.prix_unitaire);
+        // Lot 03-A : même calcul qu'à la création, devis verrouillé (le « déjà
+        // livré » des autres bons ne bouge pas pendant le calcul), sans compter
+        // ce bon-ci.
+        const devisId = existingRows[0].devis_id;
+        if (!devisId) {
+          throw businessError(409, 'Ce bon de livraison n’a pas de devis : ses lignes ne peuvent pas être recalculées.');
         }
+        await client.query('SELECT id FROM devis WHERE id = $1 FOR UPDATE', [devisId]);
+        const lignesCalculees = lignesDuBon(lignes, await lignesNettesDuDevis(client, devisId, { exclureBlId: id }));
+        assertPositiveSalePrices(lignesCalculees);
+        const total = totalDuBon(lignesCalculees);
+        nouveauTotal = total;
 
-        const pricingLignes = lignes.map(l => ({
-          quantite: l.quantite_livree ?? l.quantite_commandee,
-          prix_unitaire: l.prix_unitaire,
-        }));
-        const { sousTotal, total, totalLignes: totals } = calculateTotals(pricingLignes);
-
-        // Update BL totals
+        await client.query("DELETE FROM document_lignes WHERE document_type = 'bl' AND document_id = $1", [id]);
         await client.query(
-          'UPDATE bons_livraison SET sous_total = $1, tva = 0, total = $2 WHERE id = $3',
-          [sousTotal, total, id]
+          'UPDATE bons_livraison SET sous_total = $1, tva = 0, total = $1 WHERE id = $2',
+          [total, id]
         );
+        await insererLignesDuBon(client, id, lignesCalculees);
+      }
 
-        // Insert new lines
-        await client.query(
-          `INSERT INTO document_lignes (document_type, document_id, produit_id, description, quantite, quantite_livree, prix_unitaire, total_ligne)
-           SELECT 'bl', $1, unnest($2::int[]), unnest($3::text[]), unnest($4::int[]), unnest($5::int[]), unnest($6::numeric[]), unnest($7::numeric[])`,
-          [id, produitIds, descriptions, quantitesCommandees, quantitesLivrees, prices, totals]
-        );
+      // Lot 02-C : un bon qui grossit, ou qui passe à un autre client, avance
+      // plus de crédit : contrôlé comme à la création, sans compter ce bon-ci
+      // dans l'encours. Un bon qui diminue, ou dont seules les notes changent,
+      // ne l'est jamais (même client bloqué : il réduit ce qui est dû).
+      const ancienTiers = Number(existingRows[0].tiers_id);
+      const nouveauTiers = upd_tiers_id !== undefined ? Number(upd_tiers_id) : ancienTiers;
+      if (nouveauTiers !== ancienTiers || nouveauTotal > Number(existingRows[0].total)) {
+        await creditService.assertWithinCreditLimit(client, nouveauTiers, nouveauTotal, {
+          exclureBlId: id,
+          document: 'ce bon',
+        });
       }
 
       await client.query('COMMIT');
 
-      // Audit log
-      if (cree_par) {
-        await logAudit({
-          utilisateur_id: cree_par,
+      // Audit log (l'auteur est l'appelant : le schéma ne transmet pas `cree_par`).
+      const auteur = cree_par ?? req?.user?.id;
+      if (auteur) {
+        await AuditService.noter({
+          userId: auteur,
           action: 'update',
-          table_name: 'bons_livraison',
-          record_id: id,
+          table: 'bons_livraison',
+          recordId: id,
           req,
-          new_values: input,
+          apres: input,
         });
       }
 
@@ -393,9 +421,10 @@ export class BonLivraisonService {
 
     try {
       await client.query('BEGIN');
+      await declarerActeur(client, req?.user?.id);
 
       const { rows: blRows } = await client.query(
-        'SELECT id, devis_id, statut, location_id, numero_bl FROM bons_livraison WHERE id = $1 FOR UPDATE',
+        'SELECT id, devis_id, statut, location_id, numero_bl, tiers_id, total FROM bons_livraison WHERE id = $1 FOR UPDATE',
         [id]
       );
 
@@ -405,9 +434,29 @@ export class BonLivraisonService {
 
       const bl = blRows[0];
       const oldStatut = bl.statut;
+      // Lot 13-D1 : livrer ou annuler un bon se fait dans sa boutique.
+      await exigerBoutiqueDeVente(req?.user?.id, bl.location_id, client);
 
       if (oldStatut === 'facture' || oldStatut === 'annule') {
         throw businessError(409, 'Impossible de modifier le statut d’un bon de livraison facturé ou annulé.');
+      }
+
+      // Lot 02-B : redemander le statut actuel ne fait rien (un double clic sur
+      // « Marquer comme livré » ne sort pas le stock deux fois).
+      if (normalizedStatut === oldStatut) {
+        await client.query('COMMIT');
+        return;
+      }
+
+      if (!(TRANSITIONS_BL[oldStatut] ?? []).includes(normalizedStatut)) {
+        throw businessError(
+          409,
+          oldStatut === 'livre'
+            ? 'Un bon livré ne revient pas « à livrer » : sa marchandise est sortie du stock. Si elle est revenue, annulez le bon.'
+            : 'Ce changement de statut n’est pas permis pour ce bon de livraison.',
+          'TRANSITION_BL_INTERDITE',
+          { de: oldStatut, vers: normalizedStatut }
+        );
       }
 
       if (bl.devis_id) {
@@ -425,6 +474,18 @@ export class BonLivraisonService {
         }
       }
 
+      // Lot 02-C : livrer, c'est remettre la marchandise à crédit. Le bon est
+      // dans l'encours depuis sa création ; il est recontrôlé ici, sans lui
+      // dans l'encours, avant toute sortie de stock : le plafond a pu baisser,
+      // le crédit être bloqué ou retiré depuis, ou le bon dater d'avant ce lot
+      // (les bons ne comptaient pas). L'annulation n'est jamais contrôlée.
+      if (normalizedStatut === 'livre') {
+        await creditService.assertWithinCreditLimit(client, Number(bl.tiers_id), Number(bl.total), {
+          exclureBlId: Number(bl.id),
+          document: 'ce bon',
+        });
+      }
+
       // Resolve location ID
       let effectiveLocationId = bl.location_id;
       if (!effectiveLocationId) {
@@ -437,39 +498,31 @@ export class BonLivraisonService {
       // 1. Stock deduction when status changes to 'livre' (only if it wasn't already 'livre')
       if (normalizedStatut === 'livre' && oldStatut !== 'livre') {
         const { rows: lignesRows } = await client.query(
-          `SELECT produit_id, quantite_livree, quantite as quantite_commandee 
+          `SELECT id, produit_id, quantite_livree, quantite as quantite_commandee 
            FROM document_lignes 
-           WHERE document_type = 'bl' AND document_id = $1`,
+           WHERE document_type = 'bl' AND document_id = $1
+           ORDER BY id`,
           [id]
         );
 
         for (const ligne of lignesRows) {
           if (!ligne.produit_id) continue;
 
-          const qtyToDeduct = Number(ligne.quantite_livree || ligne.quantite_commandee || 0);
+          // Lot 03-A : une ligne livrée à 0 ne sort rien (`||` la livrait en entier).
+          const qtyToDeduct = Number(ligne.quantite_livree ?? ligne.quantite_commandee ?? 0);
           if (qtyToDeduct <= 0) continue;
 
           // Check stock
           const { rows: splRows } = await client.query(
-            `SELECT COALESCE(quantite, 0) as quantite 
+            `SELECT COALESCE(quantite, 0) as quantite, COALESCE(cmp, 0) as cmp
              FROM stock_par_location 
              WHERE produit_id = $1 AND location_id = $2 
              FOR UPDATE`,
             [ligne.produit_id, effectiveLocationId]
           );
 
-          let currentStock = splRows.length > 0 ? parseInt(splRows[0].quantite, 10) : 0;
-          let useLegacyStock = splRows.length === 0;
-
-          if (splRows.length === 0) {
-            const { rows: legacyRows } = await client.query(
-              'SELECT stock FROM produits WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
-              [ligne.produit_id]
-            );
-            if (legacyRows.length > 0) {
-              currentStock = parseInt(legacyRows[0].stock, 10);
-            }
-          }
+          // Lot 10-A : pas de ligne à cet emplacement = 0 en stock (plus de repli sur produits.stock).
+          const currentStock = splRows.length > 0 ? parseInt(splRows[0].quantite, 10) : 0;
 
           if (currentStock < qtyToDeduct) {
             const { rows: nomRows } = await client.query('SELECT nom FROM produits WHERE id = $1', [ligne.produit_id]);
@@ -477,18 +530,30 @@ export class BonLivraisonService {
             throw businessError(409, `Stock insuffisant pour « ${nom} » : ${currentStock} disponible(s), ${qtyToDeduct} à livrer.`);
           }
 
-          // Deduct
-          if (useLegacyStock) {
-            await client.query(
-              'UPDATE produits SET stock = stock - $1 WHERE id = $2',
-              [qtyToDeduct, ligne.produit_id]
+          // Lot 15-B : le bon garde le coût du jour de sa livraison — le coût
+          // moyen du site qui livre, lu sous verrou avant la sortie (même source
+          // que la vente directe, lot 10-B, et que la valeur du mouvement, lot
+          // 15-C) ; à défaut de coût à ce site, le prix d'achat de la fiche. La
+          // facture du bon le recopie : une réception arrivée entre la livraison
+          // et la facture ne change plus la marge.
+          let coutLivraison = Number(splRows[0]?.cmp ?? 0);
+          if (!(coutLivraison > 0)) {
+            const { rows: ficheRows } = await client.query(
+              'SELECT COALESCE(prix_achat, 0) AS prix_achat FROM produits WHERE id = $1',
+              [ligne.produit_id]
             );
-          } else {
-            await client.query(
-              'UPDATE stock_par_location SET quantite = quantite - $1 WHERE produit_id = $2 AND location_id = $3',
-              [qtyToDeduct, ligne.produit_id, effectiveLocationId]
-            );
+            coutLivraison = Number(ficheRows[0]?.prix_achat ?? 0);
           }
+          await client.query('UPDATE document_lignes SET prix_achat_unitaire = $1 WHERE id = $2', [
+            coutLivraison,
+            ligne.id,
+          ]);
+
+          // Deduct
+          await client.query(
+            'UPDATE stock_par_location SET quantite = quantite - $1 WHERE produit_id = $2 AND location_id = $3',
+            [qtyToDeduct, ligne.produit_id, effectiveLocationId]
+          );
 
           // Log stock movement
           await client.query(
@@ -520,7 +585,7 @@ export class BonLivraisonService {
         for (const ligne of lignesRows) {
           if (!ligne.produit_id) continue;
 
-          const qtyToRestore = Number(ligne.quantite_livree || ligne.quantite_commandee || 0);
+          const qtyToRestore = Number(ligne.quantite_livree ?? ligne.quantite_commandee ?? 0);
           if (qtyToRestore <= 0) continue;
 
           const { rows: splRows } = await client.query(
@@ -531,30 +596,16 @@ export class BonLivraisonService {
             [ligne.produit_id, effectiveLocationId]
           );
 
-          let currentStock = splRows.length > 0 ? parseInt(splRows[0].quantite, 10) : 0;
-          let useLegacyStock = splRows.length === 0;
+          // Lot 10-A : pas de ligne à cet emplacement = 0 en stock (plus de repli sur produits.stock).
+          const currentStock = splRows.length > 0 ? parseInt(splRows[0].quantite, 10) : 0;
 
-          if (splRows.length === 0) {
-            const { rows: legacyRows } = await client.query(
-              'SELECT stock FROM produits WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
-              [ligne.produit_id]
-            );
-            if (legacyRows.length > 0) {
-              currentStock = parseInt(legacyRows[0].stock, 10);
-            }
-          }
-
-          if (useLegacyStock) {
-            await client.query(
-              'UPDATE produits SET stock = stock + $1 WHERE id = $2',
-              [qtyToRestore, ligne.produit_id]
-            );
-          } else {
-            await client.query(
-              'UPDATE stock_par_location SET quantite = quantite + $1 WHERE produit_id = $2 AND location_id = $3',
-              [qtyToRestore, ligne.produit_id, effectiveLocationId]
-            );
-          }
+          // Remise en stock au coût moyen de l'emplacement (ligne créée au besoin).
+          await costedStockIn(client, {
+            produitId: ligne.produit_id,
+            locationId: effectiveLocationId,
+            quantite: qtyToRestore,
+            unitCost: null,
+          });
 
           await client.query(
             `INSERT INTO mouvements_stock 
@@ -583,13 +634,13 @@ export class BonLivraisonService {
       // Audit log (outside transaction)
       if (req?.user?.id) {
         try {
-          await logAudit({
-            utilisateur_id: req.user.id,
+          await AuditService.noter({
+            userId: req.user.id,
             action: 'update',
-            table_name: 'bons_livraison',
-            record_id: id,
+            table: 'bons_livraison',
+            recordId: id,
             req,
-            new_values: { statut: normalizedStatut },
+            apres: { statut: normalizedStatut },
           });
         } catch (auditErr) {
           logger.error({ err: auditErr }, 'Failed to log audit for updateStatut');
@@ -615,18 +666,30 @@ export class BonLivraisonService {
       await client.query('BEGIN');
 
       const { rows: blRows } = await client.query(
-        `SELECT id, statut, devis_id, facture_id
+        `SELECT id, numero_bl, statut, devis_id, facture_id, location_id
          FROM bons_livraison
-         WHERE id = $1
+         WHERE id = $1 AND deleted_at IS NULL
          FOR UPDATE`,
         [id]
       );
 
       if (blRows.length === 0) {
-        throw new Error('Bon de livraison non trouvé');
+        throw businessError(404, 'Bon de livraison introuvable.');
       }
 
       const bl = blRows[0];
+      // Lot 13-D1 : facturer un bon se fait dans sa boutique.
+      await exigerBoutiqueDeVente(userId, bl.location_id, client);
+
+      // Lot 03-A : un bon annulé (par exemple avec sa facture) ne se facture
+      // plus. Avant, il renvoyait sa facture annulée comme une facture créée.
+      if (bl.statut === 'annule') {
+        throw businessError(
+          409,
+          `Le bon de livraison ${bl.numero_bl} est annulé : il ne se facture plus.`,
+          'BL_ANNULE'
+        );
+      }
 
       if (bl.facture_id) {
         const { rows: existingFactureRows } = await client.query(
@@ -642,24 +705,45 @@ export class BonLivraisonService {
       }
 
       if (bl.statut !== 'livre') {
-        throw new Error('La facture ne peut être créée que pour un bon de livraison marqué comme livré');
+        throw businessError(409, 'La facture ne peut être créée que pour un bon de livraison marqué comme livré.');
       }
 
       if (!bl.devis_id) {
-        throw new Error('Un bon de livraison doit être lié à un devis pour être facturé');
+        throw businessError(409, 'Un bon de livraison doit être lié à un devis pour être facturé.');
       }
 
       const { rows: devisRows } = await client.query(
-        'SELECT id, statut FROM devis WHERE id = $1 FOR UPDATE',
+        `SELECT d.id, d.statut, d.facture_id, f.numero_facture,
+                EXISTS (SELECT 1 FROM bons_livraison b
+                         WHERE b.facture_id = d.facture_id AND b.deleted_at IS NULL)
+                  OR f.bl_id IS NOT NULL AS facture_liee_a_un_bon
+         FROM devis d
+         LEFT JOIN factures f ON f.id = d.facture_id
+         WHERE d.id = $1
+         FOR UPDATE OF d`,
         [bl.devis_id]
       );
 
       if (devisRows.length === 0) {
-        throw new Error('Devis parent introuvable');
+        throw businessError(404, 'Devis d’origine introuvable.');
       }
 
-      if (devisRows[0].statut !== 'accepte') {
-        throw new Error('On ne peut pas facturer sans devis confirmé');
+      const devis = devisRows[0];
+      // Lot 03-A : un devis « converti » par l'ancienne conversion directe
+      // (POST /devis/:id/convert, supprimée) n'avait facturé que son dernier bon
+      // livré : ses autres bons livrés se facturent désormais. Une facture
+      // d'avant, rattachée à aucun bon, couvrait tout le devis : refus.
+      // Lot 01-A : « Facturé » posé tout seul n'a pas de `facture_id` : il ne
+      // relève pas de ce refus.
+      if (devis.statut === 'converti' && devis.facture_id && !devis.facture_liee_a_un_bon) {
+        throw businessError(
+          409,
+          `Ce devis a été facturé en entier${devis.numero_facture ? ` par ${devis.numero_facture}` : ''} : ce bon de livraison y est compris.`,
+          'DEVIS_DEJA_FACTURE'
+        );
+      }
+      if (!['accepte', 'converti'].includes(devis.statut)) {
+        throw businessError(409, 'On ne peut pas facturer sans devis confirmé.');
       }
 
       const { rows: conversionLines } = await client.query(
@@ -675,6 +759,8 @@ export class BonLivraisonService {
       // hardcodait 'net_30' sans échéance, auteur ni coût d'achat (migration 113).
       const { facture_id: factureId, numero_facture: numeroFacture } =
         await convertBlToFactureInTx(client, id, userId);
+      // Lot 01-A : tout le livré facturé et rien qui attend → devis « Facturé ».
+      await synchroniserStatutDevis(client, Number(bl.devis_id));
 
       // Get the created invoice details to insert into compte_client_lignes
       const { rows: factRows } = await client.query(
@@ -701,13 +787,13 @@ export class BonLivraisonService {
 
       // Audit log
       if (userId) {
-        await logAudit({
-          utilisateur_id: userId,
+        await AuditService.noter({
+          userId: userId,
           action: 'update',
-          table_name: 'bons_livraison',
-          record_id: id,
+          table: 'bons_livraison',
+          recordId: id,
           req,
-          new_values: { facture_id: factureId },
+          apres: { facture_id: factureId },
         });
       }
 
@@ -731,84 +817,25 @@ export class BonLivraisonService {
       await client.query('BEGIN');
 
       const { rows: blRows } = await client.query(
-        'SELECT id, statut, location_id, numero_bl FROM bons_livraison WHERE id = $1 FOR UPDATE',
+        'SELECT id, statut, location_id, numero_bl FROM bons_livraison WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
         [id]
       );
-
-      if (blRows.length > 0) {
-        const bl = blRows[0];
-        // Restore stock if it was delivered
-        if (bl.statut === 'livre') {
-          let effectiveLocationId = bl.location_id;
-          if (!effectiveLocationId) {
-            const { rows: mainLocRows } = await client.query(
-              'SELECT id FROM stock_locations WHERE est_principal = true AND actif = true LIMIT 1'
-            );
-            effectiveLocationId = mainLocRows[0]?.id;
-          }
-
-          const { rows: lignesRows } = await client.query(
-            `SELECT produit_id, quantite_livree, quantite as quantite_commandee 
-             FROM document_lignes 
-             WHERE document_type = 'bl' AND document_id = $1`,
-            [id]
-          );
-
-          for (const ligne of lignesRows) {
-            if (!ligne.produit_id) continue;
-
-            const qtyToRestore = Number(ligne.quantite_livree || ligne.quantite_commandee || 0);
-            if (qtyToRestore <= 0) continue;
-
-            const { rows: splRows } = await client.query(
-              `SELECT COALESCE(quantite, 0) as quantite 
-               FROM stock_par_location 
-               WHERE produit_id = $1 AND location_id = $2 
-               FOR UPDATE`,
-              [ligne.produit_id, effectiveLocationId]
-            );
-
-            let currentStock = splRows.length > 0 ? parseInt(splRows[0].quantite, 10) : 0;
-            let useLegacyStock = splRows.length === 0;
-
-            if (splRows.length === 0) {
-              const { rows: legacyRows } = await client.query(
-                'SELECT stock FROM produits WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
-                [ligne.produit_id]
-              );
-              if (legacyRows.length > 0) {
-                currentStock = parseInt(legacyRows[0].stock, 10);
-              }
-            }
-
-            if (useLegacyStock) {
-              await client.query(
-                'UPDATE produits SET stock = stock + $1 WHERE id = $2',
-                [qtyToRestore, ligne.produit_id]
-              );
-            } else {
-              await client.query(
-                'UPDATE stock_par_location SET quantite = quantite + $1 WHERE produit_id = $2 AND location_id = $3',
-                [qtyToRestore, ligne.produit_id, effectiveLocationId]
-              );
-            }
-
-            await client.query(
-              `INSERT INTO mouvements_stock 
-                 (produit_id, type_mouvement, quantite, stock_avant, stock_apres, raison, reference_liee, location_id) 
-               VALUES ($1, 'vente', $2, $3, $4, $5, $6, $7)`,
-              [
-                ligne.produit_id,
-                qtyToRestore,
-                currentStock,
-                currentStock + qtyToRestore,
-                `Suppression BL — BL ${bl.numero_bl}`,
-                bl.numero_bl,
-                effectiveLocationId
-              ]
-            );
-          }
-        }
+      if (blRows.length === 0) {
+        throw businessError(404, 'Bon de livraison introuvable.');
+      }
+      // Lot 02-B : seul un bon encore « à livrer » se supprime. Un bon livré
+      // s'annule (la marchandise revient en stock par ce geste-là) ; un bon
+      // facturé ou annulé reste dans l'historique (la suppression d'un bon
+      // facturé laissait une facture sans bon).
+      if (!BL_MODIFIABLE.includes(blRows[0].statut)) {
+        throw businessError(
+          409,
+          blRows[0].statut === 'livre'
+            ? 'Un bon livré ne se supprime pas : annulez-le, la marchandise revient en stock.'
+            : 'Un bon facturé ou annulé ne se supprime pas : il reste dans l’historique.',
+          'BL_NON_SUPPRIMABLE',
+          { statut: blRows[0].statut }
+        );
       }
 
       await client.query(
@@ -821,11 +848,11 @@ export class BonLivraisonService {
       // Audit log (outside transaction)
       if (req?.user?.id) {
         try {
-          await logAudit({
-            utilisateur_id: req.user.id,
+          await AuditService.noter({
+            userId: req.user.id,
             action: 'delete',
-            table_name: 'bons_livraison',
-            record_id: id,
+            table: 'bons_livraison',
+            recordId: id,
             req,
           });
         } catch (auditErr) {

@@ -1,7 +1,8 @@
 import axios, { AxiosError, type AxiosResponse } from 'axios';
-import { Produit, FactureComplete, StatsDashboard } from '../types';
+import { Produit, FactureComplete, StatsDashboard, Tiers } from '../types';
 import type { PaymentMethod } from '../utils/paymentMethod';
-import { isCredentialError } from '../utils/errors';
+import { isCredentialError, issueIncertaine } from '../utils/errors';
+import { signalerEchecReseau, signalerReponse } from '../hooks/useNetworkStatus';
 
 export interface PaginationMeta {
   page: number;
@@ -51,7 +52,9 @@ export function normalizeApiResponseBody(body: unknown): unknown {
   return body.data;
 }
 
-type CreateProduitPayload = Omit<Produit, 'id' | 'stock' | 'code_barre'> & {
+type CreateProduitPayload = Omit<Produit, 'id' | 'stock' | 'code_barre' | 'reference'> & {
+  /** Facultative : vide, l'API donne une référence « P-00001 » (lot 10-E). */
+  reference?: string;
   stock?: number;
   location_id?: number;
   initial_stock?: number;
@@ -60,6 +63,21 @@ type CreateProduitPayload = Omit<Produit, 'id' | 'stock' | 'code_barre'> & {
   // (la colonne est UNIQUE, deux '' entreraient en conflit).
   code_barre?: string | null;
 };
+
+/** Lot 10-B : effet d'une correction de coût, avant et après. */
+export interface CorrectionCout {
+  produit_id: number;
+  reference: string;
+  nom: string;
+  apercu: boolean;
+  quantite: number;
+  cout_avant: number;
+  cout_apres: number;
+  valeur_avant: number;
+  valeur_apres: number;
+  ecart: number;
+  sites: Array<{ location_id: number; nom: string; quantite: number; cout_avant: number; valeur_avant: number; valeur_apres: number }>;
+}
 
 type UpdateProduitPayload = Partial<Omit<Produit, 'id'>> & {
   fournisseur_id?: number | null;
@@ -116,11 +134,20 @@ export function failedEnvelopeError(response: AxiosResponse): AxiosError | null 
 api.interceptors.response.use(
   (response) => {
     const failed = failedEnvelopeError(response);
-    if (failed) return Promise.reject(failed);
+    if (failed) {
+      // Lot 29-B : le corps de l'ancien service worker est une coupure.
+      if (!failed.response) signalerEchecReseau();
+      return Promise.reject(failed);
+    }
+    signalerReponse();
     if (response.config?.keepEnvelope) return response;
     return { ...response, data: normalizeApiResponseBody(response.data) };
   },
   (error) => {
+    // Lot 29-B : aucune réponse = réseau coupé (bandeau, boutons d'écriture
+    // grisés) ; toute réponse, même un refus, prouve que le serveur répond.
+    if (issueIncertaine(error)) signalerEchecReseau();
+    else if (error?.response) signalerReponse();
     // On token expiry / auth failure, clear the session and bounce to login —
     // mirrors authService so requests through this instance don't fail silently.
     // A wrong password (`/auth/login`, `/auth/change-password`) is not an
@@ -135,11 +162,42 @@ api.interceptors.response.use(
         window.location.href = '/login';
       }
     }
-    return Promise.reject(error);
+    // Lot 27-B1 : un téléchargement refusé (relevé sans mouvement client, reçu
+    // d'une déduction d'avoir…) porte son message JSON dans un Blob : relu ici,
+    // l'écran dit la raison du serveur au lieu du message de repli.
+    return lireCorpsBlob(error).then(() => Promise.reject(error));
   }
 );
 
+async function lireCorpsBlob(error: { response?: { data?: unknown } } | undefined): Promise<void> {
+  const data = error?.response?.data;
+  if (typeof Blob === 'undefined' || !(data instanceof Blob) || !/json/i.test(data.type)) return;
+  try {
+    const texte =
+      typeof data.text === 'function'
+        ? await data.text()
+        : await new Promise<string>((resolve, reject) => {
+            const lecteur = new FileReader();
+            lecteur.onload = () => resolve(String(lecteur.result));
+            lecteur.onerror = () => reject(lecteur.error);
+            lecteur.readAsText(data);
+          });
+    error!.response!.data = JSON.parse(texte);
+  } catch {
+    /* corps illisible : le message de repli s'affiche */
+  }
+}
+
 // ========== PRODUITS ==========
+/** Ligne de `GET /produits/:id/stock-emplacements` (quantités seulement). */
+export interface StockEmplacement {
+  location_id: number;
+  code: string;
+  nom: string;
+  location_type: string;
+  quantite: number;
+}
+
 export const produitService = {
   getAll: async (
     search?: string,
@@ -185,8 +243,25 @@ export const produitService = {
     return data;
   },
 
-  update: async (id: number, produit: UpdateProduitPayload): Promise<void> => {
-    await api.put(`/produits/${id}`, produit);
+  /**
+   * Lot 10-B : n'envoyer que les champs modifiés ; `version` = `updated_at` lu
+   * à l'ouverture de la fiche (`If-Match`) — 409 si quelqu'un l'a changée depuis.
+   */
+  update: async (id: number, produit: UpdateProduitPayload, options: { version?: string | null } = {}): Promise<void> => {
+    await api.put(
+      `/produits/${id}`,
+      produit,
+      options.version ? { headers: { 'If-Match': `"${options.version}"` } } : undefined
+    );
+  },
+
+  /** Lot 10-B : corriger le coût (gérant, admin). `apercu` rend l'effet sans rien écrire. */
+  corrigerCout: async (
+    id: number,
+    payload: { cout: number; motif?: string; apercu?: boolean }
+  ): Promise<CorrectionCout> => {
+    const { data } = await api.post(`/produits/${id}/corriger-cout`, payload);
+    return data;
   },
 
   delete: async (id: number): Promise<void> => {
@@ -200,28 +275,27 @@ export const produitService = {
   },
 
   /**
-   * Mouvement de stock motivé (`POST /produits/:id/mouvements`, admin, manager,
-   * depot_staff) : `quantite` signée (≠ 0), `raison` gardée dans l'historique.
-   * Sans `location_id`, le serveur prend l'emplacement principal.
+   * Mouvement de stock motivé (`POST /produits/:id/mouvements`, admin et
+   * manager — lot 12-D) : `ajustement` ou `perte`, `quantite` signée (≠ 0),
+   * `motif_code` obligatoire (une perte : casse, vol, périmé, consommation,
+   * don), `raison` en précision. Sans `location_id`, l'emplacement principal.
+   * « Fixer à » (lot 12-A) : `fixer_a` + `stock_lu` à la place de `quantite` —
+   * le serveur calcule l'écart, 409 `STOCK_MODIFIE` si le stock a bougé ;
+   * pendant un inventaire, 409 `INVENTAIRE_EN_COURS` (`inventaire_id`).
    */
   addStockMovement: async (
     id: number,
     payload: {
-      type_mouvement: 'vente' | 'ajustement' | 'retour' | 'commande' | 'perte' | 'autre';
-      quantite: number;
+      type_mouvement: 'ajustement' | 'perte';
+      quantite?: number;
+      fixer_a?: number;
+      stock_lu?: number;
       location_id?: number;
+      motif_code: 'casse' | 'vol' | 'perime' | 'erreur' | 'consommation' | 'don' | 'trouve';
       raison?: string;
     }
   ): Promise<unknown> => {
     const { data } = await api.post(`/produits/${id}/mouvements`, payload);
-    return data;
-  },
-
-  adjustStock: async (id: number, quantite: number, location_id?: number): Promise<{ stock: number }> => {
-    const { data } = await api.patch(`/produits/${id}/stock`, {
-      quantite,
-      ...(location_id ? { location_id } : {}),
-    });
     return data;
   },
 
@@ -233,6 +307,12 @@ export const produitService = {
   getStockByCategory: async (): Promise<any[]> => {
     const { data } = await api.get('/produits/stock-by-category');
     return data;
+  },
+
+  /** Lot 07-C : quantités du produit par emplacement actif (le plus fourni d'abord). */
+  getStockEmplacements: async (id: number): Promise<StockEmplacement[]> => {
+    const { data } = await api.get(`/produits/${id}/stock-emplacements`);
+    return Array.isArray(data) ? data : data?.data ?? [];
   },
 
   getStockHistory: async (id: number, limit = 50): Promise<any[]> => {
@@ -288,10 +368,13 @@ export const tiersService = {
     limit?: number;
     sort?: string;
     order?: string;
+    /** Lot 19-A : les contacts archivés au lieu des contacts actifs. */
+    archives?: boolean;
   } = {}): Promise<any> => {
     const params = new URLSearchParams();
     if (options.search) params.append('search', options.search);
     if (options.role) params.append('role', options.role);
+    if (options.archives) params.append('archives', 'true');
     params.append('page', (options.page || 1).toString());
     params.append('limit', (options.limit || 20).toString());
     if (options.sort) params.append('sort', options.sort);
@@ -345,7 +428,8 @@ export const tiersService = {
     rccm?: string;
     est_client: boolean;
     est_fournisseur: boolean;
-    credit_max?: number;
+    /** Lot 06-A : `null` = sans limite, 0 = pas de crédit, > 0 = plafond. */
+    credit_max?: number | null;
     delai_paiement?: string;
     delai_livraison?: number;
     notes?: string;
@@ -359,8 +443,19 @@ export const tiersService = {
     return data;
   },
 
-  delete: async (id: number): Promise<void> => {
-    await api.delete(`/tiers/${id}`);
+  /**
+   * Lot 19-A : un contact qui a des pièces ne se supprime pas, il s'archive —
+   * il sort des listes et des recherches, sa fiche et « Crédit clients » le
+   * gardent. Gérant et admin ; le Client comptoir ne s'archive pas.
+   */
+  archiver: async (id: number): Promise<{ success: boolean; data: Tiers }> => {
+    const { data } = await api.post(`/tiers/${id}/archiver`);
+    return data;
+  },
+
+  reactiver: async (id: number): Promise<{ success: boolean; data: Tiers }> => {
+    const { data } = await api.post(`/tiers/${id}/reactiver`);
+    return data;
   },
 
   /**
@@ -382,7 +477,7 @@ export const tiersService = {
    * Création d'un CLIENT depuis un formulaire de vente (D4) — ouverte au
    * caissier et au personnel magasin, qui ne créent jamais de fournisseur ni de
    * plafond de crédit (le serveur refuse en 403, message en français, et force
-   * `credit_max` à 0 pour ces rôles). Renvoie le contact créé (`id`,
+   * `credit_max` à 0 pour ces rôles : pas de crédit, lot 06-A). Renvoie le contact créé (`id`,
    * `raison_sociale`, …).
    */
   createClient: async (payload: {
@@ -511,7 +606,20 @@ export const acompteFournisseurService = {
 
 // ========== FACTURES ==========
 export const factureService = {
-  getAll: async (search?: string, statut?: string, page = 1, limit = 20, sort = 'date_facture', order = 'desc'): Promise<any> => {
+  /**
+   * Lot 23-B : `filtres` borne la période (jours entiers, `AAAA-MM-JJ`) et les
+   * boutiques ; la réponse porte `summary` (nombre, total, non soldées, reste
+   * dû de la période), compté par le serveur quel que soit `statut`.
+   */
+  getAll: async (
+    search?: string,
+    statut?: string,
+    page = 1,
+    limit = 20,
+    sort = 'date_facture',
+    order = 'desc',
+    filtres: { du?: string; au?: string; locationIds?: number[] } = {}
+  ): Promise<any> => {
     const params = new URLSearchParams();
     if (search) params.append('search', search);
     if (statut) params.append('statut', statut);
@@ -519,6 +627,9 @@ export const factureService = {
     params.append('limit', limit.toString());
     params.append('sort', sort);
     params.append('order', order);
+    if (filtres.du) params.append('du', filtres.du);
+    if (filtres.au) params.append('au', filtres.au);
+    if (filtres.locationIds && filtres.locationIds.length > 0) params.append('location_id', filtres.locationIds.join(','));
     const { data } = await api.get(`/factures?${params}`);
     return data;
   },
@@ -528,12 +639,24 @@ export const factureService = {
     return data;
   },
 
+  /**
+   * Lot 03-B : chaque ligne porte le prix saisi et sa remise (% puis montant) ;
+   * la remise sur le total est répartie sur les lignes par le serveur. Tout
+   * champ inconnu est refusé (400), une remise trop grande aussi (422).
+   */
   create: async (facture: {
     tiers_id: number;
     client_id?: number;
     location_id?: number;
-    lignes: { produit_id: number; quantite: number; prix_unitaire: number }[];
-    statut?: string;
+    lignes: {
+      produit_id: number;
+      quantite: number;
+      prix_unitaire: number;
+      remise_pct?: number;
+      remise_montant?: number;
+    }[];
+    remise_globale?: number;
+    remise_globale_pct?: number;
     notes?: string;
   }): Promise<{ id: number; numero_facture: string; total: number }> => {
     const { data } = await api.post('/factures', facture);
@@ -554,6 +677,12 @@ export const factureService = {
     idempotency_key?: string;
   }): Promise<VenteComptoirResult> => {
     const { data } = await api.post('/factures/comptoir', vente);
+    return data;
+  },
+
+  /** Lot 07-A : la vente enregistrée sous cette clé (404 si aucune). */
+  getVenteComptoir: async (cle: string): Promise<VenteComptoirResult> => {
+    const { data } = await api.get(`/factures/comptoir/${encodeURIComponent(cle)}`);
     return data;
   },
 
@@ -688,6 +817,12 @@ export const paiementService = {
     return { ...result, message: body?.message ?? result.message ?? '' } as PaiementResult;
   },
 
+  /** Paiements actifs d'une facture, clé anti-doublon comprise (lot 29-B : relecture après coupure). */
+  listForFacture: async (factureId: number): Promise<Array<{ id: number; montant: number | string; idempotency_key: string | null }>> => {
+    const { data } = await api.get(`/factures/${factureId}/paiements`);
+    return Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+  },
+
   getStats: async (): Promise<any> => {
     const { data } = await api.get('/paiements/stats');
     return data;
@@ -769,8 +904,18 @@ export const commandeService = {
     await api.put(`/commandes/${id}`, commande);
   },
 
-  updateStatut: async (id: number, statut: string): Promise<void> => {
-    await api.put(`/commandes/${id}/statut`, { statut });
+  /**
+   * Lot 16-B : brouillon → envoyée ; brouillon ou envoyée sans rien de reçu →
+   * annulée ; reçue en partie → soldée (« Solder le reste »). Tout autre
+   * passage : 409 `TRANSITION_COMMANDE_INTERDITE`.
+   */
+  updateStatut: async (
+    id: number,
+    statut: 'envoyee' | 'annulee' | 'soldee',
+    motif?: string
+  ): Promise<{ statut: string; inchange: boolean }> => {
+    const { data } = await api.put(`/commandes/${id}/statut`, { statut, ...(motif?.trim() ? { motif: motif.trim() } : {}) });
+    return data;
   },
 
   getStats: async (): Promise<any> => {
@@ -816,7 +961,11 @@ export const receptionService = {
     /** `cout_unitaire` absent : le serveur reprend le prix de la ligne de commande (E2, dépôt). */
     lignes: { produit_id: number; quantite_commandee: number; quantite_recue: number; cout_unitaire?: number; notes?: string }[];
     notes?: string;
-  }): Promise<any> => {
+    /** Lot 17-A : clé créée à l'ouverture du formulaire ; un renvoi rend la même réception. */
+    cle_saisie?: string;
+    /** Lot 17-A : dernière réception connue de l'écran (null : aucune) ; 409 si une autre est arrivée. */
+    derniere_reception_id?: number | null;
+  }): Promise<{ id: number; numero_reception: string; deja_enregistree?: boolean }> => {
     const { data } = await api.post('/receptions', reception);
     return data;
   },
@@ -831,8 +980,13 @@ export const receptionService = {
    * `quantite_restante` (U-20). Une quantité au-delà du reste est refusée en
    * 422 `OVER_RECEIPT` avec un message qui nomme le produit.
    */
-  getOrderDetails: async (commandeId: number): Promise<any & { lignes: ReceptionOrderLine[] }> => {
-    const { data } = await api.get(`/receptions/order/${commandeId}`);
+  getOrderDetails: async (
+    commandeId: number,
+    locationId?: number | null
+  ): Promise<any & { lignes: ReceptionOrderLine[] }> => {
+    // Lot 17-B : stock et coût moyen de l'emplacement de destination par ligne.
+    const query = locationId ? `?location_id=${locationId}` : '';
+    const { data } = await api.get(`/receptions/order/${commandeId}${query}`);
     return data;
   },
 
@@ -855,13 +1009,26 @@ export interface ReceptionOrderLine {
   quantite_deja_recue: number;
   /** Reste à recevoir (= plafond de la saisie). */
   quantite_restante: number;
+  /** Lot 17-B : stock à l'emplacement de destination. */
+  stock_emplacement?: number;
+  /** Lot 17-B : coût moyen à l'emplacement de destination (absent pour le dépôt). */
+  cmp_emplacement?: number | string | null;
   [key: string]: unknown;
 }
 
 // ========== STOCK LOCATIONS ==========
 export const stockLocationService = {
-  getAll: async (): Promise<any> => {
-    const { data } = await api.get('/stock-locations');
+  /**
+   * Lot 05-C/2 : les emplacements « Défectueux » (un par boutique, hors de la
+   * vente) ne viennent que sur demande — l'inventaire, pour les voir et en
+   * sortir les articles ; jamais dans un choix de vente, de transfert ou
+   * d'affectation.
+   */
+  getAll: async (options?: { inclureDefectueux?: boolean }): Promise<any> => {
+    const { data } = await api.get(
+      '/stock-locations',
+      options?.inclureDefectueux ? { params: { inclure_defectueux: true } } : undefined
+    );
     return data;
   },
 
@@ -871,6 +1038,8 @@ export const stockLocationService = {
     adresse?: string;
     responsable_id?: number;
     est_principal?: boolean;
+    /** Lot 08-G / 13-B : une boutique vend et reçoit sa caisse, un dépôt ne vend pas. */
+    location_type: 'magasin' | 'depot';
   }): Promise<any> => {
     const { data } = await api.post('/stock-locations', location);
     return data;
@@ -879,6 +1048,12 @@ export const stockLocationService = {
   getStockLevels: async (locationId: number): Promise<any> => {
     const { data } = await api.get(`/stock-locations/${locationId}/stock`);
     return data;
+  },
+
+  /** Lot 13-C : les comptes affectés à l'emplacement, en lecture (gérant, admin). */
+  getEquipe: async (locationId: number): Promise<MembreEquipe[]> => {
+    const { data } = await api.get(`/stock-locations/${locationId}/equipe`);
+    return Array.isArray(data) ? data : [];
   },
 
   /**
@@ -899,6 +1074,16 @@ export const stockLocationService = {
   },
 };
 
+/** Ligne de `GET /stock-locations/:id/equipe` (lot 13-C). */
+export interface MembreEquipe {
+  id: number;
+  username: string;
+  nom_complet: string | null;
+  role: string | null;
+  actif: boolean;
+  est_defaut: boolean;
+}
+
 /** Ligne de `GET /stock-locations/:id/products-with-stock`. */
 export interface ProductWithStock {
   /** Identifiant de la ligne de stock (pas du produit). */
@@ -911,29 +1096,6 @@ export interface ProductWithStock {
   /** Quantité disponible à cet emplacement. */
   quantite_disponible: number;
 }
-
-// ========== USER LOCATION ASSIGNMENTS ==========
-export const userLocationAssignmentService = {
-  getUsers: async (): Promise<any> => {
-    const { data } = await api.get('/user-location-assignments/users');
-    return data;
-  },
-
-  getLocations: async (): Promise<any> => {
-    const { data } = await api.get('/user-location-assignments/locations');
-    return data;
-  },
-
-  getByUserId: async (userId: number): Promise<any> => {
-    const { data } = await api.get(`/user-location-assignments/${userId}`);
-    return data;
-  },
-
-  update: async (userId: number, payload: { location_ids: number[]; default_location_id?: number | null }): Promise<any> => {
-    const { data } = await api.put(`/user-location-assignments/${userId}`, payload);
-    return data;
-  },
-};
 
 // ========== STOCK TRANSFERS ==========
 export const stockTransferService = {
@@ -962,13 +1124,29 @@ export const stockTransferService = {
     return data;
   },
 
+  /** Expédier et tout réceptionner d'un geste (gérant, admin). */
   complete: async (id: number): Promise<void> => {
     await api.post(`/stock-transfers/${id}/complete`);
   },
 
-  /** Annule un transfert non encore complété et relâche le stock réservé. */
-  cancel: async (id: number): Promise<void> => {
-    await api.post(`/stock-transfers/${id}/cancel`);
+  /** Lot 13-E : la marchandise quitte le départ. */
+  expedier: async (id: number): Promise<void> => {
+    await api.post(`/stock-transfers/${id}/expedier`);
+  },
+
+  /** Lot 13-E : la quantité reçue entre, le manquant est enregistré en perte. */
+  recevoir: async (
+    id: number,
+    lignes?: { produit_id: number; quantite_recue: number }[]
+  ): Promise<{ manquants: { produit_id: number; produit_nom: string; quantite: number }[] }> => {
+    const { data } = await api.post(`/stock-transfers/${id}/recevoir`, lignes ? { lignes } : {});
+    return data;
+  },
+
+  /** En préparation : abandonné ; expédié : la marchandise revient au départ (lot 13-E). */
+  cancel: async (id: number): Promise<{ statut: 'annule' | 'retourne' }> => {
+    const { data } = await api.post(`/stock-transfers/${id}/cancel`);
+    return data;
   },
 };
 
@@ -1031,79 +1209,7 @@ export const factureFournisseurService = {
   },
 };
 
-// ========== GENERAL LEDGER ==========
-export const generalLedgerService = {
-  getAll: async (filters: {
-    journal?: string;
-    date_debut?: string;
-    date_fin?: string;
-    compte_id?: number;
-    numero_piece?: string;
-    description?: string;
-    page?: number;
-    limit?: number;
-  } = {}): Promise<any> => {
-    const { data } = await api.get('/general-ledger', { params: filters });
-    return data;
-  },
-
-  getChartOfAccounts: async (actifOnly = true): Promise<any> => {
-    const { data } = await api.get(`/general-ledger/chart-of-accounts?actif_only=${actifOnly}`);
-    return data;
-  },
-
-  getTrialBalance: async (dateDebut: string, dateFin: string): Promise<any> => {
-    const { data } = await api.get('/general-ledger/trial-balance', {
-      params: { date_debut: dateDebut, date_fin: dateFin }
-    });
-    return data;
-  },
-
-  /**
-   * Toutes les écritures filtrées, plafonnées côté serveur : `truncated` dit
-   * que l'export a été coupé (l'intercepteur commun le perdait).
-   */
-  exportAll: async (params: {
-    journal?: string;
-    date_debut?: string;
-    date_fin?: string;
-    compte_id?: number;
-    numero_piece?: string;
-    description?: string;
-  }): Promise<{ data: unknown[]; truncated: boolean }> => {
-    const { data: body } = await api.get('/general-ledger/export', { params, keepEnvelope: true });
-    return { data: Array.isArray(body?.data) ? body.data : [], truncated: body?.truncated === true };
-  },
-
-  exportPdf: async (params: { journal?: string; date_debut?: string; date_fin?: string; compte_id?: number; numero_piece?: string; description?: string; type?: string }): Promise<Blob> => {
-    const q = new URLSearchParams();
-    if (params.journal) q.append('journal', params.journal);
-    if (params.date_debut) q.append('date_debut', params.date_debut);
-    if (params.date_fin) q.append('date_fin', params.date_fin);
-    if (params.compte_id) q.append('compte_id', String(params.compte_id));
-    if (params.numero_piece) q.append('numero_piece', params.numero_piece);
-    if (params.description) q.append('description', params.description);
-    if (params.type) q.append('type', params.type);
-    const response = await api.get(`/general-ledger/export-pdf?${q.toString()}`, { responseType: 'blob' });
-    return response.data;
-  },
-
-  exportIncomeStatementPdf: async (dateDebut: string, dateFin: string): Promise<Blob> => {
-    const response = await api.get('/general-ledger/income-statement/export-pdf', {
-      params: { date_debut: dateDebut, date_fin: dateFin },
-      responseType: 'blob',
-    });
-    return response.data;
-  },
-
-  exportBalanceSheetPdf: async (dateFin: string): Promise<Blob> => {
-    const response = await api.get('/general-ledger/balance-sheet/export-pdf', {
-      params: { date_fin: dateFin },
-      responseType: 'blob',
-    });
-    return response.data;
-  },
-};
+// Lot 22-A : `generalLedgerService` retiré avec l'écran Comptabilité.
 
 // ========== EMPLOYES ==========
 export const employeService = {
@@ -1243,11 +1349,38 @@ export const payrollService = {
 
 
 // ========== DEVIS ==========
+/** Lot 01-A : prix du devis que le catalogue a changés depuis (409 `DEVIS_EXPIRE`, fiche du devis). */
+export interface PrixChangeDevis {
+  ligne_id?: number | null;
+  produit_id: number | null;
+  produit_nom: string | null;
+  prix_devis: number;
+  prix_catalogue: number;
+}
+
+/** Réponse de `PATCH /devis/:id/statut` (lot 01-A). */
+export interface ResultatStatutDevis {
+  statut: string;
+  /** Confirmation : un bon de ce devis serait refusé aujourd'hui (crédit) — la confirmation passe quand même. */
+  avertissement?: string;
+  credit?: Record<string, number>;
+}
+
 export const devisService = {
-  getAll: async (search?: string, statut?: string, page = 1, limit = 20, sort = 'date_devis', order = 'desc'): Promise<any> => {
+  getAll: async (
+    search?: string,
+    statut?: string,
+    page = 1,
+    limit = 20,
+    sort = 'date_devis',
+    order = 'desc',
+    options: { aLivrer?: boolean } = {}
+  ): Promise<any> => {
     const params = new URLSearchParams();
     if (search) params.append('search', search);
     if (statut) params.append('statut', statut);
+    // Lot 02-A : seulement les devis confirmés qui ont encore un reste à livrer.
+    if (options.aLivrer) params.append('a_livrer', 'true');
     params.append('page', page.toString());
     params.append('limit', limit.toString());
     params.append('sort', sort);
@@ -1274,8 +1407,22 @@ export const devisService = {
     return data;
   },
 
-  updateStatut: async (id: number, statut: string): Promise<void> => {
-    await api.patch(`/devis/${id}/statut`, { statut });
+  /**
+   * Lot 01-A : un devis expiré ne se confirme qu'avec `prolongerJusquAu`
+   * (AAAA-MM-JJ, aujourd'hui ou plus tard ; sinon 409 `DEVIS_EXPIRE`).
+   * La réponse porte l'avertissement de crédit de la confirmation.
+   */
+  updateStatut: async (
+    id: number,
+    statut: string,
+    options: { prolongerJusquAu?: string } = {}
+  ): Promise<ResultatStatutDevis> => {
+    const { data } = await api.patch(`/devis/${id}/statut`, {
+      statut,
+      ...(options.prolongerJusquAu ? { prolonger_jusqu_au: options.prolongerJusquAu } : {}),
+    });
+    // L'intercepteur a déjà déplié l'enveloppe : `data` est `{ statut, avertissement?, credit? }`.
+    return (data ?? { statut }) as ResultatStatutDevis;
   },
 
   update: async (id: number, devis: {
@@ -1338,7 +1485,7 @@ export const bonLivraisonService = {
     tiers_id: number;
     client_id?: number;
     devis_id: number;
-    lignes: { produit_id: number; quantite_commandee: number; quantite_livree?: number; prix_unitaire: number }[];
+    lignes: { produit_id: number; quantite_commandee: number; quantite_livree?: number; prix_unitaire: number; devis_ligne_id?: number }[];
     notes?: string;
   }): Promise<any> => {
     const { data } = await api.post('/bons-livraison', bon);
@@ -1376,16 +1523,42 @@ export const bonLivraisonService = {
 };
 
 // ========== AVOIRS (CREDIT NOTES) ==========
-/** `POST /avoirs/:id/rembourser` — 201 (E3). */
+/** `POST /avoirs/:id/rembourser` — 201 (E3, partiel depuis le lot 05-B). */
 export interface AvoirRefundResult {
   avoir_id: number;
   numero_avoir: string;
   montant: number | string;
+  /** Lot 05-B : ce qui reste sur l'avoir après ce remboursement. */
+  reste?: number | string;
   methode_paiement: PaymentMethod;
   /** Sortie de caisse créée (espèces), sinon `null`. */
   mouvement_caisse_id?: number | null;
   /** Phrase de confirmation du serveur, reprise telle quelle dans le toast. */
   message?: string;
+}
+
+/**
+ * Création d'un avoir (`POST /avoirs/manual`, `/avoirs/from-retour`), lot
+ * 05-B : il se déduit d'office de ce que doit encore sa facture d'origine.
+ */
+export interface AvoirCreeResult {
+  avoir_id: number;
+  numero_avoir: string;
+  /** Déduit de la facture d'origine à la création. */
+  montant_impute?: number | string;
+  /** Ce qui reste sur l'avoir. */
+  reste?: number | string;
+  /** « Avoir … créé : 135 000 FCFA déduits de la facture … ». */
+  message?: string;
+}
+
+/** Données d'une réponse gardée dans son enveloppe, avec la phrase du serveur. */
+function dataAndMessage<T>(raw: unknown): T & { message?: string } {
+  const data = (isRecord(raw) && isRecord(raw.data) ? raw.data : raw) ?? {};
+  const message =
+    (isRecord(raw) && typeof raw.message === 'string' ? raw.message : undefined) ??
+    (isRecord(data) && typeof data.message === 'string' ? data.message : undefined);
+  return { ...(data as T), message };
 }
 
 export const creditNoteService = {
@@ -1432,30 +1605,35 @@ export const creditNoteService = {
     /** Retour d'origine : lie l'avoir au retour approuvé (U-08). */
     retour_id?: number;
     location_id?: number;
-  }): Promise<any> => {
-    const { data } = await api.post('/avoirs/manual', avoir);
-    return data;
+  }): Promise<AvoirCreeResult> => {
+    const { data: raw } = await api.post('/avoirs/manual', avoir, { keepEnvelope: true });
+    return dataAndMessage<AvoirCreeResult>(raw);
   },
 
   /**
    * Crée l'avoir d'un retour approuvé (`traite`) en une fois : client, facture
    * d'origine et lignes repris du retour (U-08, admin/manager). `201` →
-   * `{ avoir_id, numero_avoir }` ; le retour porte ensuite `avoir_id` et
-   * `numero_avoir` (liste et détail).
+   * `{ avoir_id, numero_avoir, montant_impute, reste }` et la phrase du serveur ;
+   * le retour porte ensuite `avoir_id` et `numero_avoir` (liste et détail).
    */
-  createFromRetour: async (retourId: number): Promise<{ avoir_id: number; numero_avoir: string }> => {
-    const { data } = await api.post('/avoirs/from-retour', { retour_id: retourId });
-    return data;
+  createFromRetour: async (retourId: number): Promise<AvoirCreeResult> => {
+    const { data: raw } = await api.post('/avoirs/from-retour', { retour_id: retourId }, { keepEnvelope: true });
+    return dataAndMessage<AvoirCreeResult>(raw);
   },
   /**
-   * Impute un avoir « valide » sur une facture du même client (E1 : il réduit
-   * le reste dû de CETTE facture). Le serveur refuse un avoir non validé, une
-   * facture annulée ou un client différent. `message` : phrase du serveur.
+   * Déduit un avoir « valide » d'une facture du même client (lot 05-B) : le
+   * `montant` choisi, au plus le reste de l'avoir et le reste dû de la
+   * facture. `reste_lu` : le reste de l'avoir tel que l'écran l'a lu (409
+   * `AVOIR_MODIFIE` s'il a changé). Facture soldée : 409 `FACTURE_SOLDEE`.
    */
-  applyToFacture: async (id: number, factureId: number): Promise<{ message?: string }> => {
+  applyToFacture: async (
+    id: number,
+    factureId: number,
+    options: { montant?: number; reste_lu?: number } = {}
+  ): Promise<{ message?: string }> => {
     const { data: body } = await api.post(
       `/avoirs/${id}/apply-to-facture`,
-      { facture_id: factureId },
+      { facture_id: factureId, ...options },
       { keepEnvelope: true }
     );
     const message = isRecord(body) && typeof body.message === 'string' ? body.message : undefined;
@@ -1463,21 +1641,19 @@ export const creditNoteService = {
   },
 
   /**
-   * Rembourse un avoir « valide » au client (E3, gérant et administrateur).
-   * En espèces, l'argent sort de la caisse ouverte du magasin de l'avoir :
-   * `409 CAISSE_FERMEE` quand elle est fermée ; `409` aussi quand l'avoir n'est
-   * plus utilisable. L'avoir passe « utilisé ».
+   * Rembourse un avoir « valide » au client (E3, gérant et administrateur), en
+   * partie ou en entier (lot 05-B) : au plus ce que la vente a reçu moins ce
+   * qui en a déjà été rendu (`remboursable` de la fiche, sinon 422). En
+   * espèces, l'argent sort de la caisse ouverte du magasin de l'avoir :
+   * `409 CAISSE_FERMEE` quand elle est fermée ; `409 AVOIR_MODIFIE` quand le
+   * reste lu a changé.
    */
   refund: async (
     id: number,
-    body: { methode_paiement: PaymentMethod; notes?: string; reference?: string }
+    body: { methode_paiement: PaymentMethod; montant?: number; reste_lu: number; notes?: string; reference?: string }
   ): Promise<AvoirRefundResult> => {
     const { data: raw } = await api.post(`/avoirs/${id}/rembourser`, body, { keepEnvelope: true });
-    const result = (isRecord(raw) && isRecord(raw.data) ? raw.data : raw) ?? {};
-    const message =
-      (isRecord(raw) && typeof raw.message === 'string' ? raw.message : undefined) ??
-      (isRecord(result) && typeof result.message === 'string' ? result.message : undefined);
-    return { ...(result as Partial<AvoirRefundResult>), message } as AvoirRefundResult;
+    return dataAndMessage<AvoirRefundResult>(raw);
   },
 
   /** PDF de l'avoir généré par le serveur (`GET /avoirs/:id/pdf`), téléchargé. */
@@ -1513,11 +1689,15 @@ export const retourService = {
   /**
    * Le backend attend `client_id` (createReturnSchema) — toutes les lignes
    * portent la facture d'origine, et le stock n'est réintégré qu'à l'approbation.
+   * Lot 05-A/2 : `document_ligne_id` = la ligne vendue rendue. Lot 05-C :
+   * `location_id` = la boutique où le client rapporte l'article (sans elle, le
+   * serveur prend la boutique par défaut de l'utilisateur, puis celle de la vente).
    */
   create: async (retour: {
     client_id: number;
-    lignes: { facture_id: number; produit_id: number; quantite: number; raison: string }[];
+    lignes: { facture_id: number; document_ligne_id?: number; produit_id: number; quantite: number; raison: string }[];
     notes?: string;
+    location_id?: number;
   }): Promise<{ id: number; numero_retour: string; total: number }> => {
     const { data } = await api.post('/retours', retour);
     return data;
@@ -1864,6 +2044,12 @@ export const reportService = {
     return data ?? null;
   },
 
+  /** Lots 15-D et 12-F : pertes, corrections et écarts d'inventaire de la période, au coût figé. */
+  getPertes: async (params: ReportPeriod & { location_id?: number }): Promise<PertesRapport | null> => {
+    const { data } = await api.get('/reports/pertes', { params });
+    return (data ?? null) as PertesRapport | null;
+  },
+
   /**
    * Toutes les créances filtrées, pour l'export CSV — plafonnées côté serveur :
    * `truncated` dit que la liste a été coupée.
@@ -1883,6 +2069,51 @@ export const reportService = {
 export interface ReportPeriod {
   date_debut: string;
   date_fin: string;
+}
+
+/** Lots 15-D et 12-F : manquants (sorties, négatifs), surplus (entrées) et net d'un groupe de mouvements. */
+export interface DemarqueChiffres {
+  mouvements: number;
+  manquants: number;
+  surplus: number;
+  net: number;
+}
+
+/** « Pertes et écarts » d'une période (`GET /reports/pertes`), un emplacement ou tous. */
+export interface PertesRapport {
+  totaux: DemarqueChiffres & { quantite_manquante: number; quantite_surplus: number; sans_valeur: number };
+  par_motif: Array<DemarqueChiffres & { motif: string }>;
+  par_emplacement: Array<DemarqueChiffres & { location_id: number | null; emplacement: string }>;
+  par_mois: Array<{ mois: string; manquants: number; surplus: number; net: number }>;
+  par_produit: Array<
+    DemarqueChiffres & {
+      produit_id: number;
+      produit: string;
+      reference: string | null;
+      quantite_manquante: number;
+      quantite_surplus: number;
+    }
+  >;
+  par_auteur: Array<DemarqueChiffres & { utilisateur_id: number | null; auteur: string }>;
+  plus_grosse_perte: { produit: string; emplacement: string; manquants: number } | null;
+  lignes: Array<{
+    id: number;
+    date: string;
+    produit_id: number;
+    produit: string;
+    reference: string | null;
+    location_id: number | null;
+    emplacement: string | null;
+    type: string;
+    motif: string;
+    quantite: number;
+    cout_unitaire: number | null;
+    valeur: number | null;
+    piece: string | null;
+    raison: string | null;
+    auteur: string | null;
+    compteurs: string | null;
+  }>;
 }
 
 // ========== DÉPENSES ==========
@@ -1926,6 +2157,8 @@ export const depenseService = {
     beneficiaire_libre?: string;
     fournisseur_id?: number | null;
     justificatif_url?: string;
+    /** Lot 09-A : une clé par formulaire ouvert, gardée après une erreur réseau. */
+    cle_saisie?: string;
   }): Promise<any> => {
     const { data } = await api.post('/depenses', payload);
     return data;
@@ -2083,6 +2316,11 @@ export const auditService = {
     date_from?: string;
     date_to?: string;
     user_id?: number;
+    /** Lot 26-C2 : numéro de pièce, produit, client, personne, motif. */
+    q?: string;
+    categorie?: string;
+    magasin_id?: number;
+    connexions?: boolean;
     page?: number;
     limit?: number;
   } = {}): Promise<{ data: unknown[]; total: number }> => {
@@ -2093,6 +2331,10 @@ export const auditService = {
     if (filters.date_from) params.append('date_from', filters.date_from);
     if (filters.date_to) params.append('date_to', filters.date_to);
     if (filters.user_id) params.append('user_id', filters.user_id.toString());
+    if (filters.q?.trim()) params.append('q', filters.q.trim());
+    if (filters.categorie) params.append('categorie', filters.categorie);
+    if (filters.magasin_id) params.append('magasin_id', filters.magasin_id.toString());
+    if (filters.connexions) params.append('connexions', 'true');
     params.append('page', (filters.page || 1).toString());
     params.append('limit', (filters.limit || 50).toString());
     // Enveloppe gardée : `total` est à la racine, hors de `pagination` — sans
@@ -2106,35 +2348,6 @@ export const auditService = {
 
 // ========== COMPTABILITÉ ==========
 export const comptabiliteService = {
-  /**
-   * Saisie d'une pièce comptable manuelle. Le backend (enregistrerPieceSchema)
-   * exige: date_ecriture, libelle, lignes >= 2 { compte_numero, debit, credit };
-   * il rejette 400 (déséquilibre, compte inconnu) ou période clôturée.
-   *
-   * Seul chemin de saisie : il numérote la pièce lui-même et journalise
-   * l'audit, contrairement à l'ancien /general-ledger/manual-entry supprimé
-   * le 2026-09-07.
-   */
-  enregistrerPiece: async (payload: {
-    journal?: string;
-    date_ecriture: string;
-    libelle: string;
-    lignes: { compte_numero: string; debit: number; credit: number; tiers_id?: number | null }[];
-    reference_type?: string;
-    reference_id?: number;
-  }): Promise<any> => {
-    const { data } = await api.post('/comptabilite/ecritures', payload);
-    return data;
-  },
-
-  getGrandLivre: async (compteNumero: string, date_debut?: string, date_fin?: string): Promise<any[]> => {
-    const q = new URLSearchParams();
-    if (date_debut) q.append('date_debut', date_debut);
-    if (date_fin) q.append('date_fin', date_fin);
-    const { data } = await api.get(`/comptabilite/grand-livre/${compteNumero}?${q}`);
-    return data?.data || data;
-  },
-
   getTresorerie: async (jours: number = 90): Promise<any> => {
     const { data } = await api.get(`/comptabilite/tresorerie?jours=${jours}`);
     return data?.data || data;
@@ -2208,6 +2421,9 @@ export interface Inventaire {
   unites_en_plus?: number;
   unites_en_moins?: number;
   valeur_ecart?: number;
+  /** Lot 12-F : manquants (≤ 0) et surplus (≥ 0) séparés ; validé : la valeur des mouvements écrits. */
+  valeur_manquants?: number;
+  valeur_surplus?: number;
   /** Détail seulement : ce que le rôle courant a le droit de voir. */
   voit_ecarts?: boolean;
   voit_valeurs?: boolean;
@@ -2230,6 +2446,18 @@ export interface InventaireLigne {
   compte_par_nom?: string | null;
   /** Réponse d'un comptage : le produit n'était pas sur la feuille. */
   ajoutee_a_la_feuille?: boolean;
+  /** Lot 12-C : la part de l'utilisateur connecté (sa dernière saisie + ses scans après), `null` s'il n'a rien compté. */
+  mon_comptage?: number | null;
+  /** Lot 12-C : détail par compteur, envoyé au gérant et à l'admin seulement. */
+  compteurs?: InventaireCompteur[] | null;
+  /** Lot 12-C : réponse à un renvoi (même `cle_client`) — rien n'a été recompté. */
+  deja_compte?: boolean;
+}
+
+export interface InventaireCompteur {
+  utilisateur_id: number | null;
+  nom: string;
+  quantite: number;
 }
 
 export interface InventaireValidation {
@@ -2239,6 +2467,19 @@ export interface InventaireValidation {
   unites_en_plus: number;
   unites_en_moins: number;
   valeur_ecart: number;
+  /** Lot 12-B : valeur des unités manquantes (≤ 0) et des surplus (≥ 0), au coût de la feuille. */
+  valeur_manquants: number;
+  valeur_surplus: number;
+  /** Ce que « Les sortir du stock » sortirait (calculé dans les deux modes). */
+  sortie_non_comptes: { lignes: number; unites: number; valeur: number };
+  /** Date du comptage le plus ancien encore retenu (ISO), `null` si rien n'est compté. */
+  plus_ancien_comptage: string | null;
+}
+
+/** Lot 12-B : la validation calculée sans être écrite, et les produits à recompter. */
+export interface InventaireApercu extends InventaireValidation {
+  non_comptes: 'ignorer' | 'zero';
+  a_recompter: Array<{ produit_id: number; reference: string; nom: string }>;
 }
 
 export const inventaireService = {
@@ -2290,7 +2531,14 @@ export const inventaireService = {
   /** `fixer` remplace la quantité comptée ; `ajouter` l'incrémente (un passage du lecteur = +1). */
   compter: async (
     id: number,
-    payload: { produit_id?: number; code?: string; quantite: number; mode: 'fixer' | 'ajouter' }
+    payload: {
+      produit_id?: number;
+      code?: string;
+      quantite: number;
+      mode: 'fixer' | 'ajouter';
+      /** Lots 29-B / 12-C : clé du geste ; renvoyée, elle ne compte pas deux fois. */
+      cle_client?: string;
+    }
   ): Promise<InventaireLigne> => {
     const { data } = await api.post(`/inventaires/${id}/comptages`, payload);
     return data;
@@ -2298,6 +2546,12 @@ export const inventaireService = {
 
   effacerComptage: async (id: number, ligneId: number): Promise<void> => {
     await api.delete(`/inventaires/${id}/lignes/${ligneId}/comptage`);
+  },
+
+  /** Lot 12-B : le résultat exact de la validation, sans rien écrire (gérant, admin). */
+  apercu: async (id: number, nonComptes: 'ignorer' | 'zero' = 'ignorer'): Promise<InventaireApercu> => {
+    const { data } = await api.get(`/inventaires/${id}/apercu`, { params: { non_comptes: nonComptes } });
+    return data;
   },
 
   valider: async (id: number, nonComptes: 'ignorer' | 'zero' = 'ignorer'): Promise<InventaireValidation> => {

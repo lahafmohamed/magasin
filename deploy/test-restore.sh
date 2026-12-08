@@ -40,10 +40,15 @@ SELECT 'ecritures_comptables  : ' || COUNT(*) FROM ecritures_comptables;
 SELECT 'migrations appliquées : ' || COUNT(*) FROM schema_migrations;
 SQL
 
-# Équilibre du grand livre : somme débits = somme crédits
-BALANCE="$(psql -d "$TEST_DB" -tAc "SELECT COALESCE(SUM(debit),0) - COALESCE(SUM(credit),0) FROM ecritures_comptables")"
-if [ "$BALANCE" != "0" ] && [ "$BALANCE" != "0.00" ]; then
-  echo "ATTENTION: grand livre déséquilibré dans le dump (écart: $BALANCE)"
+# Lot 28-B : contrôles chiffrés (grand livre équilibré, stock, valeur du stock,
+# payé des factures). Un contrôle en échec fait sortir en code 1 (avant : une
+# simple ligne « ATTENTION » et le code 0).
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BACKEND="$SCRIPT_DIR/../backend"
+if ! (cd "$BACKEND" && DB_HOST="${PGHOST:-/var/run/postgresql}" DB_USER="${PGUSER:-$(whoami)}" DB_PASSWORD="${PGPASSWORD:-}" DB_NAME="$TEST_DB" \
+      node scripts/verifier-base.mjs); then
+  echo "=== ÉCHEC : la sauvegarde se restaure, mais ses chiffres ne tiennent pas ==="
+  exit 1
 fi
 
 echo "=== Restauration OK — base jetable supprimée ==="

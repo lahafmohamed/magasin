@@ -18,6 +18,19 @@ const PLACEHOLDER_SECRETS = [
   'change-this-to-a-random-secret-key-in-production',
   'generate-a-random-secret-key-here',
 ];
+
+/**
+ * Lot 28-J : secrets publiés, refusés au démarrage. Seule leur empreinte
+ * SHA-256 est ici (le dépôt est public : jamais la valeur).
+ *   - ac25d4bd… : secret en clair dans `ecosystem.config.js` au commit
+ *     dd971e0 (2026-06-08), retiré par 2af4127 mais toujours dans l'historique.
+ */
+export const SECRETS_PUBLIES_SHA256 = ['ac25d4bdfd8ddcbb56ac881c32a51bdf17902994ef844e43c092e10a91ccc166'];
+
+/** Vrai si ce secret a été publié (comparé par empreinte). */
+export function secretPublie(secret: string, empreintes: readonly string[] = SECRETS_PUBLIES_SHA256): boolean {
+  return empreintes.includes(crypto.createHash('sha256').update(secret).digest('hex'));
+}
 if (!JWT_SECRET) {
   throw new Error('JWT_SECRET environment variable is required. Please set it in your .env file.');
 }
@@ -26,6 +39,12 @@ if (JWT_SECRET.length < 32) {
 }
 if (PLACEHOLDER_SECRETS.includes(JWT_SECRET)) {
   throw new Error('JWT_SECRET is still set to the default placeholder. Change it to a random secret before starting.');
+}
+if (secretPublie(JWT_SECRET)) {
+  throw new Error(
+    'JWT_SECRET a été publié dans l’historique git du dépôt (commit dd971e0) : n’importe qui peut fabriquer un jeton de connexion. ' +
+      'Générez-en un nouveau (openssl rand -hex 48) avant de démarrer.'
+  );
 }
 
 const JWT_EXPIRATION = process.env.JWT_EXPIRATION || '7d';
@@ -227,23 +246,30 @@ export const revokeSession = async (token: string): Promise<void> => {
 
 /**
  * Revoke all sessions for a user. Optionally keep one token alive (the caller's
- * current session, e.g. after a self-service password change).
+ * current session, e.g. after a self-service password change). `db` lets the
+ * caller revoke inside its own transaction (lot 26-A2 : la révocation et sa
+ * trace s'écrivent ensemble). Returns the number of sessions revoked.
  */
-export const revokeAllUserSessions = async (userId: number, exceptToken?: string): Promise<void> => {
+export const revokeAllUserSessions = async (
+  userId: number,
+  exceptToken?: string,
+  db: { query: typeof pool.query } = pool
+): Promise<number> => {
   if (exceptToken) {
     const keepHash = crypto.createHash('sha256').update(exceptToken).digest('hex');
-    await pool.query(
+    const { rowCount } = await db.query(
       `UPDATE user_sessions
        SET revoked_at = CURRENT_TIMESTAMP, is_active = false
        WHERE utilisateur_id = $1 AND is_active = true AND token_hash <> $2`,
       [userId, keepHash]
     );
-    return;
+    return rowCount ?? 0;
   }
-  await pool.query(
+  const { rowCount } = await db.query(
     `UPDATE user_sessions
      SET revoked_at = CURRENT_TIMESTAMP, is_active = false
      WHERE utilisateur_id = $1 AND is_active = true`,
     [userId]
   );
+  return rowCount ?? 0;
 };

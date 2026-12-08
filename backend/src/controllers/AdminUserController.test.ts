@@ -25,7 +25,6 @@ describe('Admin user security (Integration)', () => {
   afterAll(async () => {
     try {
       if (createdUserId) {
-        await pool.query("DELETE FROM audit_log WHERE table_name = 'utilisateurs' AND record_id = $1", [createdUserId]);
         await pool.query('DELETE FROM user_sessions WHERE utilisateur_id = $1', [createdUserId]);
         await pool.query('DELETE FROM user_location_roles WHERE utilisateur_id = $1', [createdUserId]);
         await pool.query('DELETE FROM utilisateurs WHERE id = $1', [createdUserId]);

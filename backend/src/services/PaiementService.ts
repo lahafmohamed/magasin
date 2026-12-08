@@ -5,12 +5,13 @@ import { checkPeriodIsOpen } from './PeriodService';
 import { caisseMagasinService } from './CaisseMagasinService';
 import { ClientAllocationService } from './ClientAllocationService';
 import { logger } from '../utils/logger';
-import { logAudit } from '../middleware/audit';
+import { AuditService } from './AuditService';
 import { PAYMENT_METHODS, PaymentMethod, paymentMethodPhrase } from '../utils/paymentMethods';
 import { NotificationService } from './NotificationService';
 import { formatMontantFcfa } from '../utils/money';
 import { roundMoney } from './PricingService';
 import { mouvementLibelle, tiersNomSql } from '../utils/caisseLibelle';
+import { acteurDe, boutiquesDeVente } from './StockMagasinService';
 
 // Payment methods now live in utils/paymentMethods so non-service layers can
 // import them without a cycle. Re-exported here for existing importers.
@@ -48,6 +49,8 @@ export interface CreatePaiementResult {
   direct_montant: number;
   methode_paiement: PaymentMethod;
   session_caisse_id: number | null;
+  /** Lot 13-D1 : boutique où l'argent a été reçu (peut différer de celle de la facture). */
+  encaisse_location_id?: number | null;
   /** Till movement written for direct_montant, null when no open session was involved. */
   mouvement_caisse_id: number | null;
   encaisse_en_caisse: boolean;
@@ -90,6 +93,59 @@ export interface UpdatePaiementInput {
   reference?: string;
   notes?: string;
   date_paiement?: string;
+}
+
+/**
+ * Lot 05-B : par vente du client, ce que ses avoirs ont déjà rendu et l'argent
+ * reçu pour elle (`argent_recu_facture`). Lu avant et après la modification ou
+ * la suppression d'un paiement : un geste qui ferait passer l'argent reçu sous
+ * ce qui a été rendu est refusé. Un écart d'avant le lot (listé par
+ * verifier-base.mjs) ne bloque rien tant qu'il ne grandit pas.
+ */
+type ArgentRendu = Map<number, { numero: string; recu: number; rendu: number; avoirs: string[] }>;
+
+async function argentRenduParVente(client: PoolClient, tiersId: number): Promise<ArgentRendu> {
+  const { rows } = await client.query(
+    `SELECT f.id, f.numero_facture, argent_recu_facture(f.id) AS recu, r.rendu, r.avoirs
+       FROM (SELECT fa.facture_origine_id AS facture_id, SUM(fa.montant_rembourse) AS rendu,
+                    array_agg(fa.numero_avoir ORDER BY fa.id) AS avoirs
+               FROM factures_avoir fa
+              WHERE fa.deleted_at IS NULL AND fa.statut IN ('valide', 'utilise')
+                AND fa.montant_rembourse > 0
+              GROUP BY fa.facture_origine_id) r
+       JOIN factures f ON f.id = r.facture_id
+      WHERE f.tiers_id = $1`,
+    [tiersId]
+  );
+  return new Map(
+    rows.map((r: any) => [
+      Number(r.id),
+      {
+        numero: r.numero_facture,
+        recu: roundMoney(parseFloat(r.recu) || 0),
+        rendu: roundMoney(parseFloat(r.rendu) || 0),
+        avoirs: r.avoirs ?? [],
+      },
+    ])
+  );
+}
+
+function refuserArgentRenduDepasse(avant: ArgentRendu, apres: ArgentRendu): void {
+  for (const [id, v] of apres) {
+    const ecart = v.rendu - v.recu;
+    const lu = avant.get(id);
+    const ecartAvant = lu ? lu.rendu - lu.recu : 0;
+    if (ecart > 0.005 && ecart > ecartAvant + 0.005) {
+      const plusieurs = v.avoirs.length > 1;
+      throw businessError(
+        409,
+        `${plusieurs ? 'Les avoirs' : 'L’avoir'} ${v.avoirs.join(', ')} ${plusieurs ? 'ont' : 'a'} déjà rendu ` +
+          `${formatMontantFcfa(v.rendu)} au client pour la facture ${v.numero} : l’argent reçu pour cette vente ` +
+          `ne peut pas descendre sous ce montant (il serait de ${formatMontantFcfa(v.recu)}).`,
+        'ARGENT_DEJA_RENDU'
+      );
+    }
+  }
 }
 
 /**
@@ -213,27 +269,78 @@ export class PaiementService {
         throw businessError(422, `Montant (${montantNum}) dépasse le reste dû (${remainingDue})`);
       }
 
-      // Resolve magasin / session for caisse
+      // Lot 13-D1 : l'argent entre dans le tiroir où il est posé. La facture garde
+      // sa boutique ; le paiement (`paiements.magasin_id`, session) est celui de
+      // la boutique de l'encaisseur. Avant : la caisse de la boutique de la
+      // facture, même quand le vendeur encaissait à l'autre bout de la ville
+      // (MAG-1 +6 300, MAG-2 0 alors que l'argent était à MAG-2).
+      const acteur = userId ? await acteurDe(userId, client) : null;
+      const partout = !acteur || acteur.role === 'admin' || acteur.role === 'manager';
+      const boutiques = partout ? null : await boutiquesDeVente(acteur!, client);
+      let encaisseLocationId: number | null = locationId ?? null;
+      let effectiveSessionCaisseId: number | null = null;
       let effectiveMagasinId: number | null = null;
-      if (locationId) {
-        const { rows: magRows } = await client.query(
-          'SELECT id FROM magasins WHERE location_id = $1 LIMIT 1',
-          [locationId]
+
+      if (session_caisse_id) {
+        // Session nommée par l'écran : ouverte, et d'une boutique de l'encaisseur.
+        const { rows: sessRows } = await client.query(
+          `SELECT s.id, s.statut, s.magasin_id, m.location_id, m.nom AS magasin_nom
+             FROM sessions_caisse s JOIN magasins m ON m.id = s.magasin_id
+            WHERE s.id = $1`,
+          [session_caisse_id]
         );
-        if (magRows.length > 0) effectiveMagasinId = magRows[0].id;
+        const sess = sessRows[0];
+        if (!sess) throw businessError(404, 'Session de caisse introuvable.');
+        if (sess.statut !== 'ouverte') {
+          throw businessError(409, `La caisse de ${sess.magasin_nom} est clôturée : encaissez sur une caisse ouverte.`, 'CAISSE_FERMEE');
+        }
+        if (boutiques && !boutiques.some((b) => b.id === Number(sess.location_id))) {
+          throw businessError(403, `Vous n’êtes pas affecté à ${sess.magasin_nom} : encaissez sur la caisse de votre boutique.`, 'HORS_AFFECTATION');
+        }
+        effectiveSessionCaisseId = Number(sess.id);
+        effectiveMagasinId = Number(sess.magasin_id);
+        encaisseLocationId = Number(sess.location_id);
+      } else {
+        if (boutiques) {
+          if (boutiques.length === 0) {
+            throw businessError(
+              403,
+              'Vous n’êtes affecté à aucune boutique : l’administrateur l’indique sur votre fiche (Utilisateurs).',
+              'AUCUNE_BOUTIQUE'
+            );
+          }
+          // Sa boutique si la facture en est ; sinon sa boutique par défaut.
+          if (!boutiques.some((b) => b.id === Number(locationId))) encaisseLocationId = boutiques[0].id;
+        }
+        if (encaisseLocationId) {
+          const { rows: magRows } = await client.query(
+            'SELECT id FROM magasins WHERE location_id = $1 LIMIT 1',
+            [encaisseLocationId]
+          );
+          if (magRows.length > 0) effectiveMagasinId = magRows[0].id;
+        }
+        if (effectiveMagasinId) {
+          const { rows: sessRows } = await client.query(
+            'SELECT id FROM sessions_caisse WHERE magasin_id = $1 AND statut = $2 LIMIT 1',
+            [effectiveMagasinId, 'ouverte']
+          );
+          if (sessRows.length > 0) effectiveSessionCaisseId = sessRows[0].id;
+        }
       }
 
-      let effectiveSessionCaisseId: number | null = session_caisse_id || null;
-      if (!effectiveSessionCaisseId && effectiveMagasinId) {
-        const { rows: sessRows } = await client.query(
-          'SELECT id FROM sessions_caisse WHERE magasin_id = $1 AND statut = $2 LIMIT 1',
-          [effectiveMagasinId, 'ouverte']
-        );
-        if (sessRows.length > 0) effectiveSessionCaisseId = sessRows[0].id;
-      }
+      const encaisseAilleurs = encaisseLocationId != null && locationId != null && Number(encaisseLocationId) !== Number(locationId);
+      const nomsBoutiques = encaisseAilleurs
+        ? (
+            await client.query('SELECT id, nom FROM stock_locations WHERE id = ANY($1::int[])', [[encaisseLocationId, locationId]])
+          ).rows.reduce((acc: Record<number, string>, r: { id: number; nom: string }) => ({ ...acc, [Number(r.id)]: r.nom }), {})
+        : {};
 
       if (methode_paiement === 'espece' && !effectiveSessionCaisseId) {
-        throw businessError(409, 'La caisse de ce magasin est fermée : ouvrez-la avant d’encaisser des espèces.', 'CAISSE_FERMEE');
+        const { rows: nomRows } = encaisseLocationId
+          ? await client.query('SELECT nom FROM stock_locations WHERE id = $1', [encaisseLocationId])
+          : { rows: [] as Array<{ nom: string }> };
+        const ou = nomRows[0]?.nom ? `de ${nomRows[0].nom}` : 'de ce magasin';
+        throw businessError(409, `La caisse ${ou} est fermée : ouvrez-la avant d’encaisser des espèces.`, 'CAISSE_FERMEE');
       }
 
       // Read before any payment row moves: acompte money the invoices already
@@ -369,12 +476,12 @@ export class PaiementService {
       const acomptesDisponibles = roundMoney(parseFloat(afterRows[0].acomptes_disponibles));
 
       const afterCommit = async () => {
-      await logAudit({
-        utilisateur_id: userId,
+      await AuditService.noter({
+        userId: userId,
         action: 'create',
-        table_name: 'paiements',
-        record_id: directPaiementId ?? applications[0]?.paiement_id ?? factureId,
-        new_values: {
+        table: 'paiements',
+        recordId: directPaiementId ?? applications[0]?.paiement_id ?? factureId,
+        apres: {
           facture_id: factureId,
           montant: montantNum,
           methode_paiement,
@@ -408,12 +515,17 @@ export class PaiementService {
         reste_du: resteDu,
         statut_facture: afterRows[0].statut,
         acomptes_disponibles: acomptesDisponibles,
-        message: describePayment({
-          direct: directMontant,
-          applied: appliedFromAcomptes,
-          methode: methode_paiement,
-          resteDu,
-        }),
+        message:
+          describePayment({
+            direct: directMontant,
+            applied: appliedFromAcomptes,
+            methode: methode_paiement,
+            resteDu,
+          }) +
+          (encaisseAilleurs && directMontant > 0
+            ? ` Encaissé à ${nomsBoutiques[Number(encaisseLocationId)]} pour une facture de ${nomsBoutiques[Number(locationId)]}.`
+            : ''),
+        encaisse_location_id: encaisseLocationId,
       };
       return { result, afterCommit };
     }
@@ -448,6 +560,12 @@ export class PaiementService {
 
       if (montant !== undefined && montant <= 0) {
         throw businessError(400, 'Le montant doit être supérieur à 0');
+      }
+
+      // Lot 05-B : la déduction d'un avoir n'est pas un paiement saisi ; elle
+      // se défait en annulant l'avoir.
+      if (payment.avoir_id) {
+        throw businessError(409, 'Déduction d’un avoir : annulez l’avoir, pas ce paiement.', 'PAIEMENT_AVOIR');
       }
 
       const changesFinancials =
@@ -487,6 +605,7 @@ export class PaiementService {
 
       // Before the row moves (D3: editing a payment never spends a deposit).
       const countedAcomptes = await ClientAllocationService.countedAcompteMoney(payment.tiers_id, client);
+      const renduAvant = await argentRenduParVente(client, payment.tiers_id);
 
       await client.query(
         `UPDATE paiements SET
@@ -503,15 +622,17 @@ export class PaiementService {
         transaction: client,
         acomptePoolCap: countedAcomptes,
       });
+      // Lot 05-B : l'argent déjà rendu par les avoirs d'une vente reste reçu.
+      refuserArgentRenduDepasse(renduAvant, await argentRenduParVente(client, payment.tiers_id));
 
       await client.query('COMMIT');
 
-      await logAudit({
-        utilisateur_id: userId,
+      await AuditService.noter({
+        userId: userId,
         action: 'update',
-        table_name: 'paiements',
-        record_id: id,
-        new_values: { montant, methode_paiement, reference, notes, date_paiement },
+        table: 'paiements',
+        recordId: id,
+        apres: { montant, methode_paiement, reference, notes, date_paiement },
       });
     } catch (error) {
       await client.query('ROLLBACK');
@@ -553,12 +674,18 @@ export class PaiementService {
         throw businessError(409, 'Paiement issu d\'un acompte — annulez l\'application d\'acompte, pas ce paiement');
       }
 
+      // Lot 05-B : la déduction d'un avoir se défait en annulant l'avoir.
+      if (payment.avoir_id) {
+        throw businessError(409, 'Déduction d’un avoir : annulez l’avoir, pas ce paiement.', 'PAIEMENT_AVOIR');
+      }
+
       // Closed accounting periods are immutable
       await checkPeriodIsOpen(new Date(payment.date_paiement), client);
 
       // Before the row goes (D3): deleting a payment reopens the invoice, and an
       // available deposit must not silently fill the gap.
       const countedAcomptes = await ClientAllocationService.countedAcompteMoney(payment.tiers_id, client);
+      const renduAvant = await argentRenduParVente(client, payment.tiers_id);
 
       // Reverse the till movement so the caisse balance stays true. Only an
       // open session can absorb the reversal — a closed one has been counted.
@@ -609,15 +736,17 @@ export class PaiementService {
         transaction: client,
         acomptePoolCap: countedAcomptes,
       });
+      // Lot 05-B : l'argent déjà rendu par les avoirs d'une vente reste reçu.
+      refuserArgentRenduDepasse(renduAvant, await argentRenduParVente(client, payment.tiers_id));
 
       await client.query('COMMIT');
 
-      await logAudit({
-        utilisateur_id: userId,
+      await AuditService.noter({
+        userId: userId,
         action: 'delete',
-        table_name: 'paiements',
-        record_id: id,
-        old_values: { facture_id: payment.facture_id, montant: payment.montant, methode_paiement: payment.methode_paiement },
+        table: 'paiements',
+        recordId: id,
+        avant: { facture_id: payment.facture_id, montant: payment.montant, methode_paiement: payment.methode_paiement },
       });
     } catch (error) {
       await client.query('ROLLBACK');

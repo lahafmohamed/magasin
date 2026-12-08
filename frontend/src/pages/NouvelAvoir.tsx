@@ -25,8 +25,10 @@ import { Label } from '@/components/ui/label';
 import { Money } from '@/components/ui/money';
 import { RequiredMark } from '@/components/ui/required-mark';
 import { Textarea } from '@/components/ui/textarea';
-import { getErrorMessage } from '@/utils/errors';
-import { toNumber } from '@/utils/format';
+import { getErrorCode, getErrorMessage } from '@/utils/errors';
+import { formatCurrency, toNumber } from '@/utils/format';
+import { arrondiFranc } from '@/utils/salesPrice';
+import type { Facture } from '@/types';
 import { SALES_MESSAGES as M, lineFieldLabel, plural } from '@/validation/salesForms';
 
 const ligneSchema = z.object({
@@ -67,6 +69,7 @@ interface RetourApi {
     produit_reference?: string | null;
     quantite: number | string;
     prix_unitaire: number | string;
+    total_ligne?: number | string | null;
   }>;
 }
 
@@ -134,8 +137,35 @@ const searchFactures = async (q: string): Promise<DocumentOption[]> => {
     }));
 };
 
+/**
+ * Lot 05-A/1 : ce que la facture peut encore créditer (`GET /factures/:id`,
+ * mêmes chiffres que le refus 422 `CREDIT_DEPASSE_FACTURE`).
+ */
+interface CreditFacture {
+  total: number;
+  credite: number;
+  reste: number;
+}
+
+function creditDe(
+  facture: Pick<Facture, 'total' | 'montant_credite' | 'reste_creditable'> | null | undefined
+): CreditFacture | null {
+  if (!facture || facture.reste_creditable == null) return null;
+  return {
+    total: toNumber(facture.total) ?? 0,
+    credite: toNumber(facture.montant_credite ?? 0) ?? 0,
+    reste: toNumber(facture.reste_creditable) ?? 0,
+  };
+}
+
+/** Montant d'une ligne d'avoir, au franc comme le serveur (lot 03-B). */
+const montantLigne = (l: Pick<LigneAvoir, 'quantite' | 'prix_unitaire'>) =>
+  arrondiFranc((Number.isFinite(l.quantite) ? l.quantite : 0) * (Number.isFinite(l.prix_unitaire) ? l.prix_unitaire : 0));
+
 /** Facture d'origine + son client, depuis l'API. */
-async function loadFactureWithClient(factureId: number): Promise<{ doc: DocumentOption; client: TiersPickerValue | null }> {
+async function loadFactureWithClient(
+  factureId: number
+): Promise<{ doc: DocumentOption; client: TiersPickerValue | null; credit: CreditFacture | null }> {
   const facture = await factureService.getById(factureId);
   const doc: DocumentOption = {
     id: facture.id,
@@ -147,7 +177,7 @@ async function loadFactureWithClient(factureId: number): Promise<{ doc: Document
   };
   const tiersId = facture.tiers_id ?? facture.client_id;
   const client = tiersId ? await tiersService.getById(tiersId) : null;
-  return { doc, client: client ?? null };
+  return { doc, client: client ?? null, credit: creditDe(facture) };
 }
 
 export default function NouvelAvoir() {
@@ -168,12 +198,14 @@ export default function NouvelAvoir() {
     prefilled ? 'loading' : 'idle'
   );
   const [prefillError, setPrefillError] = useState<unknown>(null);
+  const [credit, setCredit] = useState<CreditFacture | null>(null);
 
   const {
     control,
     register,
     handleSubmit,
     setValue,
+    setError,
     watch,
     reset,
     formState: { errors, isDirty, isSubmitted },
@@ -185,7 +217,9 @@ export default function NouvelAvoir() {
     defaultValues: {
       facture: null,
       tiers: null,
-      avoirType: 'retour',
+      // Lot 05-A/1 : un avoir libre est une remise ; « Retour marchandise »
+      // n'existe que pour l'avoir d'un retour (le serveur refuse les autres).
+      avoirType: 'remise_commerciale',
       retourId: null,
       notes: '',
       lignes: [EMPTY_LINE],
@@ -220,6 +254,7 @@ export default function NouvelAvoir() {
   const facture = useWatch({ control, name: 'facture' });
   const tiers = useWatch({ control, name: 'tiers' });
   const avoirType = useWatch({ control, name: 'avoirType' });
+  const retourId = useWatch({ control, name: 'retourId' });
   const watchedLignes = useWatch({ control, name: 'lignes' });
   const lignes = useMemo(() => (watchedLignes ?? []) as LigneAvoir[], [watchedLignes]);
 
@@ -228,6 +263,7 @@ export default function NouvelAvoir() {
     const seq = ++factureSeq.current;
     setValue('facture', doc, { shouldDirty: true, shouldValidate: isSubmitted });
     setValue('tiers', null);
+    setCredit(null);
     if (!doc) {
       setFactureState('idle');
       return;
@@ -235,9 +271,10 @@ export default function NouvelAvoir() {
     setFactureState('loading');
     setFactureError(null);
     try {
-      const { client } = await loadFactureWithClient(doc.id);
+      const { client, credit: creditFacture } = await loadFactureWithClient(doc.id);
       if (seq !== factureSeq.current) return;
       setValue('tiers', client, { shouldValidate: isSubmitted });
+      setCredit(creditFacture);
       setFactureState('ready');
     } catch (err) {
       if (seq !== factureSeq.current) return;
@@ -259,6 +296,7 @@ export default function NouvelAvoir() {
         const factureId = lignesRetour[0]?.facture_id ?? factureParam;
         const origin = factureId ? await loadFactureWithClient(factureId) : null;
         const client = origin?.client ?? (r.tiers_id ? await tiersService.getById(r.tiers_id) : null);
+        setCredit(origin?.credit ?? null);
         reset(
           {
             facture: origin?.doc ?? null,
@@ -268,14 +306,21 @@ export default function NouvelAvoir() {
             notes: '',
             lignes:
               lignesRetour.length > 0
-                ? lignesRetour.map((l) => ({
-                    produit_id: l.produit_id ?? null,
-                    description: [l.produit_nom, l.produit_reference ? `(${l.produit_reference})` : '']
-                      .filter(Boolean)
-                      .join(' '),
-                    quantite: toNumber(l.quantite) ?? 1,
-                    prix_unitaire: toNumber(l.prix_unitaire) ?? Number.NaN,
-                  }))
+                ? lignesRetour.map((l) => {
+                    const quantite = toNumber(l.quantite) ?? 1;
+                    const totalLigne = toNumber(l.total_ligne ?? null);
+                    return {
+                      produit_id: l.produit_id ?? null,
+                      description: [l.produit_nom, l.produit_reference ? `(${l.produit_reference})` : '']
+                        .filter(Boolean)
+                        .join(' '),
+                      quantite,
+                      // Le prix rendu de la ligne (lot 03-B : arrondi cumulé) : la
+                      // ligne de l'avoir fait exactement celle du retour.
+                      prix_unitaire:
+                        totalLigne != null && quantite > 0 ? totalLigne / quantite : (toNumber(l.prix_unitaire) ?? Number.NaN),
+                    };
+                  })
                 : [EMPTY_LINE],
           },
           { keepDefaultValues: true }
@@ -284,6 +329,7 @@ export default function NouvelAvoir() {
         const origin = await loadFactureWithClient(factureParam);
         setValue('facture', origin.doc);
         setValue('tiers', origin.client);
+        setCredit(origin.credit);
       }
       setPrefillState('ready');
     } catch (err) {
@@ -302,15 +348,26 @@ export default function NouvelAvoir() {
         {
           facture: draft.facture ?? null,
           tiers: draft.tiers ?? null,
-          avoirType: AVOIR_TYPES.includes(draft.avoirType) ? draft.avoirType : 'retour',
+          avoirType:
+            AVOIR_TYPES.includes(draft.avoirType) && draft.avoirType !== 'retour' ? draft.avoirType : 'remise_commerciale',
           retourId: null,
           notes: draft.notes ?? '',
           lignes: Array.isArray(draft.lignes) && draft.lignes.length > 0 ? draft.lignes : [EMPTY_LINE],
         },
         { keepDefaultValues: true }
       );
+      if (draft.facture?.id) void rafraichirCredit(draft.facture.id);
     }
     setShowDraftBanner(false);
+  };
+
+  /** Relit le crédit de la facture (brouillon repris, refus du serveur). */
+  const rafraichirCredit = async (factureId: number) => {
+    try {
+      setCredit(creditDe(await factureService.getById(factureId)));
+    } catch {
+      setCredit(null);
+    }
   };
 
   const discardDraft = () => {
@@ -318,14 +375,19 @@ export default function NouvelAvoir() {
     setShowDraftBanner(false);
   };
 
-  const total = useMemo(
-    () =>
-      lignes.reduce((sum, l) => {
-        const q = Number.isFinite(l.quantite) ? l.quantite : 0;
-        const p = Number.isFinite(l.prix_unitaire) ? l.prix_unitaire : 0;
-        return sum + q * p;
-      }, 0),
-    [lignes]
+  const total = useMemo(() => lignes.reduce((sum, l) => sum + montantLigne(l), 0), [lignes]);
+
+  // Lot 05-A/1 : au plus ce qui reste à créditer sur la facture ; l'avoir d'un
+  // retour, au plus le retour (sa part est déjà comptée dans le crédit).
+  const montantRetour = useMemo(() => {
+    if (!retour || !retourId || !Array.isArray(retour.lignes)) return null;
+    const parts = retour.lignes.map((l) => toNumber(l.total_ligne ?? null));
+    return parts.every((p) => p != null) ? parts.reduce((s: number, p) => s + (p ?? 0), 0) : null;
+  }, [retour, retourId]);
+  const plafond = retourId ? montantRetour : (credit?.reste ?? null);
+  const motifs = useMemo(
+    () => (retourId ? AVOIR_TYPE_OPTIONS : AVOIR_TYPE_OPTIONS.filter((o) => o.value !== 'retour')),
+    [retourId]
   );
 
   // --- Envoi -----------------------------------------------------------------------
@@ -339,6 +401,18 @@ export default function NouvelAvoir() {
 
   const onValid = async (values: AvoirFormValues) => {
     if (!values.facture || !values.tiers) return;
+    if (plafond != null && total > plafond) {
+      setError('lignes', {
+        type: 'plafond',
+        message: values.retourId
+          ? `L’avoir d’un retour ne dépasse pas le retour : ${formatCurrency(plafond)} au plus.`
+          : plafond > 0
+            ? `Il ne reste que ${formatCurrency(plafond)} à créditer sur la facture ${values.facture.numero} : réduisez l’avoir.`
+            : `La facture ${values.facture.numero} est déjà entièrement créditée : aucun avoir de plus.`,
+      });
+      focusById(ID.prix(0));
+      return;
+    }
     setSubmitting(true);
     try {
       const result = await creditNoteService.createManual({
@@ -355,13 +429,17 @@ export default function NouvelAvoir() {
         retour_id: values.retourId ?? undefined,
       });
       clear();
-      toast.success(result?.numero_avoir ? `Avoir ${result.numero_avoir} créé` : 'Avoir créé');
+      // Lot 05-B : la phrase du serveur dit ce qui a été déduit de la facture
+      // d'origine et ce qui reste sur l'avoir.
+      toast.success(result?.message || (result?.numero_avoir ? `Avoir ${result.numero_avoir} créé` : 'Avoir créé'));
       navigate(result?.avoir_id ? `/avoirs/${result.avoir_id}` : '/avoirs', {
         replace: true,
         state: { justCreated: true },
       });
     } catch (error) {
       toast.error(getErrorMessage(error, 'Impossible de créer l’avoir. Réessayez.'));
+      // Un autre avoir est passé entre-temps : le plafond affiché se met à jour.
+      if (getErrorCode(error) === 'CREDIT_DEPASSE_FACTURE') void rafraichirCredit(values.facture.id);
       setSubmitting(false);
     }
   };
@@ -436,6 +514,11 @@ export default function NouvelAvoir() {
           )}
         </SummaryItem>
         <SummaryItem label="Motif">{motifLabel}</SummaryItem>
+        {plafond != null && (
+          <SummaryItem label={retourId ? 'Montant du retour' : 'Reste à créditer'} numeric>
+            <Money value={plafond} />
+          </SummaryItem>
+        )}
         {retour && (
           <SummaryItem label="Retour">
             <DocumentCode className="font-normal">{retour.numero_retour}</DocumentCode>
@@ -517,6 +600,26 @@ export default function NouvelAvoir() {
             </div>
           )}
           {facture && !tiers && <FieldError id="avoir-tiers">{errors.tiers?.message}</FieldError>}
+
+          {/* Lot 05-A/1 : ce que la facture peut encore créditer, dit avant la saisie. */}
+          {facture && credit && !retourId && (
+            credit.reste > 0 ? (
+              <p className="text-sm text-muted-foreground">
+                Reste à créditer sur cette facture : <Money value={credit.reste} className="font-medium text-foreground" />
+                {credit.credite > 0 && (
+                  <>
+                    {' '}
+                    (déjà crédité : <Money value={credit.credite} />)
+                  </>
+                )}
+              </p>
+            ) : (
+              <InlineNotice tone="warning">
+                La facture <DocumentCode>{facture.numero}</DocumentCode> est déjà entièrement créditée : un nouvel avoir y
+                serait refusé.
+              </InlineNotice>
+            )
+          )}
         </CardContent>
       </Card>
 
@@ -538,7 +641,7 @@ export default function NouvelAvoir() {
                 hideLabel
                 value={field.value}
                 onValueChange={field.onChange}
-                options={AVOIR_TYPE_OPTIONS}
+                options={motifs}
                 size="touch"
               />
             )}
@@ -630,7 +733,7 @@ export default function NouvelAvoir() {
                       <FieldError id={ID.prix(index)}>{lineErrors?.prix_unitaire?.message}</FieldError>
                     </>
                   ),
-                  total: <Money value={q * p} className="font-medium" />,
+                  total: <Money value={arrondiFranc(q * p)} className="font-medium" />,
                   retirer:
                     fields.length > 1 ? (
                       <Button

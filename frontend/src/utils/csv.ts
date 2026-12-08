@@ -1,15 +1,27 @@
 /**
- * Escape a single CSV cell: neutralize formula injection, then wrap in quotes and
- * double any embedded quotes so values with commas, quotes, or newlines don't
- * corrupt the file.
+ * Exports CSV pour Excel français (lot 12-F, D8 de la fiche 12).
  *
- * Formula injection: Excel/Sheets execute a cell whose text starts with = + - @
- * (or a leading tab/CR) even when it is CSV-quoted. Prefix a single quote so the
- * value is rendered as literal text. User-entered names/notes reach these exports.
+ * - Séparateur point-virgule : avec la virgule, Excel français ouvrait tout le
+ *   fichier dans une seule colonne.
+ * - Un nombre (`typeof value === 'number'`) s'écrit nu, avec une virgule
+ *   décimale : Excel le lit comme un nombre, une perte de « -72000 » reste
+ *   additionnable. Les appelants passent donc `Number(…)` pour un montant ou une
+ *   quantité (une valeur NUMERIC arrive de l'API en texte). Références,
+ *   codes-barres et téléphones restent du texte : ils gardent leurs chiffres.
+ * - Protection contre les formules : Excel exécute une cellule dont le texte
+ *   commence par = + - @ (ou une tabulation, un retour chariot), même entre
+ *   guillemets ; on la préfixe d'une apostrophe pour qu'elle reste du texte.
+ *   Un texte qui n'est qu'un nombre (`/^-?\d+([.,]\d+)?$/`) n'est jamais
+ *   préfixé : « -6 » n'est pas une formule.
  */
+const NOMBRE = /^-?\d+([.,]\d+)?$/;
+
 function escapeCell(value: unknown): string {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value).replace('.', ',') : '""';
+  }
   let s = value === null || value === undefined ? '' : String(value);
-  if (/^[=+\-@\t\r]/.test(s)) {
+  if (/^[=+\-@\t\r]/.test(s) && !NOMBRE.test(s)) {
     s = `'${s}`;
   }
   return `"${s.replace(/"/g, '""')}"`;
@@ -19,9 +31,9 @@ function escapeCell(value: unknown): string {
  * Build CSV text from a header row and data rows (every cell properly escaped).
  */
 export function toCsv(headers: string[], rows: unknown[][]): string {
-  const lines = [headers.map(escapeCell).join(',')];
+  const lines = [headers.map(escapeCell).join(';')];
   for (const row of rows) {
-    lines.push(row.map(escapeCell).join(','));
+    lines.push(row.map(escapeCell).join(';'));
   }
   return lines.join('\r\n');
 }

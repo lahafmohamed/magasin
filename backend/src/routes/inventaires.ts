@@ -3,6 +3,7 @@ import { InventaireController } from '../controllers/InventaireController';
 import { authenticate, authorize } from '../middleware/auth';
 import { validateBody, validateQuery } from '../middleware/validation';
 import {
+  apercuInventaireQuerySchema,
   compterInventaireSchema,
   createInventaireSchema,
   inventaireLignesQuerySchema,
@@ -35,6 +36,13 @@ router.post(
   InventaireController.compter
 );
 router.delete('/:id/lignes/:ligneId/comptage', authorize(COMPTEURS), InventaireController.effacerComptage);
+// Lot 12-B : ce que la validation fera, en unités et en francs, sans rien écrire.
+router.get(
+  '/:id/apercu',
+  authorize(RESPONSABLES),
+  validateQuery(apercuInventaireQuerySchema),
+  InventaireController.apercu
+);
 router.post('/:id/valider', authorize(RESPONSABLES), validateBody(validerInventaireSchema), InventaireController.valider);
 router.post('/:id/annuler', authorize(RESPONSABLES), InventaireController.annuler);
 

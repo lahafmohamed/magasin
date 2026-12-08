@@ -1,11 +1,13 @@
 import pool from '../db/connection';
 import { businessError } from '../utils/errors';
+import { AuditService } from './AuditService';
 import { checkPeriodIsOpen } from './PeriodService';
 import { caisseMagasinService } from './CaisseMagasinService';
 import { ClientAllocationService } from './ClientAllocationService';
 import { PAYMENT_METHODS, PaymentMethod, toPaiementMethod } from '../utils/paymentMethods';
 import { SupplierAllocationService, SupplierAllocationResult } from './SupplierAllocationService';
 import { mouvementLibelle, tiersNomSql } from '../utils/caisseLibelle';
+import { acteurDe, boutiquesDeVente } from './StockMagasinService';
 
 const CASH_METHODS: PaymentMethod[] = ['espece'];
 
@@ -186,6 +188,30 @@ export class AcompteService {
         }
       }
 
+      // Lot 13-D1 : un vendeur ou un caissier encaisse un acompte dans le
+      // tiroir de sa boutique, jamais dans celui d'une autre.
+      if (isClient && userId && (effectiveSessionId || effectiveMagasinId)) {
+        const { rows: lieu } = effectiveSessionId
+          ? await client.query(
+              'SELECT m.location_id, m.nom FROM sessions_caisse s JOIN magasins m ON m.id = s.magasin_id WHERE s.id = $1',
+              [effectiveSessionId]
+            )
+          : await client.query('SELECT location_id, nom FROM magasins WHERE id = $1', [effectiveMagasinId]);
+        const acteur = await acteurDe(userId, client);
+        if (lieu.length > 0 && acteur.role !== 'admin' && acteur.role !== 'manager') {
+          const boutiques = await boutiquesDeVente(acteur, client);
+          if (!boutiques.some((b) => b.id === Number(lieu[0].location_id))) {
+            throw businessError(
+              403,
+              boutiques.length === 0
+                ? 'Vous n’êtes affecté à aucune boutique : l’administrateur l’indique sur votre fiche (Utilisateurs).'
+                : `Vous n’êtes pas affecté à ${lieu[0].nom} : encaissez sur la caisse de votre boutique.`,
+              boutiques.length === 0 ? 'AUCUNE_BOUTIQUE' : 'HORS_AFFECTATION'
+            );
+          }
+        }
+      }
+
       // Insert acompte (montant_restant = montant)
       const { rows: acompteRows } = await client.query(
         `INSERT INTO ${acompteTable} (
@@ -248,6 +274,25 @@ export class AcompteService {
         });
       }
 
+      // Lot 26-A1 : trace dans la transaction (avant : aucune ligne).
+      await AuditService.trace(client, {
+        userId,
+        action: 'create',
+        table: acompteTable,
+        recordId: acompte.id,
+        documentNumero: `${isClient ? 'ACO' : 'ACOF'}-${acompte.id}`,
+        montant: montantNum,
+        motif: notes || null,
+        magasinId: mouvement?.magasin_id ?? effectiveMagasinId,
+        apres: {
+          tiers_id: tiersId,
+          tiers: tiersRows[0].nom,
+          methode_paiement,
+          reference_number: reference_number || null,
+          mouvement_caisse_id: mouvement?.id ?? null,
+        },
+      });
+
       await client.query('COMMIT');
       return { idempotent: false, acompte, mouvement_caisse_id: mouvement?.id ?? null, allocation };
     } catch (error) {
@@ -300,6 +345,12 @@ export class AcompteService {
         throw businessError(404, 'Acompte introuvable');
       }
       const acompte = acRows[0];
+      // Lot 04-B : seul l'argent d'acompte que les factures comptaient déjà (état
+      // d'avant 2026-07-18) peut repartir dans le recalcul. Sans ce plafond,
+      // appliquer 10 000 sur un acompte de 50 000 dépensait aussi les 40 000
+      // restants sur les autres factures, et rembourser 10 000 en dépensait le reste.
+      // Lu AVANT toute écriture de paiement.
+      const acompteDejaCompte = await ClientAllocationService.countedAcompteMoney(acompte.tiers_id, client);
       const montantNum = Number(montant);
       const acRestant = this.assertAcompteUsable(acompte, montantNum);
       void acRestant;
@@ -354,7 +405,19 @@ export class AcompteService {
           `Acompte n° ${acompteId} appliqué à ${facture.numero_facture}`, userId]
       );
 
-      await ClientAllocationService.recomputeClientAllocations(acompte.tiers_id, { transaction: client, userId });
+      await ClientAllocationService.recomputeClientAllocations(acompte.tiers_id, { transaction: client, userId, acomptePoolCap: acompteDejaCompte });
+
+      await AuditService.trace(client, {
+        userId,
+        action: 'appliquer',
+        table: 'acomptes_clients',
+        recordId: acompteId,
+        documentNumero: facture.numero_facture,
+        montant: montantNum,
+        magasinId: magasinId ?? null,
+        avant: { acompte: `ACO-${acompteId}`, montant_restant: parseFloat(acompte.montant_restant) },
+        apres: { facture_id: factureId, paiement_id: payRows[0].id },
+      });
 
       await client.query('COMMIT');
       return {
@@ -393,6 +456,12 @@ export class AcompteService {
         throw businessError(404, 'Acompte introuvable');
       }
       const acompte = acRows[0];
+      // Lot 04-B : seul l'argent d'acompte que les factures comptaient déjà (état
+      // d'avant 2026-07-18) peut repartir dans le recalcul. Sans ce plafond,
+      // appliquer 10 000 sur un acompte de 50 000 dépensait aussi les 40 000
+      // restants sur les autres factures, et rembourser 10 000 en dépensait le reste.
+      // Lu AVANT toute écriture de paiement.
+      const acompteDejaCompte = await ClientAllocationService.countedAcompteMoney(acompte.tiers_id, client);
       const montantNum = Number(montant);
       const acRestant = this.assertAcompteUsable(acompte, montantNum);
 
@@ -437,7 +506,25 @@ export class AcompteService {
           `Remboursement de l’acompte n° ${acompteId}`, userId]
       );
 
-      await ClientAllocationService.recomputeClientAllocations(acompte.tiers_id, { transaction: client, userId });
+      await ClientAllocationService.recomputeClientAllocations(acompte.tiers_id, { transaction: client, userId, acomptePoolCap: acompteDejaCompte });
+
+      await AuditService.trace(client, {
+        userId,
+        action: 'rembourser',
+        table: 'acomptes_clients',
+        recordId: acompteId,
+        documentNumero: `ACO-${acompteId}`,
+        montant: montantNum,
+        magasinId: mouvement.magasin_id ?? null,
+        avant: { montant_restant: acRestant, statut: acompte.statut },
+        apres: {
+          montant_restant: Math.max(0, newRestant),
+          statut: newStatut,
+          methode_paiement,
+          mouvement_caisse_id: mouvement.id,
+          tiers: acompte.tiers_nom,
+        },
+      });
 
       await client.query('COMMIT');
       return {
@@ -546,6 +633,18 @@ export class AcompteService {
           `Acompte fournisseur n° ${acompteId} appliqué à ${facture.numero_facture_interne}`, userId]
       );
 
+      await AuditService.trace(client, {
+        userId,
+        action: 'appliquer',
+        table: 'acomptes_fournisseur',
+        recordId: acompteId,
+        documentNumero: facture.numero_facture_interne,
+        montant: montantNum,
+        magasinId: acompte.magasin_id ?? null,
+        avant: { acompte: `ACOF-${acompteId}`, montant_restant: parseFloat(acompte.montant_restant) },
+        apres: { facture_fournisseur_id: factureId, paiement_id: payRows[0].id },
+      });
+
       await client.query('COMMIT');
       return {
         acompte_id: acompteId,
@@ -624,6 +723,24 @@ export class AcompteService {
         [acompte.tiers_id, acompteId, `REMB-ACOF-${acompteId}`, montantNum,
           `Remboursement de l’acompte fournisseur n° ${acompteId}`, userId]
       );
+
+      await AuditService.trace(client, {
+        userId,
+        action: 'rembourser',
+        table: 'acomptes_fournisseur',
+        recordId: acompteId,
+        documentNumero: `ACOF-${acompteId}`,
+        montant: montantNum,
+        magasinId: mouvement.magasin_id ?? null,
+        avant: { montant_restant: acRestant, statut: acompte.statut },
+        apres: {
+          montant_restant: Math.max(0, newRestant),
+          statut: newStatut,
+          methode_paiement,
+          mouvement_caisse_id: mouvement.id,
+          tiers: acompte.tiers_nom,
+        },
+      });
 
       await client.query('COMMIT');
       return {

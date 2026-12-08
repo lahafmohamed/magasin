@@ -22,6 +22,7 @@ vi.mock('../../services/api', () => ({
     create: vi.fn(),
     getStockHistory: vi.fn(),
     getPurchaseInfo: vi.fn(),
+    corrigerCout: vi.fn(),
   },
   stockLocationService: { getAll: vi.fn(), getStockLevels: vi.fn() },
   caisseService: { getMagasins: vi.fn() },
@@ -29,6 +30,9 @@ vi.mock('../../services/api', () => ({
 }));
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } }));
+
+vi.mock('@/utils/csv', () => ({ downloadCsv: vi.fn() }));
+import { downloadCsv } from '@/utils/csv';
 
 const confirmMock = vi.fn();
 vi.mock('@/components/ui/confirm-dialog', () => ({ useConfirm: () => confirmMock }));
@@ -119,34 +123,140 @@ describe('Inventaire', () => {
     await user.type(within(dialog).getByLabelText(/Quantité à retirer/), '10');
     expect(await within(dialog).findByText('Seulement 4 en stock')).toBeInTheDocument();
 
-    await user.type(within(dialog).getByLabelText(/Motif/), 'Casse');
+    // Lot 12-D : le motif se choisit dans une liste, il est obligatoire.
+    await user.click(within(dialog).getByRole('button', { name: 'Ajuster le stock' }));
+    expect(await within(dialog).findByText('Choisissez le motif de l’ajustement.')).toBeInTheDocument();
+    expect(produitService.addStockMovement).not.toHaveBeenCalled();
+    // Un retrait ne propose pas « Article retrouvé ».
+    expect(within(dialog).queryByRole('radio', { name: 'Article retrouvé' })).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('radio', { name: 'Casse' }));
     await user.click(within(dialog).getByRole('button', { name: 'Ajuster le stock' }));
     expect(await within(dialog).findByText(/rendrait le stock de « Clavier USB » négatif/)).toBeInTheDocument();
     expect(produitService.addStockMovement).not.toHaveBeenCalled();
 
-    // Quantité correcte mais motif vidé : le motif est obligatoire.
+    // Aperçu 4 → 2, puis une perte tracée avec son motif et sa précision.
     await user.clear(within(dialog).getByLabelText(/Quantité à retirer/));
     await user.type(within(dialog).getByLabelText(/Quantité à retirer/), '2');
-    await user.clear(within(dialog).getByLabelText(/Motif/));
-    await user.click(within(dialog).getByRole('button', { name: 'Ajuster le stock' }));
-    expect(await within(dialog).findByText(/Indiquez le motif/)).toBeInTheDocument();
-    expect(produitService.addStockMovement).not.toHaveBeenCalled();
-
-    // Aperçu 4 → 2, puis mouvement tracé avec son motif.
     expect(within(dialog).getByText('Clavier USB').closest('li')).toHaveTextContent(/4.*2/);
-    await user.type(within(dialog).getByLabelText(/Motif/), 'Casse en rayon');
+    await user.type(within(dialog).getByLabelText(/Précision/), 'Casse en rayon');
     await user.click(within(dialog).getByRole('button', { name: 'Ajuster le stock' }));
 
     await waitFor(() =>
       expect(produitService.addStockMovement).toHaveBeenCalledWith(10, {
-        type_mouvement: 'ajustement',
+        type_mouvement: 'perte',
         quantite: -2,
         location_id: 1,
+        motif_code: 'casse',
         raison: 'Casse en rayon',
       })
     );
     // Parcours complet au clavier (une trentaine de frappes) : sous la charge de
     // la suite entière il dépasse le délai par défaut de 5 s.
+  }, 20_000);
+
+  it('lot 15-A : l’export donne le coût moyen et la valeur au coût du site filtré', async () => {
+    const user = userEvent.setup();
+    vi.mocked(produitService.getAll).mockResolvedValue({
+      data: [{ ...PRODUITS[0], stock: 22, prix_achat: '4000.00', cout_moyen: 1590.91, valeur_stock: 35000.02 }],
+      pagination: { total: 1, totalPages: 1 },
+    });
+    renderPage('/inventaire?location_id=1');
+    await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+
+    await user.click(screen.getByRole('button', { name: /Exporter en CSV/ }));
+    await waitFor(() => expect(downloadCsv).toHaveBeenCalled());
+    const [, headers, lines] = vi.mocked(downloadCsv).mock.calls[0] as [string, string[], unknown[][]];
+    expect(headers).toContain('Coût moyen');
+    expect(headers).toContain('Valeur au coût');
+    expect(headers).not.toContain('Prix d’achat');
+    const ligne = Object.fromEntries(headers.map((h, i) => [h, lines[0][i]]));
+    // Le coût du site (1 590,91), pas le prix d'achat du dernier site modifié (4 000).
+    // Lot 12-F : des nombres, pour qu'Excel les additionne (virgule décimale à l'écriture).
+    expect(ligne['Coût moyen']).toBe(1590.91);
+    expect(ligne['Valeur au coût']).toBe(35000.02);
+    expect(ligne['Stock']).toBe(22);
+  });
+
+  it('lot 12-A : « Fixer à » envoie le stock voulu et le stock lu ; stock changé → relu au serveur', async () => {
+    const user = userEvent.setup();
+    vi.mocked(produitService.addStockMovement).mockRejectedValueOnce({
+      response: {
+        status: 409,
+        data: {
+          success: false,
+          error: 'Le stock de « Clavier USB » à Dépôt Vridi est passé de 4 à 3 depuis l’ouverture de la fenêtre : vérifiez ce nouveau stock, puis recommencez.',
+          code: 'STOCK_MODIFIE',
+          stock_actuel: 3,
+        },
+      },
+    });
+    // La liste est filtrée sur le dépôt : le stock affiché vient de la liste.
+    renderPage('/inventaire?location_id=1');
+
+    await waitFor(() => expect(screen.getAllByLabelText('Sélectionner Clavier USB').length).toBeGreaterThan(0));
+    await user.click(screen.getAllByLabelText('Sélectionner Clavier USB')[0]);
+    await user.click(screen.getByRole('button', { name: 'Ajuster le stock' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(stockLocationService.getStockLevels).not.toHaveBeenCalled();
+
+    await user.click(within(dialog).getByRole('radio', { name: /Fixer à/ }));
+    await user.type(within(dialog).getByLabelText(/Nouveau stock/), '2');
+    await user.click(within(dialog).getByRole('radio', { name: 'Erreur de saisie' }));
+    await user.type(within(dialog).getByLabelText(/Précision/), 'Recomptage');
+    // Une vente est passée : le serveur a 3.
+    vi.mocked(stockLocationService.getStockLevels).mockResolvedValue([{ produit_id: 10, quantite: 3 }]);
+    await user.click(within(dialog).getByRole('button', { name: 'Ajuster le stock' }));
+
+    await waitFor(() =>
+      expect(produitService.addStockMovement).toHaveBeenCalledWith(10, {
+        type_mouvement: 'ajustement',
+        fixer_a: 2,
+        stock_lu: 4,
+        location_id: 1,
+        motif_code: 'erreur',
+        raison: 'Recomptage',
+      })
+    );
+    expect(await within(dialog).findByText(/est passé de 4 à 3/)).toBeInTheDocument();
+    // Le stock est relu au serveur : l'aperçu repart du vrai chiffre.
+    await waitFor(() => expect(stockLocationService.getStockLevels).toHaveBeenCalledWith(1));
+    await waitFor(() => expect(within(dialog).getByText('Clavier USB').closest('li')).toHaveTextContent(/3.*2/));
+  }, 20_000);
+
+  it('lot 12-A : inventaire en cours → le refus nomme l’inventaire et y mène', async () => {
+    const user = userEvent.setup();
+    vi.mocked(produitService.addStockMovement).mockRejectedValueOnce({
+      response: {
+        status: 409,
+        data: {
+          success: false,
+          error: 'Inventaire INV-2026-00003 en cours à Dépôt Vridi : corrigez le comptage de « Clavier USB » dans l’inventaire, l’écart sera appliqué à sa validation.',
+          code: 'INVENTAIRE_EN_COURS',
+          inventaire_id: 3,
+          inventaire_numero: 'INV-2026-00003',
+        },
+      },
+    });
+    renderPage();
+
+    await waitFor(() => expect(screen.getAllByLabelText('Sélectionner Clavier USB').length).toBeGreaterThan(0));
+    await user.click(screen.getAllByLabelText('Sélectionner Clavier USB')[0]);
+    await user.click(screen.getByRole('button', { name: 'Ajuster le stock' }));
+    const dialog = await screen.findByRole('dialog');
+    await waitFor(() => expect(stockLocationService.getStockLevels).toHaveBeenCalledWith(1));
+
+    await user.click(within(dialog).getByRole('radio', { name: /Retirer/ }));
+    await user.type(within(dialog).getByLabelText(/Quantité à retirer/), '1');
+    await user.click(within(dialog).getByRole('radio', { name: 'Casse' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Ajuster le stock' }));
+
+    const alerte = await within(dialog).findByRole('alert');
+    expect(alerte).toHaveTextContent(/Inventaire INV-2026-00003 en cours/);
+    expect(within(alerte).getByRole('link', { name: 'Ouvrir l’inventaire INV-2026-00003' })).toHaveAttribute(
+      'href',
+      '/inventaire-physique/3'
+    );
   }, 20_000);
 
   it('opens filtered on the location and low stock carried by a dashboard link', async () => {
@@ -188,6 +298,18 @@ describe('Inventaire', () => {
     expect(screen.getAllByRole('button', { name: 'Actions pour Clavier USB' }).length).toBeGreaterThan(0);
   });
 
+  it('lot 12-D : le dépôt compte dans un inventaire, il n’ajuste plus le stock', async () => {
+    const user = userEvent.setup();
+    auth.role = 'depot_staff';
+    renderPage();
+
+    await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+    expect(screen.queryByRole('button', { name: 'Ajuster le stock' })).not.toBeInTheDocument();
+    await user.click(screen.getAllByRole('button', { name: 'Actions pour Clavier USB' })[0]);
+    await screen.findByRole('menuitem', { name: /Modifier le produit/ });
+    expect(screen.queryByRole('menuitem', { name: /Ajuster le stock/ })).not.toBeInTheDocument();
+  });
+
   it('keeps sale prices for shop staff and purchase info for a manager', async () => {
     auth.role = 'manager';
     renderPage();
@@ -218,12 +340,131 @@ describe('Inventaire', () => {
     expect(within(dialog).queryByLabelText(/Prix d’achat/)).not.toBeInTheDocument();
     expect(within(dialog).getByText(/Les prix sont fixés par un gérant/)).toBeInTheDocument();
 
+    await user.type(within(dialog).getByLabelText(/Description/), 'Rangé en réserve');
     await user.click(within(dialog).getByRole('button', { name: /Enregistrer/ }));
     await waitFor(() => expect(produitService.update).toHaveBeenCalled());
     const payload = vi.mocked(produitService.update).mock.calls[0][1] as Record<string, unknown>;
     // L'API peut masquer les prix au dépôt : renvoyer 0 effacerait le vrai prix.
     expect(payload).not.toHaveProperty('prix_vente');
     expect(payload).not.toHaveProperty('prix_achat');
+  });
+
+  const ouvrirFiche = async (user: ReturnType<typeof userEvent.setup>) => {
+    await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+    await user.click(screen.getAllByRole('button', { name: 'Actions pour Clavier USB' })[0]);
+    await user.click(await screen.findByRole('menuitem', { name: /Modifier le produit/ }));
+    return screen.findByRole('dialog');
+  };
+
+  it('lot 10-B : la fiche n’envoie que ce qui a changé, avec la date lue à l’ouverture', async () => {
+    const user = userEvent.setup();
+    auth.role = 'manager';
+    vi.mocked(produitService.getAll).mockResolvedValue({
+      data: [{ ...PRODUITS[0], prix_achat: '127688.89', updated_at: '2026-12-05T10:00:00.123Z', cout_modifiable: false }],
+      pagination: { total: 1, totalPages: 1 },
+    });
+    vi.mocked(produitService.getById).mockResolvedValue({ ...PRODUITS[0], fournisseur_id: null } as never);
+    vi.mocked(produitService.update).mockResolvedValue(undefined);
+    vi.mocked(tiersService.getAll).mockResolvedValue([]);
+    renderPage();
+    const dialog = await ouvrirFiche(user);
+
+    // Stock valorisé : le coût se lit, il ne se saisit plus.
+    expect(within(dialog).queryByLabelText(/Prix d’achat/)).not.toBeInTheDocument();
+    expect(within(dialog).getByText('Coût moyen')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Corriger le coût' })).toBeInTheDocument();
+
+    await user.type(within(dialog).getByLabelText(/Description/), 'Touches silencieuses');
+    await user.click(within(dialog).getByRole('button', { name: /Enregistrer/ }));
+    await waitFor(() => expect(produitService.update).toHaveBeenCalled());
+    const [id, payload, options] = vi.mocked(produitService.update).mock.calls[0];
+    expect(id).toBe(10);
+    expect(payload).toEqual({ description: 'Touches silencieuses' });
+    expect(options).toEqual({ version: '2026-12-05T10:00:00.123Z' });
+  });
+
+  it('lot 10-B : prix de vente sous le coût signalé ; coût à renseigner dans la liste', async () => {
+    const user = userEvent.setup();
+    auth.role = 'manager';
+    vi.mocked(produitService.getAll).mockResolvedValue({
+      data: [{ ...PRODUITS[0], prix_achat: '0', cout_modifiable: true, cout_a_renseigner: true }],
+      pagination: { total: 1, totalPages: 1 },
+    });
+    vi.mocked(produitService.getById).mockResolvedValue({ ...PRODUITS[0], fournisseur_id: null } as never);
+    vi.mocked(tiersService.getAll).mockResolvedValue([]);
+    renderPage();
+    await waitFor(() => expect(screen.getAllByText('Coût à renseigner').length).toBeGreaterThan(0));
+    const dialog = await ouvrirFiche(user);
+    expect(within(dialog).getByText(/Du stock est sans coût/)).toBeInTheDocument();
+
+    const achat = within(dialog).getByLabelText(/Prix d’achat/);
+    await user.clear(achat);
+    await user.type(achat, '9000');
+    expect(within(dialog).getByText(/Sous le coût \(9\s000\sFCFA\) : chaque vente perd de l’argent/)).toBeInTheDocument();
+  });
+
+  it('lot 10-B : « Corriger le coût » montre l’effet puis corrige avec un motif', async () => {
+    const user = userEvent.setup();
+    auth.role = 'manager';
+    vi.mocked(produitService.getAll).mockResolvedValue({
+      data: [{ ...PRODUITS[0], prix_achat: '10000', updated_at: '2026-12-05T10:00:00.000Z', cout_modifiable: false }],
+      pagination: { total: 1, totalPages: 1 },
+    });
+    vi.mocked(produitService.getById).mockResolvedValue({ ...PRODUITS[0], fournisseur_id: null } as never);
+    vi.mocked(tiersService.getAll).mockResolvedValue([]);
+    const effet = {
+      produit_id: 10, reference: 'CLV-001', nom: 'Clavier USB', quantite: 20, cout_avant: 10000, cout_apres: 1000,
+      valeur_avant: 200000, valeur_apres: 20000, ecart: -180000, sites: [],
+    };
+    vi.mocked(produitService.corrigerCout).mockImplementation(async (_id, p) => ({ ...effet, apercu: Boolean(p.apercu) }));
+    renderPage();
+    const fiche = await ouvrirFiche(user);
+    await user.click(within(fiche).getByRole('button', { name: 'Corriger le coût' }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Corriger le coût' });
+    await user.type(within(dialog).getByLabelText(/Nouveau coût unitaire/), '1000');
+    expect(await within(dialog).findByText(/Valeur de 20 pièces/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/180\s000\sFCFA/)).toBeInTheDocument();
+    expect(produitService.corrigerCout).toHaveBeenCalledWith(10, { cout: 1000, apercu: true });
+
+    // Sans motif : rien n'est écrit.
+    await user.click(within(dialog).getByRole('button', { name: 'Corriger le coût' }));
+    expect(within(dialog).getByText(/Dites pourquoi le coût change/)).toBeInTheDocument();
+    expect(produitService.corrigerCout).not.toHaveBeenCalledWith(10, expect.objectContaining({ motif: expect.anything() }));
+
+    await user.type(within(dialog).getByLabelText(/Motif/), 'Faute de saisie');
+    await user.click(within(dialog).getByRole('button', { name: 'Corriger le coût' }));
+    await waitFor(() =>
+      expect(produitService.corrigerCout).toHaveBeenCalledWith(10, { cout: 1000, motif: 'Faute de saisie' })
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Corriger le coût' })).not.toBeInTheDocument());
+  });
+
+  it('lot 15-C : l’historique donne la valeur et l’auteur ; une réévaluation n’affiche pas de quantité', async () => {
+    const user = userEvent.setup();
+    vi.mocked(produitService.getStockHistory).mockResolvedValue([
+      {
+        id: 2, type_mouvement: 'reevaluation', quantite: 0, stock_avant: 5, stock_apres: 5,
+        raison: 'Coût corrigé à 1 600 F', location_id: 2, date_mouvement: '2026-12-05T10:00:00Z',
+        valeur: 1500, utilisateur_nom: 'Awa Koné',
+      },
+      {
+        id: 1, type_mouvement: 'vente', quantite: -3, stock_avant: 8, stock_apres: 5,
+        raison: null, location_id: 2, date_mouvement: '2026-12-04T10:00:00Z', valeur: -3750, utilisateur_nom: 'Salif',
+      },
+    ]);
+    renderPage();
+    await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+    await user.click(screen.getAllByRole('button', { name: 'Actions pour Clavier USB' })[0]);
+    await user.click(await screen.findByRole('menuitem', { name: /Historique du stock/ }));
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText('Réévaluation du coût')).toBeInTheDocument();
+    expect(within(dialog).getByText(/Awa Koné/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Valeur : \+1 500/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Valeur : −3 750/)).toBeInTheDocument();
+    // La réévaluation ne change pas la quantité : ni « 0 » ni « Stock : 5 → 5 ».
+    expect(within(dialog).queryByText('Stock : 5 → 5')).not.toBeInTheDocument();
+    expect(within(dialog).getByText('Stock : 8 → 5')).toBeInTheDocument();
   });
 
   it('says « Non stocké ici » for a product never stocked at the chosen location', async () => {
@@ -243,5 +484,72 @@ describe('Inventaire', () => {
     expect(within(row('Clavier USB')).queryByText('Rupture')).not.toBeInTheDocument();
     // Stocké ici et à zéro : c'est bien une rupture.
     expect(within(row('Souris sans fil')).getByText('Rupture')).toBeInTheDocument();
+  });
+
+  // Lot 05-C/2 : le « Défectueux » de chaque boutique se filtre à l'Inventaire.
+  const DEFECTUEUX = {
+    id: 5,
+    code: 'DEF-MAG-PLT',
+    nom: 'Défectueux · Hitek Plateau',
+    actif: true,
+    est_principal: false,
+    location_type: 'defectueux',
+    boutique_id: 2,
+  };
+  /** Les arguments du dernier `produitService.getAll` ([2] = « Stock bas », [7] = emplacement). */
+  const dernierAppel = () => {
+    const calls = vi.mocked(produitService.getAll).mock.calls;
+    return calls[calls.length - 1];
+  };
+
+  it('lot 05-C/2 : filtré sur un Défectueux, la quantité seule — ni « Stock bas » ni sa puce', async () => {
+    auth.role = 'manager';
+    vi.mocked(stockLocationService.getAll).mockResolvedValue([...LOCATIONS, DEFECTUEUX]);
+    renderPage('/inventaire?location_id=5');
+
+    await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+    // Stock 4 sous le minimum de 5 : dans une boutique, ce serait « Stock bas ».
+    const ligne = screen.getAllByText('Clavier USB')[0].closest('tr') as HTMLElement;
+    expect(within(ligne).getByText('4')).toBeInTheDocument();
+    expect(within(ligne).queryByText('Stock bas')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Stock bas/ })).not.toBeInTheDocument();
+    expect(dernierAppel()?.[2]).toBe(false);
+    expect(dernierAppel()?.[7]).toBe(5);
+  });
+
+  it('lot 05-C/2 : un lien « Stock bas » vers un Défectueux ne filtre rien', async () => {
+    auth.role = 'manager';
+    vi.mocked(stockLocationService.getAll).mockResolvedValue([...LOCATIONS, DEFECTUEUX]);
+    renderPage('/inventaire?location_id=5&low_stock=true');
+
+    await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+    await waitFor(() => expect(dernierAppel()?.[2]).toBe(false));
+    expect(screen.queryByRole('button', { name: /Effacer les filtres/ })).not.toBeInTheDocument();
+  });
+
+  it('lot 05-C/2 : un Défectueux vide dit d’où viennent ses articles', async () => {
+    auth.role = 'manager';
+    vi.mocked(stockLocationService.getAll).mockResolvedValue([...LOCATIONS, DEFECTUEUX]);
+    vi.mocked(produitService.getAll).mockResolvedValue({ data: [], pagination: { total: 0, totalPages: 0 } });
+    renderPage('/inventaire?location_id=5');
+
+    expect(await screen.findByText('Aucun article dans « Défectueux · Hitek Plateau »')).toBeInTheDocument();
+    expect(screen.getByText('Un article rendu défectueux y entre à l’approbation de son retour')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Voir les retours' })).toBeInTheDocument();
+  });
+
+  it('lot 05-C/2 : depuis un Défectueux, un produit neuf range son stock initial dans la boutique', async () => {
+    const user = userEvent.setup();
+    auth.role = 'manager';
+    vi.mocked(stockLocationService.getAll).mockResolvedValue([...LOCATIONS, DEFECTUEUX]);
+    vi.mocked(tiersService.getAll).mockResolvedValue([]);
+    renderPage('/inventaire?location_id=5');
+
+    await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+    await user.click(screen.getByRole('button', { name: /Nouveau produit/ }));
+    const dialog = await screen.findByRole('dialog');
+    const emplacement = within(dialog).getByLabelText(/Emplacement du stock initial/);
+    expect(emplacement).toHaveTextContent('Hitek Plateau');
+    expect(emplacement).not.toHaveTextContent('Défectueux');
   });
 });

@@ -52,10 +52,19 @@ interface Transfer {
   source_nom: string | null;
   destination_nom: string | null;
   date_transfer: string;
-  /** Valeurs de l'ENUM `transfer_statut_new` : en_preparation | en_cours | livre | annule. */
+  /**
+   * Valeurs de l'ENUM `transfer_statut_new` : en_preparation | en_cours
+   * (expédié, en route) | livre (réceptionné) | annule | retourne (lot 13-E).
+   */
   statut: string;
   notes: string | null;
   created_at: string;
+  expedie_le?: string | null;
+  expedie_par_nom?: string | null;
+  recu_le?: string | null;
+  recu_par_nom?: string | null;
+  /** Le serveur dit si l'utilisateur réceptionne ce transfert (équipe de l'arrivée, gérant, admin). */
+  peut_recevoir?: boolean;
   /** Pas encore renvoyés par l'API (VB-TRF-04) : affichés dès qu'ils le seront. */
   demande_id?: number | null;
   demande_numero?: string | null;
@@ -68,6 +77,7 @@ interface TransferLine {
   reference: string | null;
   quantite_demandee: number;
   quantite_transferee: number | null;
+  quantite_recue?: number | null;
 }
 
 interface TransferDetail extends Transfer {
@@ -98,16 +108,17 @@ interface DraftLine {
 // Règles d'affichage
 // ---------------------------------------------------------------------------
 
-/** Seul un transfert en préparation peut encore être exécuté ou annulé (StockTransferService). */
+/** Un transfert en préparation s'expédie, s'exécute d'un coup ou s'annule (StockTransferService). */
 function isTransferActionable(statut: string | null | undefined): boolean {
   return statut === 'en_preparation';
 }
 
-/** Puces de filtre : le statut transitoire `en_cours` n'est jamais conservé en base (exécution atomique). */
-const TRANSFER_STATUS_CHIPS = [
-  { value: 'all', label: 'Tous' },
-  ...getStatusOptions('transfert', { exclude: ['en_cours'] }),
-];
+/** Expédié, pas encore reçu (lot 13-E). Un « en cours » d'avant la 129 n'a pas de date d'expédition. */
+function isEnRoute(t: Pick<Transfer, 'statut' | 'expedie_le'>): boolean {
+  return t.statut === 'en_cours' && Boolean(t.expedie_le);
+}
+
+const TRANSFER_STATUS_CHIPS = [{ value: 'all', label: 'Tous' }, ...getStatusOptions('transfert')];
 
 const plural = (n: number, one: string, many: string) => `${formatNumber(n)} ${n > 1 ? many : one}`;
 
@@ -784,28 +795,37 @@ function CreateTransferDialog({ open, onOpenChange, onCreated }: CreateTransferD
 // Détail d'un transfert (panneau latéral piloté par ?transfert=ID)
 // ---------------------------------------------------------------------------
 
+type TransferAction = 'ship' | 'execute' | 'cancel' | 'receive';
+
 interface TransferSheetProps {
   transferId: number | null;
-  /** Exécuter (`POST /stock-transfers/:id/complete`). */
+  /** Expédier (`POST /stock-transfers/:id/expedier`) : dépôt, gérant, admin. */
+  canShip: boolean;
+  /** Expédier et tout réceptionner d'un geste (`/complete`) : gérant, admin. */
   canExecute: boolean;
-  /** Annuler (`POST /stock-transfers/:id/cancel`) — permission distincte. */
+  /** Annuler (`/cancel`) — en route, la marchandise revient au départ. */
   canCancel: boolean;
-  busy: 'execute' | 'cancel' | null;
+  busy: TransferAction | null;
   reloadKey: number;
   onClose: () => void;
+  onShip: (t: Transfer) => void;
   onExecute: (t: Transfer) => void;
   onCancel: (t: Transfer) => void;
+  onReceive: (t: Transfer) => void;
 }
 
 function TransferSheet({
   transferId,
+  canShip,
   canExecute,
   canCancel,
   busy,
   reloadKey,
   onClose,
+  onShip,
   onExecute,
   onCancel,
+  onReceive,
 }: TransferSheetProps) {
   const canOpen = useRouteAccess();
   const [detail, setDetail] = useState<TransferDetail | null>(null);
@@ -831,8 +851,12 @@ function TransferSheet({
   }, [transferId, reloadKey, load]);
 
   const pendingTransfer = !!detail && isTransferActionable(detail.statut);
+  const enRoute = !!detail && isEnRoute(detail);
+  const showShip = pendingTransfer && canShip;
   const showExecute = pendingTransfer && canExecute;
-  const showCancel = pendingTransfer && canCancel;
+  const showReceive = enRoute && Boolean(detail?.peut_recevoir);
+  const showCancel = (pendingTransfer || enRoute) && canCancel;
+  const recu = detail?.statut === 'livre';
 
   return (
     <Sheet open={transferId !== null} onOpenChange={(open) => !open && onClose()}>
@@ -870,6 +894,18 @@ function TransferSheet({
                 <KeyValue label="Créé le">{formatDateTime(detail.created_at)}</KeyValue>
                 <KeyValue label="Départ">{detail.source_nom ?? '—'}</KeyValue>
                 <KeyValue label="Arrivée">{detail.destination_nom ?? '—'}</KeyValue>
+                {detail.expedie_le && (
+                  <KeyValue label="Expédié">
+                    {formatDateTime(detail.expedie_le)}
+                    {detail.expedie_par_nom ? ` par ${detail.expedie_par_nom}` : ''}
+                  </KeyValue>
+                )}
+                {detail.recu_le && (
+                  <KeyValue label="Réceptionné">
+                    {formatDateTime(detail.recu_le)}
+                    {detail.recu_par_nom ? ` par ${detail.recu_par_nom}` : ''}
+                  </KeyValue>
+                )}
                 {detail.demande_id && detail.demande_numero && (
                   <KeyValue label="Demande">
                     {canOpen(`/demandes/${detail.demande_id}`) ? (
@@ -900,7 +936,8 @@ function TransferSheet({
                     <TableRow>
                       <TableHead>Produit</TableHead>
                       <TableHead numeric>Demandé</TableHead>
-                      <TableHead numeric>Transféré</TableHead>
+                      <TableHead numeric>Expédié</TableHead>
+                      <TableHead numeric>Reçu</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -914,13 +951,30 @@ function TransferSheet({
                         </TableCell>
                         <TableCell numeric>{formatNumber(l.quantite_demandee)}</TableCell>
                         <TableCell numeric>
-                          {l.quantite_transferee == null || detail.statut !== 'livre' ? (
+                          {l.quantite_transferee == null || !(detail.expedie_le || recu) ? (
                             <>
                               <span aria-hidden="true">—</span>
-                              <span className="sr-only">Pas encore transféré</span>
+                              <span className="sr-only">Pas encore expédié</span>
                             </>
                           ) : (
                             formatNumber(l.quantite_transferee)
+                          )}
+                        </TableCell>
+                        <TableCell numeric>
+                          {!recu || l.quantite_recue == null ? (
+                            <>
+                              <span aria-hidden="true">—</span>
+                              <span className="sr-only">Pas encore reçu</span>
+                            </>
+                          ) : l.quantite_transferee != null && l.quantite_recue < l.quantite_transferee ? (
+                            <span className="text-warning-700">
+                              {formatNumber(l.quantite_recue)}
+                              <span className="block text-xs">
+                                {plural(l.quantite_transferee - l.quantite_recue, 'manquant', 'manquants')}
+                              </span>
+                            </span>
+                          ) : (
+                            formatNumber(l.quantite_recue)
                           )}
                         </TableCell>
                       </TableRow>
@@ -929,17 +983,22 @@ function TransferSheet({
                 </Table>
               </section>
 
-              {isTransferActionable(detail.statut) && !canExecute && (
+              {pendingTransfer && !canShip && (
                 <p className="text-sm text-muted-foreground">
-                  Ce transfert attend son exécution par le dépôt ou un gérant
+                  Ce transfert attend son expédition par le dépôt ou un gérant
+                </p>
+              )}
+              {enRoute && !detail.peut_recevoir && (
+                <p className="text-sm text-muted-foreground">
+                  En route vers {detail.destination_nom ?? 'l’emplacement d’arrivée'} : son équipe le réceptionne
                 </p>
               )}
             </>
           ) : null}
         </div>
 
-        {detail && (showExecute || showCancel) && (
-          <div className="sticky bottom-0 flex flex-col-reverse gap-2 border-t bg-popover p-4 sm:flex-row sm:justify-end sm:p-6">
+        {detail && (showShip || showExecute || showReceive || showCancel) && (
+          <div className="sticky bottom-0 flex flex-col-reverse gap-2 border-t bg-popover p-4 sm:flex-row sm:flex-wrap sm:justify-end sm:p-6">
             {showCancel && (
               <Button
                 variant="outline"
@@ -949,20 +1008,217 @@ function TransferSheet({
                 onClick={() => onCancel(detail)}
               >
                 {busy === 'cancel' && <Spinner />}
-                Annuler le transfert
+                {enRoute ? 'Faire revenir au départ' : 'Annuler le transfert'}
               </Button>
             )}
-            {/* Une seule icône, sur l'action principale ; la coche disait « fait » avant l'exécution. */}
             {showExecute && (
-              <Button size="touch" className="gap-2" disabled={busy !== null} onClick={() => onExecute(detail)}>
-                {busy === 'execute' ? <Spinner /> : <Truck className="h-4 w-4" aria-hidden="true" />}
-                Exécuter le transfert
+              <Button
+                variant="outline"
+                size="touch"
+                className="gap-2"
+                disabled={busy !== null}
+                onClick={() => onExecute(detail)}
+              >
+                {busy === 'execute' && <Spinner />}
+                Expédier et réceptionner
+              </Button>
+            )}
+            {/* Une seule icône, sur l'action principale. */}
+            {showShip && (
+              <Button size="touch" className="gap-2" disabled={busy !== null} onClick={() => onShip(detail)}>
+                {busy === 'ship' ? <Spinner /> : <Truck className="h-4 w-4" aria-hidden="true" />}
+                Expédier le transfert
+              </Button>
+            )}
+            {showReceive && (
+              <Button size="touch" className="gap-2" disabled={busy !== null} onClick={() => onReceive(detail)}>
+                {busy === 'receive' && <Spinner />}
+                Réceptionner le transfert
               </Button>
             )}
           </div>
         )}
       </SheetContent>
     </Sheet>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Réception (lot 13-E) : on compte ce qui est arrivé, le manquant part en perte
+// ---------------------------------------------------------------------------
+
+interface ReceiveDialogProps {
+  transferId: number | null;
+  onClose: () => void;
+  onReceived: () => void;
+}
+
+function ReceiveDialog({ transferId, onClose, onReceived }: ReceiveDialogProps) {
+  const [detail, setDetail] = useState<TransferDetail | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [saisies, setSaisies] = useState<Record<number, string>>({});
+  const [showErrors, setShowErrors] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
+
+  useEffect(() => {
+    setDetail(null);
+    setError(null);
+    setShowErrors(false);
+    if (!transferId) return;
+    let actif = true;
+    stockTransferService
+      .getById(transferId)
+      .then((d: TransferDetail) => {
+        if (!actif) return;
+        setDetail(d);
+        // Par défaut, tout l'expédié est arrivé : on ne corrige que l'écart.
+        setSaisies(Object.fromEntries(d.lignes.map((l) => [l.produit_id, String(l.quantite_transferee ?? 0)])));
+      })
+      .catch((err) => actif && setError(err));
+    return () => {
+      actif = false;
+    };
+  }, [transferId, reloadKey]);
+
+  const lignes = (detail?.lignes ?? []).map((l) => {
+    const expedie = Number(l.quantite_transferee ?? 0);
+    const brut = (saisies[l.produit_id] ?? '').trim();
+    const n = brut === '' ? NaN : Number(brut);
+    const erreur = !Number.isInteger(n) || n < 0
+      ? 'Saisissez la quantité reçue'
+      : n > expedie
+        ? `Au plus ${formatNumber(expedie)} : on ne reçoit pas plus que l’expédié`
+        : undefined;
+    return { l, expedie, n, erreur, manque: erreur ? 0 : expedie - n };
+  });
+  const totalManque = lignes.reduce((t, x) => t + x.manque, 0);
+  const invalide = lignes.some((x) => x.erreur);
+
+  const submit = async () => {
+    if (!detail || !transferId) return;
+    if (invalide) {
+      setShowErrors(true);
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await stockTransferService.recevoir(
+        transferId,
+        lignes.map((x) => ({ produit_id: x.l.produit_id, quantite_recue: x.n }))
+      );
+      const manque = (res?.manquants ?? []).reduce((t, m) => t + m.quantite, 0);
+      toast.success(
+        manque > 0
+          ? `Transfert ${detail.numero_transfer} réceptionné : ${plural(manque, 'manquant enregistré', 'manquants enregistrés')} en perte`
+          : `Transfert ${detail.numero_transfer} réceptionné`
+      );
+      onReceived();
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Impossible de réceptionner le transfert. Réessayez.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={transferId !== null} onOpenChange={(open) => !open && !busy && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>
+            Réceptionner le transfert {detail?.numero_transfer && <DocumentCode>{detail.numero_transfer}</DocumentCode>}
+          </DialogTitle>
+          <DialogDescription>
+            {detail
+              ? `Comptez ce qui est arrivé de ${detail.source_nom ?? 'l’emplacement de départ'} : ce qui manque est enregistré en perte`
+              : 'Comptez ce qui est arrivé : ce qui manque est enregistré en perte'}
+          </DialogDescription>
+        </DialogHeader>
+
+        {error ? (
+          <QueryErrorState
+            error={error}
+            title="Impossible de charger le transfert"
+            onRetry={() => setReloadKey((k) => k + 1)}
+          />
+        ) : !detail ? (
+          <CardSkeleton lines={4} />
+        ) : (
+          <form
+            id="transfer-receive-form"
+            noValidate
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submit();
+            }}
+            className="space-y-3"
+          >
+            <Table aria-label={`Quantités reçues du transfert ${detail.numero_transfer}`} containerClassName="rounded-md border">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Produit</TableHead>
+                  <TableHead numeric>Expédié</TableHead>
+                  <TableHead numeric>Reçu</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {lignes.map(({ l, expedie, erreur, manque }) => {
+                  const id = `recu-${l.produit_id}`;
+                  const nom = l.produit_nom ?? 'Produit supprimé';
+                  const err = showErrors ? erreur : undefined;
+                  return (
+                    <TableRow key={l.id}>
+                      <TableCell>
+                        <Label htmlFor={id} className="block font-medium">
+                          {nom}
+                        </Label>
+                        {l.reference && <DocumentCode className="block text-xs text-muted-foreground">{l.reference}</DocumentCode>}
+                        <FieldError id={id}>{err}</FieldError>
+                      </TableCell>
+                      <TableCell numeric>{formatNumber(expedie)}</TableCell>
+                      <TableCell numeric>
+                        <Input
+                          id={id}
+                          type="number"
+                          inputMode="numeric"
+                          min={0}
+                          max={expedie}
+                          step={1}
+                          className="ms-auto h-11 w-20 text-right sm:h-9"
+                          value={saisies[l.produit_id] ?? ''}
+                          onChange={(e) => setSaisies((prev) => ({ ...prev, [l.produit_id]: e.target.value }))}
+                          {...fieldErrorProps(id, err)}
+                        />
+                        {manque > 0 && (
+                          <span className="mt-1 block text-xs text-warning-700">
+                            {plural(manque, 'manquant', 'manquants')}
+                          </span>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+            <p className="text-sm text-muted-foreground" role="status">
+              {totalManque > 0
+                ? `${plural(totalManque, 'article manquant sera enregistré', 'articles manquants seront enregistrés')} en perte`
+                : 'Tout l’expédié est arrivé'}
+            </p>
+          </form>
+        )}
+
+        <DialogFooter>
+          <Button variant="outline" size="touch" disabled={busy} onClick={onClose}>
+            Annuler
+          </Button>
+          <Button type="submit" form="transfer-receive-form" size="touch" className="gap-2" disabled={busy || !detail}>
+            {busy && <Spinner />}
+            Réceptionner le transfert
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -974,13 +1230,17 @@ export default function StockTransfers() {
   const { hasPermission } = usePermission();
   const confirm = useConfirm();
   const [searchParams] = useSearchParams();
-  const [busy, setBusy] = useState<{ id: number; kind: 'execute' | 'cancel' } | null>(null);
+  const [busy, setBusy] = useState<{ id: number; kind: TransferAction } | null>(null);
   const [detailReload, setDetailReload] = useState(0);
+  const [receiveId, setReceiveId] = useState<number | null>(null);
 
-  // Mêmes rôles que l'API (`authorize(['admin', 'manager', 'depot_staff'])`).
+  // Mêmes rôles que l'API : expédier et annuler (admin, gérant, dépôt), tout
+  // d'un coup (admin, gérant) ; réceptionner selon `peut_recevoir` (serveur).
   const canCreate =
     hasPermission(Permissions.TRANSFERT_CREATE_PROACTIVE) || hasPermission(Permissions.TRANSFERT_CREATE);
-  const canAct = hasPermission(Permissions.TRANSFERT_EXECUTE);
+  const canShip = hasPermission(Permissions.TRANSFERT_SHIP);
+  const canExecute = hasPermission(Permissions.TRANSFERT_EXECUTE);
+  const canReceive = hasPermission(Permissions.TRANSFERT_RECEIVE);
   const canCancel = hasPermission(Permissions.TRANSFERT_CANCEL);
 
   const list = useDocumentList<Transfer, TransferStats>({
@@ -1010,19 +1270,40 @@ export default function StockTransfers() {
     setDetailReload((n) => n + 1);
   };
 
+  const handleShip = async (t: Transfer) => {
+    const ok = await confirm({
+      title: `Expédier le transfert ${t.numero_transfer} ?`,
+      description: `Les quantités quittent ${t.source_nom ?? 'l’emplacement de départ'} maintenant ; elles entreront à ${
+        t.destination_nom ?? 'l’emplacement d’arrivée'
+      } à la réception.`,
+      confirmLabel: 'Expédier le transfert',
+    });
+    if (!ok) return;
+    setBusy({ id: t.id, kind: 'ship' });
+    try {
+      await stockTransferService.expedier(t.id);
+      toast.success(`Transfert ${t.numero_transfer} expédié`);
+      refreshAll();
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Impossible d’expédier le transfert. Réessayez.'));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleExecute = async (t: Transfer) => {
     const ok = await confirm({
-      title: `Exécuter le transfert ${t.numero_transfer} ?`,
-      description: `Les quantités quitteront ${t.source_nom ?? 'l’emplacement de départ'} et entreront dans ${
+      title: `Expédier et réceptionner ${t.numero_transfer} ?`,
+      description: `Les quantités quittent ${t.source_nom ?? 'l’emplacement de départ'} et entrent à ${
         t.destination_nom ?? 'l’emplacement d’arrivée'
-      }.`,
-      confirmLabel: 'Exécuter le transfert',
+      } d’un seul geste, sans compter ce qui arrive.`,
+      confirmLabel: 'Expédier et réceptionner',
     });
     if (!ok) return;
     setBusy({ id: t.id, kind: 'execute' });
     try {
       await stockTransferService.complete(t.id);
-      toast.success(`Transfert ${t.numero_transfer} exécuté`);
+      toast.success(`Transfert ${t.numero_transfer} expédié et réceptionné`);
       refreshAll();
     } catch (err) {
       toast.error(getErrorMessage(err, 'Impossible d’exécuter le transfert. Réessayez.'));
@@ -1032,19 +1313,35 @@ export default function StockTransfers() {
   };
 
   const handleCancel = async (t: Transfer) => {
-    const ok = await confirm({
-      title: `Annuler le transfert ${t.numero_transfer} ?`,
-      description:
-        'Aucun stock n’a encore bougé : le transfert est abandonné et ne pourra plus être exécuté.',
-      confirmLabel: 'Annuler le transfert',
-      cancelLabel: 'Garder le transfert',
-      destructive: true,
-    });
+    const enRoute = isEnRoute(t);
+    const ok = await confirm(
+      enRoute
+        ? {
+            title: `Faire revenir ${t.numero_transfer} au départ ?`,
+            description: `La marchandise n’est pas réceptionnée : elle retourne dans le stock de ${
+              t.source_nom ?? 'l’emplacement de départ'
+            }, au même coût.`,
+            confirmLabel: 'Faire revenir au départ',
+            cancelLabel: 'Garder le transfert',
+            destructive: true,
+          }
+        : {
+            title: `Annuler le transfert ${t.numero_transfer} ?`,
+            description: 'Aucun stock n’a encore bougé : le transfert est abandonné et ne pourra plus être expédié.',
+            confirmLabel: 'Annuler le transfert',
+            cancelLabel: 'Garder le transfert',
+            destructive: true,
+          }
+    );
     if (!ok) return;
     setBusy({ id: t.id, kind: 'cancel' });
     try {
-      await stockTransferService.cancel(t.id);
-      toast.success(`Transfert ${t.numero_transfer} annulé`);
+      const res = await stockTransferService.cancel(t.id);
+      toast.success(
+        res?.statut === 'retourne'
+          ? `Transfert ${t.numero_transfer} annulé : la marchandise est revenue au départ`
+          : `Transfert ${t.numero_transfer} annulé`
+      );
       refreshAll();
     } catch (err) {
       toast.error(getErrorMessage(err, 'Impossible d’annuler le transfert. Réessayez.'));
@@ -1055,23 +1352,44 @@ export default function StockTransfers() {
 
   const openCreate = () => updateParams((p) => p.set('nouveau', '1'));
 
-  const executeButton = (t: Transfer) =>
-    canAct && isTransferActionable(t.statut) ? (
-      <Button
-        variant="outline"
-        size="touch"
-        className="gap-1.5"
-        disabled={busy !== null}
-        onClick={(e) => {
-          e.stopPropagation();
-          void handleExecute(t);
-        }}
-        aria-label={`Exécuter le transfert ${t.numero_transfer}`}
-      >
-        {busy?.id === t.id && busy.kind === 'execute' && <Spinner />}
-        Exécuter
-      </Button>
-    ) : null;
+  /** Le geste qui fait avancer la ligne : expédier au départ, réceptionner à l'arrivée. */
+  const executeButton = (t: Transfer) => {
+    if (canShip && isTransferActionable(t.statut)) {
+      return (
+        <Button
+          variant="outline"
+          size="touch"
+          className="gap-1.5"
+          disabled={busy !== null}
+          onClick={(e) => {
+            e.stopPropagation();
+            void handleShip(t);
+          }}
+          aria-label={`Expédier le transfert ${t.numero_transfer}`}
+        >
+          {busy?.id === t.id && busy.kind === 'ship' && <Spinner />}
+          Expédier
+        </Button>
+      );
+    }
+    if (canReceive && isEnRoute(t) && t.peut_recevoir) {
+      return (
+        <Button
+          variant="outline"
+          size="touch"
+          disabled={busy !== null}
+          onClick={(e) => {
+            e.stopPropagation();
+            setReceiveId(t.id);
+          }}
+          aria-label={`Réceptionner le transfert ${t.numero_transfer}`}
+        >
+          Réceptionner
+        </Button>
+      );
+    }
+    return null;
+  };
 
   const columns: DocumentColumn<Transfer>[] = [
     {
@@ -1103,7 +1421,7 @@ export default function StockTransfers() {
       header: <span className="sr-only">Action</span>,
       card: 'actions',
       stopPropagation: true,
-      // Toutes les lignes à la hauteur de celles qui portent « Exécuter ».
+      // Toutes les lignes à la hauteur de celles qui portent une action.
       cellClassName: 'h-14 text-right',
       render: (t) => executeButton(t),
     },
@@ -1138,7 +1456,7 @@ export default function StockTransfers() {
       <DocumentListPage<Transfer, TransferStats>
         list={list}
         title="Transferts de stock"
-        subtitle="Déplacez du stock entre le dépôt et les magasins : il change d’emplacement à l’exécution du transfert"
+        subtitle="Le stock quitte le départ à l’expédition et entre à l’arrivée à la réception"
         createButton={createButton}
         chipCounts={(stats) => stats}
         searchPlaceholder="Numéro ou emplacement… ( / )"
@@ -1189,13 +1507,25 @@ export default function StockTransfers() {
 
       <TransferSheet
         transferId={openTransferId}
-        canExecute={canAct}
+        canShip={canShip}
+        canExecute={canExecute}
         canCancel={canCancel}
         busy={sheetBusy}
         reloadKey={detailReload}
         onClose={() => updateParams((p) => p.delete('transfert'))}
+        onShip={(t) => void handleShip(t)}
         onExecute={(t) => void handleExecute(t)}
         onCancel={(t) => void handleCancel(t)}
+        onReceive={(t) => setReceiveId(t.id)}
+      />
+
+      <ReceiveDialog
+        transferId={receiveId}
+        onClose={() => setReceiveId(null)}
+        onReceived={() => {
+          setReceiveId(null);
+          refreshAll();
+        }}
       />
     </>
   );

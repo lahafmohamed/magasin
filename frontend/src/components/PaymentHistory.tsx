@@ -132,17 +132,26 @@ function ReportNotes({
   );
 }
 
-type SourceKey = 'direct' | 'acompte_application' | 'reversal';
+type SourceKey = 'direct' | 'acompte_application' | 'reversal' | 'avoir';
 
 /** Origine d'un paiement : une catégorie, pas un statut. */
 const SOURCE: Record<SourceKey, { label: string; hue: TagHue | null }> = {
   direct: { label: 'Paiement direct', hue: null },
   acompte_application: { label: 'Acompte', hue: 4 },
   reversal: { label: 'Annulation', hue: 6 },
+  avoir: { label: 'Avoir', hue: 3 },
 };
 
+/** Lot 05-B : la déduction d'un avoir — aucun argent reçu, ni reçu ni suppression ici. */
+const estDeductionAvoir = (paiement: Paiement): boolean =>
+  paiement.source === 'avoir' || paiement.methode_paiement === 'avoir' || paiement.avoir_id != null;
+
 const sourceOf = (paiement: Paiement): SourceKey =>
-  paiement.source === 'acompte_application' || paiement.source === 'reversal' ? paiement.source : 'direct';
+  estDeductionAvoir(paiement)
+    ? 'avoir'
+    : paiement.source === 'acompte_application' || paiement.source === 'reversal'
+      ? paiement.source
+      : 'direct';
 
 /**
  * Le cas courant (paiement direct) en texte atténué ; seules les exceptions —
@@ -157,9 +166,31 @@ function SourceLabel({ paiement }: { paiement: Paiement }) {
   );
 }
 
-/** Mode de paiement : pastille + texte, dessiné comme partout ailleurs (caisse, tableau de bord). */
-function MethodLabel({ methode }: { methode: string }) {
-  return <Tag hue={paymentMethodHue(methode)}>{formatPaymentMethod(methode)}</Tag>;
+/**
+ * Mode de paiement : pastille + texte, dessiné comme partout ailleurs (caisse,
+ * tableau de bord). La déduction d'un avoir n'a pas de mode : rien n'a été
+ * encaissé.
+ */
+function MethodLabel({ paiement }: { paiement: Paiement }) {
+  if (estDeductionAvoir(paiement)) return <span className="whitespace-nowrap text-muted-foreground">Déduction</span>;
+  return <Tag hue={paymentMethodHue(paiement.methode_paiement)}>{formatPaymentMethod(paiement.methode_paiement)}</Tag>;
+}
+
+/** Référence : pour une déduction, le numéro de l'avoir, lien vers sa fiche quand le rôle peut l'ouvrir. */
+function Reference({ paiement }: { paiement: Paiement }) {
+  const canOpen = useRouteAccess();
+  if (estDeductionAvoir(paiement) && paiement.avoir_id != null) {
+    const numero = paiement.numero_avoir || paiement.reference || `n° ${paiement.avoir_id}`;
+    const chemin = `/avoirs/${paiement.avoir_id}`;
+    return canOpen(chemin) ? (
+      <Link to={chemin} className="text-primary underline-offset-4 hover:underline" aria-label={`Voir l’avoir ${numero}`}>
+        <DocumentCode>{numero}</DocumentCode>
+      </Link>
+    ) : (
+      <DocumentCode>{numero}</DocumentCode>
+    );
+  }
+  return <>{paiement.reference || '—'}</>;
 }
 
 /**
@@ -198,10 +229,13 @@ export function PaymentHistory({ paiements, onDelete, reports, factureAnnulee = 
     );
   }
 
-  // Un paiement issu d'un acompte se défait depuis l'acompte, pas d'ici ; le
-  // serveur signale aussi les autres refus (caisse ou période clôturée).
+  // Un paiement issu d'un acompte se défait depuis l'acompte, la déduction
+  // d'un avoir en annulant l'avoir ; le serveur signale aussi les autres refus
+  // (caisse ou période clôturée).
   const canDelete = (p: Paiement) =>
-    !!onDelete && p.source !== 'acompte_application' && p.supprimable !== false;
+    !!onDelete && p.source !== 'acompte_application' && !estDeductionAvoir(p) && p.supprimable !== false;
+  // Un reçu atteste de l'argent reçu : pas de reçu pour la déduction d'un avoir.
+  const hasReceipt = (p: Paiement) => !estDeductionAvoir(p);
 
   const table = (
     <Table aria-label="Paiements de la facture">
@@ -228,28 +262,32 @@ export function PaymentHistory({ paiements, onDelete, reports, factureAnnulee = 
                 <SourceLabel paiement={paiement} />
               </TableCell>
               <TableCell>
-                <MethodLabel methode={paiement.methode_paiement} />
+                <MethodLabel paiement={paiement} />
               </TableCell>
               <TableCell numeric className="font-medium">
                 <Money value={paiement.montant} />
               </TableCell>
-              <TableCell className="text-muted-foreground">{paiement.reference || '—'}</TableCell>
+              <TableCell className="text-muted-foreground">
+                <Reference paiement={paiement} />
+              </TableCell>
               <TableCell className="max-w-xs truncate text-muted-foreground" title={paiement.notes || undefined}>
                 {paiement.notes || '—'}
               </TableCell>
               <TableCell>
                 {/* Cellule toujours rendue : les colonnes ne se décalent pas d'une ligne à l'autre. */}
                 <div className="flex justify-end gap-1">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    onClick={() => downloadRecu(paiement.id)}
-                    disabled={downloadingId === paiement.id}
-                    aria-label={`Télécharger le reçu du paiement de ${amountLabel}`}
-                    title="Télécharger le reçu (PDF)"
-                  >
-                    {downloadingId === paiement.id ? <Spinner /> : <ReceiptText className="h-4 w-4" aria-hidden="true" />}
-                  </Button>
+                  {hasReceipt(paiement) && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => downloadRecu(paiement.id)}
+                      disabled={downloadingId === paiement.id}
+                      aria-label={`Télécharger le reçu du paiement de ${amountLabel}`}
+                      title="Télécharger le reçu (PDF)"
+                    >
+                      {downloadingId === paiement.id ? <Spinner /> : <ReceiptText className="h-4 w-4" aria-hidden="true" />}
+                    </Button>
+                  )}
                   {canDelete(paiement) && (
                     <Button
                       variant="ghost"
@@ -273,23 +311,23 @@ export function PaymentHistory({ paiements, onDelete, reports, factureAnnulee = 
 
   // Carte : le montant en titre (500, comme tout titre de carte), les actions en
   // texte seul ; « Supprimer » reste gris tant qu'on ne le survole pas.
-  const cards = paiements.map((paiement) => (
-    <DataCard
-      key={paiement.id}
-      title={<Money value={paiement.montant} />}
-      badge={<SourceLabel paiement={paiement} />}
-      actions={
+  const cards = paiements.map((paiement) => {
+    const deduction = estDeductionAvoir(paiement);
+    const actions =
+      hasReceipt(paiement) || canDelete(paiement) ? (
         <>
-          <Button
-            variant="outline"
-            size="touch"
-            onClick={() => downloadRecu(paiement.id)}
-            disabled={downloadingId === paiement.id}
-            className="gap-2"
-          >
-            {downloadingId === paiement.id && <Spinner />}
-            Télécharger le reçu
-          </Button>
+          {hasReceipt(paiement) && (
+            <Button
+              variant="outline"
+              size="touch"
+              onClick={() => downloadRecu(paiement.id)}
+              disabled={downloadingId === paiement.id}
+              className="gap-2"
+            >
+              {downloadingId === paiement.id && <Spinner />}
+              Télécharger le reçu
+            </Button>
+          )}
           {canDelete(paiement) && (
             <Button
               variant="outline"
@@ -301,14 +339,23 @@ export function PaymentHistory({ paiements, onDelete, reports, factureAnnulee = 
             </Button>
           )}
         </>
-      }
-    >
-      <DataCardRow label="Date" value={formatDateTime(paiement.date_paiement)} />
-      <DataCardRow label="Mode de paiement" value={<MethodLabel methode={paiement.methode_paiement} />} />
-      {paiement.reference && <DataCardRow label="Référence" value={paiement.reference} />}
-      {paiement.notes && <DataCardRow label="Notes" value={paiement.notes} />}
-    </DataCard>
-  ));
+      ) : undefined;
+    return (
+      <DataCard
+        key={paiement.id}
+        title={<Money value={paiement.montant} />}
+        badge={<SourceLabel paiement={paiement} />}
+        actions={actions}
+      >
+        <DataCardRow label="Date" value={formatDateTime(paiement.date_paiement)} />
+        <DataCardRow label="Mode de paiement" value={<MethodLabel paiement={paiement} />} />
+        {(paiement.reference || deduction) && (
+          <DataCardRow label={deduction ? 'Avoir' : 'Référence'} value={<Reference paiement={paiement} />} />
+        )}
+        {paiement.notes && <DataCardRow label="Notes" value={paiement.notes} />}
+      </DataCard>
+    );
+  });
 
   return (
     <>

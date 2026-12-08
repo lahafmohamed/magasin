@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { toast } from 'sonner';
 import { AlertCircle, Info, Lock } from 'lucide-react';
 import { METHODES_PAIEMENT } from '../types';
 import { MoneyInput } from './ui/money-input';
@@ -22,7 +23,16 @@ import {
   DialogTitle,
 } from './ui/dialog';
 import { formatCurrency, toNumber } from '../utils/format';
-import { getErrorCode, getErrorMessage } from '../utils/errors';
+import {
+  getErrorCode,
+  getErrorMessage,
+  HORS_LIGNE_ECRITURE,
+  issueIncertaine,
+  VERIFICATION_EN_COURS,
+  VERIFICATION_IMPOSSIBLE,
+} from '../utils/errors';
+import { verifierApresCoupure } from '../utils/apresCoupure';
+import { useNetworkStatus } from '../hooks/useNetworkStatus';
 import { PAYMENT_METHOD_OPTIONS, type PaymentMethod } from '../utils/paymentMethod';
 
 /** Ce que la fenêtre transmet à l'appelant, qui l'envoie tel quel à l'API. */
@@ -61,6 +71,13 @@ interface PaymentModalProps {
   cashTill?: CashTillState;
   /** Lien « Ouvrir la caisse » — absent quand le rôle ne peut pas ouvrir la page Caisse. */
   caisseHref?: string | null;
+  /**
+   * Lot 29-B : après une coupure, dit si un paiement porte cette clé (relecture
+   * des paiements de la facture). Sans elle, une coupure reste un simple échec.
+   */
+  verifierPaiement?: (cle: string) => Promise<boolean>;
+  /** Le paiement était bien enregistré malgré la coupure : l'appelant recharge. */
+  onPaiementVerifie?: () => void;
 }
 
 const DEFAULT_ERROR = 'Impossible d’enregistrer le paiement. Vérifiez votre connexion puis réessayez.';
@@ -88,6 +105,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   acomptesDisponibles = 0,
   cashTill = 'unknown',
   caisseHref,
+  verifierPaiement,
+  onPaiementVerifie,
 }) => {
   const due = Math.max(0, toNumber(remainingDue) ?? 0);
   const totalNum = toNumber(total) ?? 0;
@@ -103,6 +122,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   const [referenceError, setReferenceError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [closedByServer, setClosedByServer] = useState(false);
+  const [verification, setVerification] = useState<'en_cours' | 'inconnu' | null>(null);
+  const { online } = useNetworkStatus();
 
   // Renouvelée à chaque ouverture (effet ci-dessous) : un double clic ou un
   // renvoi après coupure réseau ne crée pas un second paiement.
@@ -124,6 +145,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     setReferenceError(null);
     setFormError(null);
     setClosedByServer(false);
+    setVerification(null);
     keyRef.current = newIdempotencyKey();
   }, [isOpen, due]);
 
@@ -150,6 +172,12 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
       });
       onClose();
     } catch (err) {
+      // Lot 29-B : sans réponse, le paiement a peut-être été écrit. On relit
+      // les paiements de la facture (même clé) avant de dire quoi que ce soit.
+      if (issueIncertaine(err) && verifierPaiement) {
+        void verifier();
+        return;
+      }
       if (getErrorCode(err) === 'CAISSE_FERMEE') {
         setClosedByServer(true);
         requestAnimationFrame(() => tillNoteRef.current?.focus());
@@ -161,9 +189,43 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     }
   };
 
+  /**
+   * Lot 29-B : relit les paiements de la facture. La clé reste celle du
+   * paiement envoyé : « Réessayer » ne peut pas encaisser deux fois.
+   */
+  const verifier = async () => {
+    if (!verifierPaiement) return;
+    setFormError(null);
+    setVerification('en_cours');
+    try {
+      const verdict = await verifierApresCoupure(async () => ((await verifierPaiement(keyRef.current)) ? true : null));
+      if (verdict.etat === 'fait') {
+        setVerification(null);
+        toast.success('Paiement bien enregistré malgré la coupure.');
+        onPaiementVerifie?.();
+        onClose();
+      } else if (verdict.etat === 'pas_fait') {
+        setVerification(null);
+        setFormError('Paiement pas enregistré : la connexion a coupé avant. Réessayez, il ne sera pas compté deux fois.');
+      } else {
+        setVerification('inconnu');
+      }
+    } catch (e) {
+      setVerification(null);
+      setFormError(getErrorMessage(e, 'Impossible de vérifier le paiement. Rechargez la facture avant de réessayer.'));
+    }
+  };
+
+  // Réseau revenu sans conclusion : on revérifie.
+  const verifierRef = useRef(verifier);
+  verifierRef.current = verifier;
+  useEffect(() => {
+    if (isOpen && online && verification === 'inconnu') void verifierRef.current();
+  }, [isOpen, online, verification]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (loading) return;
+    if (loading || verification !== null || !online) return;
     setFormError(null);
 
     let nextAmountError: string | null = null;
@@ -218,7 +280,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     <Dialog
       open={isOpen}
       onOpenChange={(open) => {
-        if (!open && !loading) onClose();
+        if (!open && !loading && verification !== 'en_cours') onClose();
       }}
     >
       <DialogContent className="sm:max-w-lg">
@@ -433,15 +495,35 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
             </div>
           )}
 
+          {verification !== null ? (
+            <p role="status" className="text-sm text-warning-700">
+              {verification === 'en_cours' ? VERIFICATION_EN_COURS : VERIFICATION_IMPOSSIBLE}
+            </p>
+          ) : (
+            !online && <p className="text-sm text-warning-700">{HORS_LIGNE_ECRITURE}</p>
+          )}
+
           <DialogFooter sticky className="gap-2 sm:gap-0">
-            <Button type="button" variant="outline" size="touch" onClick={onClose} disabled={loading}>
+            <Button
+              type="button"
+              variant="outline"
+              size="touch"
+              onClick={onClose}
+              disabled={loading || verification === 'en_cours'}
+            >
               Annuler
             </Button>
-            <Button type="submit" size="touch" disabled={loading} aria-busy={loading || undefined} className="gap-2">
-              {loading ? (
+            <Button
+              type="submit"
+              size="touch"
+              disabled={loading || verification !== null || !online}
+              aria-busy={loading || verification === 'en_cours' || undefined}
+              className="gap-2"
+            >
+              {loading || verification === 'en_cours' ? (
                 <>
                   <Spinner />
-                  Enregistrement…
+                  {verification === 'en_cours' ? 'Vérification…' : 'Enregistrement…'}
                 </>
               ) : (
                 'Enregistrer le paiement'

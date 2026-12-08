@@ -5,7 +5,6 @@ import {
   createMouvementDiversSchema,
   ouvrirSessionCaisseSchema,
   createDepenseSchema,
-  enregistrerPieceSchema,
   createEmployeSchema,
   updateEmployeSchema,
   createCrmInteractionSchema,
@@ -139,28 +138,6 @@ describe('Money-route Zod schemas', () => {
     });
   });
 
-  describe('enregistrerPieceSchema', () => {
-    it('piece requires at least 2 lignes', () => {
-      const r = enregistrerPieceSchema.safeParse({
-        date_ecriture: '2026-07-18',
-        libelle: 'Écriture',
-        lignes: [{ compte_numero: '512', debit: 1000, credit: 0 }],
-      });
-      expect(r.success).toBe(false);
-    });
-    it('piece accepts a balanced 2-line entry', () => {
-      const r = enregistrerPieceSchema.safeParse({
-        date_ecriture: '2026-07-18',
-        libelle: 'Écriture',
-        lignes: [
-          { compte_numero: '512', debit: 1000, credit: 0 },
-          { compte_numero: '701', debit: 0, credit: 1000 },
-        ],
-      });
-      expect(r.success).toBe(true);
-    });
-  });
-
   describe('createEmployeSchema / updateEmployeSchema', () => {
     it('accepts a minimal valid employee', () => {
       const r = createEmployeSchema.safeParse({
@@ -211,9 +188,14 @@ describe('Money-route Zod schemas', () => {
   describe('updatePaiementSchema', () => {
     it('is partial (empty ok) and coerces montant', () => {
       expect(updatePaiementSchema.safeParse({}).success).toBe(true);
-      const r = updatePaiementSchema.safeParse({ montant: '250.50' });
+      const r = updatePaiementSchema.safeParse({ montant: '250' });
       expect(r.success).toBe(true);
-      if (r.success) expect(r.data.montant).toBe(250.5);
+      if (r.success) expect(r.data.montant).toBe(250);
+    });
+    it('refuse un montant en centimes (lot 03-B : le FCFA se compte en francs entiers)', () => {
+      const r = updatePaiementSchema.safeParse({ montant: '250.50' });
+      expect(r.success).toBe(false);
+      if (!r.success) expect(r.error.issues[0].message).toMatch(/francs entiers/);
     });
     it('rejects montant <= 0 and unknown method', () => {
       expect(updatePaiementSchema.safeParse({ montant: 0 }).success).toBe(false);

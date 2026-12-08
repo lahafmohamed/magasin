@@ -111,8 +111,13 @@ export default function Factures() {
       hint: stats ? `${formatCurrency(stats.factures_mois.montant)} facturés` : undefined,
     },
     {
+      // Lot 05-D : net des avoirs (`ventes_nettes`), comme les Rapports.
       label: 'Chiffre d’affaires',
-      value: stats ? formatCurrency(stats.total_factures.montant) : '—',
+      value: stats?.chiffre_affaires ? formatCurrency(stats.chiffre_affaires.total) : '—',
+      hint:
+        stats?.chiffre_affaires && Number(stats.chiffre_affaires.total) !== Number(stats.total_factures.montant)
+          ? `${formatCurrency(stats.total_factures.montant)} facturés, avoirs déduits`
+          : undefined,
     },
   ];
 

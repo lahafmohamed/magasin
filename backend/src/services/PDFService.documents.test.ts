@@ -73,6 +73,8 @@ async function newTiers(estFournisseur: boolean): Promise<number> {
       est_fournisseur: estFournisseur,
       telephone: '0700000000',
       adresse: 'Abidjan, Côte d\'Ivoire',
+      // Lot 06-A : le crédit se donne — ce client de test vend à crédit, sans limite.
+      ...(estFournisseur ? {} : { credit_max: null }),
     });
   const id = res.body?.data?.id ?? res.body?.id;
   createdTiersIds.push(id);

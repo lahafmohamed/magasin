@@ -4,6 +4,7 @@ import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
 import { GlobalSearch } from './GlobalSearch';
 import { ErrorBoundary } from './ErrorBoundary';
+import { BandeauHorsLigne } from './BandeauHorsLigne';
 import { cn } from '@/lib/utils';
 import { routeLabel } from '@/config/routeAccess';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
@@ -124,6 +125,7 @@ export default function Layout({ children }: LayoutProps) {
           onToggleSidebar={() => setCollapsed((c) => !c)}
           onOpenMobile={() => setMobileOpen(true)}
         />
+        <BandeauHorsLigne />
         {import.meta.env.DEV && (
           <div
             role="status"

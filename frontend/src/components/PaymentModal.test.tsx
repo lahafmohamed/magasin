@@ -2,6 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { PaymentModal } from './PaymentModal';
+import { APRES_COUPURE } from '../utils/apresCoupure';
+import { reinitialiserReseauPourTests } from '../hooks/useNetworkStatus';
+
+vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+import { toast } from 'sonner';
 
 type ModalProps = Partial<React.ComponentProps<typeof PaymentModal>>;
 
@@ -27,6 +32,47 @@ describe('PaymentModal', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     onSubmit.mockResolvedValue(undefined);
+    APRES_COUPURE.delaiMs = 0;
+    reinitialiserReseauPourTests(true);
+  });
+
+  const coupure = { code: 'ERR_NETWORK', message: 'Network Error' };
+
+  it('lot 29-B : coupure, le paiement est retrouvé par sa clé → « bien enregistré », la fenêtre se ferme', async () => {
+    onSubmit.mockRejectedValueOnce(coupure);
+    const verifierPaiement = vi.fn().mockResolvedValue(true);
+    const onPaiementVerifie = vi.fn();
+    renderModal({ verifierPaiement, onPaiementVerifie });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Enregistrer le paiement' }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    const cle = onSubmit.mock.calls[0][0].idempotency_key;
+    expect(verifierPaiement).toHaveBeenCalledWith(cle);
+    expect(toast.success).toHaveBeenCalledWith('Paiement bien enregistré malgré la coupure.');
+    expect(onPaiementVerifie).toHaveBeenCalled();
+  });
+
+  it('lot 29-B : coupure avant l’écriture → « pas enregistré », le nouvel essai garde la même clé', async () => {
+    onSubmit.mockRejectedValueOnce(coupure);
+    const verifierPaiement = vi.fn().mockResolvedValue(false);
+    renderModal({ verifierPaiement });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Enregistrer le paiement' }));
+    expect(await screen.findByText(/^Paiement pas enregistré : la connexion a coupé avant/)).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Enregistrer le paiement' }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    expect(onSubmit.mock.calls[1][0].idempotency_key).toBe(onSubmit.mock.calls[0][0].idempotency_key);
+  });
+
+  it('lot 29-B : hors ligne, le bouton est grisé et dit pourquoi', () => {
+    reinitialiserReseauPourTests(false);
+    renderModal();
+    expect(screen.getByRole('button', { name: 'Enregistrer le paiement' })).toBeDisabled();
+    expect(screen.getByText(/^Hors ligne : rien ne peut être enregistré/)).toBeInTheDocument();
+    reinitialiserReseauPourTests(true);
   });
 
   it('exposes the payment method as a radio group (a11y S03)', () => {

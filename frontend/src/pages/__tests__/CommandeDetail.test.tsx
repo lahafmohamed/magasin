@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import CommandeDetail from '../CommandeDetail';
@@ -71,14 +71,15 @@ describe('CommandeDetail', () => {
     vi.mocked(commandeService.getMatch).mockResolvedValue(match);
   });
 
-  it('makes the reception the single primary step of a validated order', async () => {
+  it('makes the reception the single primary step of a sent order', async () => {
     const user = userEvent.setup();
-    vi.mocked(commandeService.getById).mockResolvedValue(commande('validee'));
+    vi.mocked(commandeService.getById).mockResolvedValue(commande('envoyee'));
     renderAt();
     expect(await screen.findByRole('heading', { level: 1, name: /Commande CMD-2026-00006/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Réceptionner la commande/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Marquer comme expédiée/ })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Valider la commande/ })).toBeNull();
+    // Lot 16-B : « Expédiée » n'existe plus ; une commande envoyée ne se modifie plus.
+    expect(screen.queryByRole('button', { name: /expédiée/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Marquer comme envoyée/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /Modifier la commande/ })).toBeNull();
     // Plus d'impression navigateur : le bon de commande est le PDF du serveur,
     // rangé dans « Plus d’actions » comme dans la liste.
@@ -91,7 +92,7 @@ describe('CommandeDetail', () => {
 
   it('gathers contact and delivery in one card, without repeating the header or the total', async () => {
     vi.mocked(commandeService.getById).mockResolvedValue({
-      ...commande('livree'),
+      ...commande('recue'),
       fournisseur_email: 'commercial@hp-ci.example',
       date_livraison_prevue: '2026-10-26',
       date_livraison_reelle: '2026-10-25',
@@ -116,23 +117,23 @@ describe('CommandeDetail', () => {
   });
 
   it('titles the card « Livraison » when the supplier has no contact on file', async () => {
-    vi.mocked(commandeService.getById).mockResolvedValue({ ...commande('validee'), fournisseur_telephone: null });
+    vi.mocked(commandeService.getById).mockResolvedValue({ ...commande('envoyee'), fournisseur_telephone: null });
     renderAt();
     expect(await screen.findByRole('heading', { level: 2, name: 'Livraison' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Fournisseur et livraison' })).toBeNull();
     expect(screen.getByText('Livraison prévue')).toBeInTheDocument();
   });
 
-  it('lets a pending order be validated or edited', async () => {
-    vi.mocked(commandeService.getById).mockResolvedValue(commande('en_attente'));
+  it('lets a draft be marked as sent or edited', async () => {
+    vi.mocked(commandeService.getById).mockResolvedValue(commande('brouillon'));
     renderAt();
-    expect(await screen.findByRole('button', { name: /Valider la commande/ })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /Marquer comme envoyée/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Modifier la commande/ })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Réceptionner la commande/ })).toBeNull();
   });
 
   it('keeps the page when the 3-way check fails, with its own retry', async () => {
-    vi.mocked(commandeService.getById).mockResolvedValue(commande('validee'));
+    vi.mocked(commandeService.getById).mockResolvedValue(commande('envoyee'));
     vi.mocked(commandeService.getMatch).mockRejectedValue(new Error('réseau'));
     renderAt();
     expect(await screen.findByText('Impossible de charger le contrôle de la commande')).toBeInTheDocument();
@@ -141,7 +142,8 @@ describe('CommandeDetail', () => {
   });
 
   /** Une ligne du contrôle 3 voies (Souris USB, 10 commandées à 5 000). */
-  const matchWith = (qte_recue: number, qte_facturee: number, prix_facture: number | null = null) => ({
+  const matchWith = (qte_recue: number, qte_facturee: number, prix_facture: number | null = null, nb_factures = 1) => ({
+    nb_factures,
     coherent: true,
     within_tolerance: true,
     config: { bloquer: false },
@@ -162,8 +164,27 @@ describe('CommandeDetail', () => {
     ],
   });
 
-  it('never calls a pending order « Conforme » (GV-10)', async () => {
-    vi.mocked(commandeService.getById).mockResolvedValue(commande('en_attente'));
+  it('without a supplier invoice, shows ordered, received and remaining — no false gap (16-A)', async () => {
+    vi.mocked(commandeService.getById).mockResolvedValue({
+      ...commande('recue_partiel'),
+      quantite_commandee: 10,
+      quantite_recue: 4,
+      reste_a_recevoir: 6,
+    });
+    vi.mocked(commandeService.getMatch).mockResolvedValue(matchWith(4, 0, null, 0));
+    renderAt();
+    expect(await screen.findByRole('heading', { level: 2, name: 'Commandé, reçu, reste' })).toBeInTheDocument();
+    const table = screen.getByRole('table', { name: 'Commandé, reçu et reste par produit' });
+    expect(within(table).getByRole('columnheader', { name: 'Reste' })).toBeInTheDocument();
+    expect(within(table).getByText('6')).toBeInTheDocument();
+    expect(screen.queryByText(/Écarts détectés/)).toBeNull();
+    expect(screen.queryByText('Conforme')).toBeNull();
+    expect(screen.queryByText('À facturer')).toBeNull();
+    expect(screen.getByText('Reste à recevoir')).toBeInTheDocument();
+  });
+
+  it('never calls an order with an invoice and nothing received « Conforme » (GV-10)', async () => {
+    vi.mocked(commandeService.getById).mockResolvedValue(commande('envoyee'));
     vi.mocked(commandeService.getMatch).mockResolvedValue(matchWith(0, 0));
     renderAt();
     expect(await screen.findByText('Rien n’a encore été reçu ni facturé')).toBeInTheDocument();
@@ -172,9 +193,9 @@ describe('CommandeDetail', () => {
     expect(screen.queryByText(/concordent/)).toBeNull();
   });
 
-  it('shows a received but uninvoiced order as « À facturer », not reconciled', async () => {
-    vi.mocked(commandeService.getById).mockResolvedValue(commande('livree'));
-    vi.mocked(commandeService.getMatch).mockResolvedValue(matchWith(10, 0));
+  it('shows a received but partly invoiced order as « À facturer », not reconciled', async () => {
+    vi.mocked(commandeService.getById).mockResolvedValue(commande('recue'));
+    vi.mocked(commandeService.getMatch).mockResolvedValue(matchWith(10, 5, 5000));
     renderAt();
     expect(await screen.findByText(/Tout est reçu : 1 produit reste à facturer/)).toBeInTheDocument();
     expect(screen.getAllByText('À facturer').length).toBeGreaterThan(0);
@@ -183,7 +204,7 @@ describe('CommandeDetail', () => {
   });
 
   it('keeps the green reconciliation for a fully received and invoiced order', async () => {
-    vi.mocked(commandeService.getById).mockResolvedValue(commande('livree'));
+    vi.mocked(commandeService.getById).mockResolvedValue(commande('recue'));
     vi.mocked(commandeService.getMatch).mockResolvedValue(matchWith(10, 10, 5000));
     renderAt();
     expect(await screen.findByText('Commande, réceptions et facture concordent')).toBeInTheDocument();
@@ -192,10 +213,48 @@ describe('CommandeDetail', () => {
   });
 
   it('reports a partial reception with what remains to receive', async () => {
-    vi.mocked(commandeService.getById).mockResolvedValue(commande('validee'));
+    vi.mocked(commandeService.getById).mockResolvedValue(commande('recue_partiel'));
+    vi.mocked(commandeService.getMatch).mockResolvedValue(matchWith(4, 4, 5000));
     renderAt();
     expect(await screen.findByText('Réception partielle : 1 produit reste à recevoir')).toBeInTheDocument();
     expect(screen.queryByText('Conforme')).toBeNull();
+  });
+
+  it('solders the rest of a partly received order, with an optional reason (16-B)', async () => {
+    const user = userEvent.setup();
+    vi.mocked(commandeService.getById).mockResolvedValue({
+      ...commande('recue_partiel'),
+      quantite_commandee: 10,
+      quantite_recue: 4,
+      reste_a_recevoir: 6,
+    });
+    vi.mocked(commandeService.updateStatut).mockResolvedValue({ statut: 'soldee', inchange: false });
+    renderAt();
+    // Une commande qui a reçu ne s'annule plus : seul « Solder le reste » la ferme.
+    await user.click(await screen.findByRole('button', { name: 'Plus d’actions' }));
+    expect(screen.queryByRole('menuitem', { name: 'Annuler la commande' })).toBeNull();
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: 'Solder le reste' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/4 reçu\(s\) sur 10 : les 6 restant\(s\) ne seront plus attendus/)).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText(/Pourquoi le reste ne viendra pas/), 'Rupture chez le fournisseur');
+    await user.click(within(dialog).getByRole('button', { name: 'Solder le reste' }));
+    await waitFor(() =>
+      expect(commandeService.updateStatut).toHaveBeenCalledWith(6, 'soldee', 'Rupture chez le fournisseur')
+    );
+  });
+
+  it('says why a soldered order no longer expects anything (16-B)', async () => {
+    vi.mocked(commandeService.getById).mockResolvedValue({
+      ...commande('soldee'),
+      cloture_le: '2026-12-08T10:00:00Z',
+      motif_cloture: 'Rupture chez le fournisseur',
+    });
+    renderAt();
+    expect(await screen.findByText('Commande soldée : une partie a été reçue, le reste ne viendra pas')).toBeInTheDocument();
+    expect(screen.getByText('Soldée le')).toBeInTheDocument();
+    expect(screen.getByText('Rupture chez le fournisseur')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Réceptionner la commande/ })).toBeNull();
   });
 
   it('says the order is missing instead of showing a blank page', async () => {

@@ -1,8 +1,8 @@
 import pool from '../db/connection';
 import { BaseService } from './BaseService';
-import { logAudit } from '../middleware/audit';
+import { AuditService } from './AuditService';
 import { logger } from '../utils/logger';
-import { costedStockIn } from './StockCostingService';
+import { businessError } from '../utils/errors';
 
 export interface StockLocationRecord {
   id: number;
@@ -12,7 +12,9 @@ export interface StockLocationRecord {
   responsable_id: number | null;
   actif: boolean;
   est_principal: boolean;
-  location_type: 'depot' | 'magasin' | null;
+  location_type: 'depot' | 'magasin' | 'defectueux' | null;
+  /** Lot 05-C/2 : la boutique d'un emplacement « Défectueux » ; NULL sinon. */
+  boutique_id: number | null;
   created_at: string;
 }
 
@@ -22,26 +24,49 @@ export interface CreateLocationInput {
   adresse?: string;
   responsable_id?: number;
   est_principal?: boolean;
+  /** Lot 08-G / 13-B : « magasin » vend et a sa caisse, « depot » ne vend pas. */
+  location_type?: 'magasin' | 'depot';
   req?: any;
+}
+
+/**
+ * Lot 05-C/2 : un emplacement « Défectueux » suit sa boutique (nom, adresse,
+ * état — trigger `trg_sync_emplacement_defectueux`) : il ne se modifie ni ne
+ * se désactive seul (409 EMPLACEMENT_DEFECTUEUX).
+ */
+function refusDefectueux(nom: string, geste: 'se modifie' | 'se désactive'): Error {
+  return businessError(
+    409,
+    `« ${nom} » suit sa boutique : il ${geste} avec elle.`,
+    'EMPLACEMENT_DEFECTUEUX'
+  );
 }
 
 export class StockLocationService extends BaseService<StockLocationRecord> {
   protected tableName = 'stock_locations';
-  protected selectColumns = 'sl.id, sl.code, sl.nom, sl.adresse, sl.responsable_id, sl.actif, sl.est_principal, sl.location_type, sl.created_at, u.username as responsable_username';
+  protected selectColumns = 'sl.id, sl.code, sl.nom, sl.adresse, sl.responsable_id, sl.actif, sl.est_principal, sl.location_type, sl.boutique_id, sl.created_at, u.username as responsable_username';
   protected defaultSortColumn = 'created_at';
   protected allowedSortColumns = ['created_at', 'nom', 'code'];
 
   /**
    * Get all stock locations
    */
-  async getAll(options?: { search?: string; actif?: boolean }): Promise<StockLocationRecord[]> {
+  async getAll(options?: { search?: string; actif?: boolean; inclureDefectueux?: boolean }): Promise<StockLocationRecord[]> {
+    // Lot 05-C/2 : les emplacements « Défectueux » ne sont ni des lieux de
+    // vente, ni des départs ou arrivées de transfert : hors de la liste, sauf
+    // demande (filtre de l'inventaire). Chacun suit sa boutique dans l'ordre.
     let query = `
       SELECT ${this.selectColumns}
       FROM stock_locations sl
       LEFT JOIN utilisateurs u ON sl.responsable_id = u.id
+      LEFT JOIN stock_locations b ON b.id = sl.boutique_id
       WHERE 1=1
     `;
     const params: any[] = [];
+
+    if (!options?.inclureDefectueux) {
+      query += ` AND sl.location_type IS DISTINCT FROM 'defectueux'`;
+    }
 
     if (options?.actif !== undefined) {
       query += ` AND sl.actif = $${params.length + 1}`;
@@ -53,7 +78,7 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
       params.push(`%${options.search}%`, `%${options.search}%`);
     }
 
-    query += ' ORDER BY sl.est_principal DESC, sl.nom ASC';
+    query += ' ORDER BY COALESCE(b.est_principal, sl.est_principal) DESC, COALESCE(b.nom, sl.nom) ASC, COALESCE(b.id, sl.id) ASC, sl.boutique_id NULLS FIRST';
 
     const { rows } = await pool.query(query, params);
     return rows;
@@ -82,7 +107,7 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
     try {
       await client.query('BEGIN');
 
-      const { code, nom, adresse, responsable_id, est_principal, req } = input;
+      const { code, nom, adresse, responsable_id, est_principal, location_type, req } = input;
 
       // If this is marked as principal, unset others
       if (est_principal) {
@@ -90,21 +115,21 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
       }
 
       const { rows } = await client.query(
-        `INSERT INTO stock_locations (code, nom, adresse, responsable_id, est_principal)
-         VALUES ($1, $2, $3, $4, $5)
+        `INSERT INTO stock_locations (code, nom, adresse, responsable_id, est_principal, location_type)
+         VALUES ($1, $2, $3, $4, $5, $6)
          RETURNING *`,
-        [code, nom, adresse || null, responsable_id || null, est_principal || false]
+        [code, nom, adresse || null, responsable_id || null, est_principal || false, location_type]
       );
 
       await client.query('COMMIT');
 
-      await logAudit({
-        utilisateur_id: responsable_id || (req?.user?.id),
+      await AuditService.noter({
+        userId: responsable_id || (req?.user?.id),
         action: 'create',
-        table_name: 'stock_locations',
-        record_id: rows[0].id,
+        table: 'stock_locations',
+        recordId: rows[0].id,
         req,
-        new_values: { code, nom },
+        apres: { code, nom, location_type },
       });
 
       logger.info({ locationId: rows[0].id, code }, 'Stock location created');
@@ -127,10 +152,16 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
     try {
       await client.query('BEGIN');
 
-      const { rows: existing } = await client.query('SELECT id FROM stock_locations WHERE id = $1 FOR UPDATE', [id]);
+      const { rows: existing } = await client.query(
+        'SELECT id, nom, location_type FROM stock_locations WHERE id = $1 FOR UPDATE',
+        [id]
+      );
       if (existing.length === 0) {
         await client.query('ROLLBACK');
         return null;
+      }
+      if (existing[0].location_type === 'defectueux') {
+        throw refusDefectueux(existing[0].nom, 'se modifie');
       }
 
       if (input.est_principal) {
@@ -140,7 +171,7 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
       const fields: string[] = [];
       const params: any[] = [];
       let i = 1;
-      for (const col of ['code', 'nom', 'adresse', 'responsable_id', 'est_principal'] as const) {
+      for (const col of ['code', 'nom', 'adresse', 'responsable_id', 'est_principal', 'location_type'] as const) {
         if (input[col] !== undefined) {
           fields.push(`${col} = $${i++}`);
           params.push(input[col]);
@@ -157,13 +188,13 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
       );
 
       await client.query('COMMIT');
-      await logAudit({
-        utilisateur_id: input.req?.user?.id || null,
+      await AuditService.noter({
+        userId: input.req?.user?.id || null,
         action: 'update',
-        table_name: 'stock_locations',
-        record_id: id,
+        table: 'stock_locations',
+        recordId: id,
         req: input.req,
-        new_values: input,
+        apres: input,
       });
       return rows[0];
     } catch (error) {
@@ -179,8 +210,12 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
    * Deactivate a location (soft). Blocked if it is principal or still holds stock.
    */
   async deactivate(id: number, req?: any): Promise<{ ok: boolean; reason?: string }> {
-    const { rows: locRows } = await pool.query('SELECT est_principal FROM stock_locations WHERE id = $1', [id]);
+    const { rows: locRows } = await pool.query(
+      'SELECT est_principal, nom, location_type FROM stock_locations WHERE id = $1',
+      [id]
+    );
     if (locRows.length === 0) return { ok: false, reason: 'not_found' };
+    if (locRows[0].location_type === 'defectueux') throw refusDefectueux(locRows[0].nom, 'se désactive');
     if (locRows[0].est_principal) return { ok: false, reason: 'principal' };
 
     const { rows: stockRows } = await pool.query(
@@ -190,11 +225,11 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
     if (parseFloat(stockRows[0].qty) > 0) return { ok: false, reason: 'has_stock' };
 
     await pool.query('UPDATE stock_locations SET actif = false WHERE id = $1', [id]);
-    await logAudit({
-      utilisateur_id: req?.user?.id || null,
+    await AuditService.noter({
+      userId: req?.user?.id || null,
       action: 'deactivate',
-      table_name: 'stock_locations',
-      record_id: id,
+      table: 'stock_locations',
+      recordId: id,
       req,
     });
     return { ok: true };
@@ -203,6 +238,25 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
   /**
    * Get stock levels for a location
    */
+  /**
+   * Lot 13-C : les comptes affectés à l'emplacement (une seule table), ceux
+   * dont c'est l'emplacement par défaut en tête. null si l'emplacement n'existe pas.
+   */
+  async getEquipe(locationId: number): Promise<any[] | null> {
+    const { rows: existe } = await pool.query('SELECT 1 FROM stock_locations WHERE id = $1', [locationId]);
+    if (existe.length === 0) return null;
+    const { rows } = await pool.query(
+      `SELECT u.id, u.username, u.nom_complet, r.nom AS role, u.actif, ulr.est_defaut
+         FROM user_location_roles ulr
+         JOIN utilisateurs u ON u.id = ulr.utilisateur_id
+         LEFT JOIN roles r ON r.id = u.role_id
+        WHERE ulr.location_id = $1
+        ORDER BY u.actif DESC, ulr.est_defaut DESC, COALESCE(NULLIF(u.nom_complet, ''), u.username)`,
+      [locationId]
+    );
+    return rows;
+  }
+
   async getStockLevels(locationId: number): Promise<any[]> {
     const { rows } = await pool.query(
       `SELECT spl.id, spl.produit_id, spl.quantite,
@@ -247,30 +301,6 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
 
     const { rows } = await pool.query(query, params);
     return rows;
-  }
-
-  /**
-   * Adjust stock for a product at a location by a (signed) delta — additive, not absolute.
-   * Positive deltas go through the costed stock-in (current cmp, else produits.prix_achat)
-   * so a fresh row is never valued at cmp=0; negative deltas are a removal at cmp.
-   */
-  async adjustStock(productId: number, locationId: number, delta: number): Promise<void> {
-    if (delta > 0) {
-      await costedStockIn(pool, {
-        produitId: productId,
-        locationId,
-        quantite: delta,
-        unitCost: null,
-      });
-      return;
-    }
-    await pool.query(
-      `INSERT INTO stock_par_location (produit_id, location_id, quantite)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (produit_id, location_id)
-       DO UPDATE SET quantite = stock_par_location.quantite + $3, updated_at = CURRENT_TIMESTAMP`,
-      [productId, locationId, delta]
-    );
   }
 }
 

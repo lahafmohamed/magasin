@@ -35,6 +35,9 @@ interface Avoir {
   date_avoir: string;
   statut: string;
   total: number | string;
+  /** Lot 05-B : déduit des factures et remboursé ; le reste est ce qui sert encore. */
+  montant_impute?: number | string | null;
+  montant_rembourse?: number | string | null;
   avoir_type: string | null;
   notes: string | null;
   facture_origine_id?: number;
@@ -53,10 +56,19 @@ interface AvoirStats {
 }
 
 const STATUS_CHIPS = [{ value: 'all', label: 'Tous' }, ...getStatusOptions('avoir', { exclude: ['en_attente'] })];
-const CSV_HEADERS = ['N° d’avoir', 'Client', 'Date', 'Type', 'Statut', 'Facture d’origine', 'Montant'];
+const CSV_HEADERS = ['N° d’avoir', 'Client', 'Date', 'Type', 'Statut', 'Facture d’origine', 'Montant', 'Reste'];
 
 const clientOf = (a: Avoir) => `${a.client_nom || ''} ${a.client_prenom || ''}`.trim();
 const avoirsLabel = (n: number) => `${formatNumber(n)} ${n > 1 ? 'avoirs' : 'avoir'}`;
+
+/** Lot 05-B : ce qui reste à utiliser (un avoir validé peut être entamé) ; 0 une fois utilisé ou annulé. */
+const resteOf = (a: Avoir): number => {
+  if (a.statut !== 'valide' && a.statut !== 'brouillon') return 0;
+  const total = toNumber(a.total) ?? 0;
+  return Math.max(0, total - (toNumber(a.montant_impute) ?? 0) - (toNumber(a.montant_rembourse) ?? 0));
+};
+/** Un avoir validé dont une partie a déjà servi. */
+const estEntame = (a: Avoir) => a.statut === 'valide' && resteOf(a) < (toNumber(a.total) ?? 0);
 
 const csvRow = (a: Avoir) => [
   a.numero_avoir,
@@ -66,6 +78,7 @@ const csvRow = (a: Avoir) => [
   getStatusLabel('avoir', a.statut),
   a.facture_origine_numero || '',
   toNumber(a.total) ?? 0,
+  resteOf(a),
 ];
 
 function TypeTag({ type }: { type: string | null }) {
@@ -157,7 +170,16 @@ export default function Avoirs() {
       sortKey: 'total',
       align: 'right',
       numeric: true,
-      render: (a) => <Money value={a.total} />,
+      render: (a) => (
+        <>
+          <Money value={a.total} />
+          {estEntame(a) && (
+            <span className="block text-xs text-muted-foreground">
+              reste <Money value={resteOf(a)} />
+            </span>
+          )}
+        </>
+      ),
     },
   ];
 
@@ -173,13 +195,14 @@ export default function Avoirs() {
       <DataCardRow label="Type" value={<TypeTag type={a.avoir_type} />} />
       <DataCardRow label="Facture d’origine" value={factureCell(a)} />
       <DataCardRow label="Montant" value={<Money value={a.total} />} numeric />
+      {estEntame(a) && <DataCardRow label="Reste" value={<Money value={resteOf(a)} />} numeric />}
     </DataCard>
   );
 
   // Pas de couleur sur les montants des tuiles : le libellé dit ce qu'ils sont.
   const statTiles = (stats: AvoirStats | null): StatTile[] => [
     {
-      label: 'Validés, non utilisés',
+      label: 'Reste à utiliser',
       value: stats ? formatCurrency(stats.valideTotal) : '—',
       hint: stats ? avoirsLabel(stats.valideCount) : undefined,
     },

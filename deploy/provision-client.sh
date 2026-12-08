@@ -43,7 +43,8 @@ if [ -z "$SLUG" ] || [ -z "$DOMAIN" ] || [ -z "$API_PORT" ]; then usage; fi
 BASE="$HOME/clients/$SLUG"
 APP="$BASE/magasin"
 DB_NAME_C="${SLUG}_db"
-DB_USER_C="${SLUG}_user"
+DB_USER_C="${SLUG}_user"      # rôle de l'API (mot de passe dans backend/.env)
+DB_OWNER_C="${SLUG}_owner"    # propriétaire, sans connexion (lot 28-I)
 
 # --- Garde-fous -------------------------------------------------------------
 if [ -d "$APP" ]; then
@@ -60,11 +61,15 @@ echo "=== Provisioning client '$SLUG' ($DOMAIN, API :$API_PORT) ==="
 
 # --- 1. PostgreSQL ----------------------------------------------------------
 DB_PASS="$(openssl rand -hex 24)"
-echo "[1/8] Création DB $DB_NAME_C + utilisateur $DB_USER_C ..."
+echo "[1/8] Création DB $DB_NAME_C, propriétaire $DB_OWNER_C, API $DB_USER_C ..."
 # SQL via stdin : le mot de passe n'apparaît jamais dans la ligne de commande (ps)
+# Lot 28-I : la base appartient à un rôle sans connexion ; l'API (DB_USER_C) ne
+# reçoit que lire et écrire les données (deploy/droits-base.sh, étape 5).
 psql -d postgres -v ON_ERROR_STOP=1 <<SQL
 CREATE USER $DB_USER_C WITH PASSWORD '$DB_PASS';
-CREATE DATABASE $DB_NAME_C OWNER $DB_USER_C;
+CREATE ROLE $DB_OWNER_C NOLOGIN;
+GRANT $DB_OWNER_C TO CURRENT_USER;
+CREATE DATABASE $DB_NAME_C OWNER $DB_OWNER_C;
 SQL
 
 # --- 2. Clone ---------------------------------------------------------------
@@ -102,24 +107,37 @@ if [ "$DEMO_FLAG" = "--demo" ]; then
   ADMIN_USERNAME="demo"
   ADMIN_PASSWORD="Demo2026!"
   MUST_CHANGE="false"
+  MODE_DEMO="true"     # seule une base marquée peut être vidée par reset-demo.sh (28-G1)
 else
   ADMIN_USERNAME="admin"
   ADMIN_PASSWORD="$(openssl rand -base64 12 | tr -d '/+=' | cut -c1-12)!A1"
   MUST_CHANGE="true"
+  MODE_DEMO="false"
 fi
+# Sous le propriétaire (socket, SET ROLE) : l'API ne crée aucune table.
 (cd "$APP/backend" && \
-  DB_HOST=localhost DB_PORT=5432 DB_USER="$DB_USER_C" DB_PASSWORD="$DB_PASS" DB_NAME="$DB_NAME_C" \
+  DB_HOST="${PGSOCKET:-/var/run/postgresql}" DB_PORT=5432 DB_USER="$(whoami)" DB_PASSWORD="" \
+  DB_OWNER_ROLE="$DB_OWNER_C" DB_NAME="$DB_NAME_C" \
   ADMIN_USERNAME="$ADMIN_USERNAME" ADMIN_PASSWORD="$ADMIN_PASSWORD" \
   ADMIN_EMAIL="admin@$DOMAIN" ADMIN_FULLNAME="Administrateur" \
-  ADMIN_MUST_CHANGE_PASSWORD="$MUST_CHANGE" \
+  ADMIN_MUST_CHANGE_PASSWORD="$MUST_CHANGE" MODE_DEMO="$MODE_DEMO" \
   MAGASIN_CODE="MAG-01" MAGASIN_NAME="Magasin principal" \
   node scripts/ci-db-setup.mjs)
+echo "[5/8] Droits : l'API lit et écrit, le journal en ajout seul (lot 28-I) ..."
+bash "$APP/deploy/droits-base.sh" "$SLUG"
 
 # --- 6. pm2 -----------------------------------------------------------------
 echo "[6/8] Démarrage pm2 (${SLUG}-api) ..."
 # dotenv charge backend/.env : cwd = backend, aucun secret dans pm2
 (cd "$APP/backend" && pm2 start dist/server.js --name "${SLUG}-api" --time)
 pm2 save
+# Lot 28-J : journaux pm2 tournés, gardés 30 jours (une fois par serveur ;
+# sans module, ~/.pm2/logs grossit sans fin).
+if ! pm2 describe pm2-logrotate > /dev/null 2>&1; then
+  pm2 install pm2-logrotate > /dev/null || echo "      ATTENTION: pm2-logrotate non installé (réseau ?) — à faire à la main."
+fi
+pm2 set pm2-logrotate:retain 30 > /dev/null 2>&1 || true
+pm2 set pm2-logrotate:max_size 10M > /dev/null 2>&1 || true
 sleep 2
 if curl -fsS "http://localhost:$API_PORT/api/health" > /dev/null; then
   echo "      Health check OK."
@@ -180,7 +198,7 @@ cat <<EOF
 ==========================================================
   URL           : https://$DOMAIN  (après nginx + certbot)
   API           : http://localhost:$API_PORT  (pm2: ${SLUG}-api)
-  Base          : $DB_NAME_C (user $DB_USER_C — mot de passe dans backend/.env)
+  Base          : $DB_NAME_C (propriétaire $DB_OWNER_C ; API $DB_USER_C — mot de passe dans backend/.env)
   Connexion app : voir $CRED_FILE (à supprimer après transmission au client)
 EOF
 if [ "$MUST_CHANGE" = "true" ]; then

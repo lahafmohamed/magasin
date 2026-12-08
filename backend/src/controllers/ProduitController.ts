@@ -1,17 +1,18 @@
 import { Request, Response } from 'express';
 import { consoleError as loggerError } from '../utils/logError';
 import pool from '../db/connection';
-import { produitService, EMPLACEMENT_INVALIDE } from '../services/ProduitService';
+import { produitService, EMPLACEMENT_INVALIDE, lireVersionFiche } from '../services/ProduitService';
 import { codeBarreService } from '../services/CodeBarreService';
 import {
   buildMagasinProductsQuery,
   isMagasinLocationId,
   getDefaultMagasinLocationId,
+  getMagasinLocations,
+  boutiquesDeVente,
   SALES_DEPOT_ERROR_MESSAGE,
 } from '../services/StockMagasinService';
 import { successResponse } from '../utils/response';
 import { AuthRequest } from '../middleware/auth';
-import { logAudit } from '../middleware/audit';
 import { parsePagination } from '../utils/pagination';
 import { businessStatusOf } from '../utils/errors';
 import { PRODUCT_MONEY_KEYS, redactForRole, seesAmounts } from '../utils/roleRedaction';
@@ -110,20 +111,13 @@ export class ProduitController {
    * GET /api/produits/ventes/locations
    * Magasin-only locations for the Ventes location selector.
    */
-  static async getVentesLocations(_req: Request, res: Response): Promise<void> {
+  static async getVentesLocations(req: Request, res: Response): Promise<void> {
     try {
-      const { rows } = await pool.query(
-        `SELECT id, code, nom, est_principal
-         FROM stock_locations
-         WHERE actif = true
-           AND NOT (
-             UPPER(code) LIKE 'DEPOT%'
-             OR UPPER(nom) LIKE '%DÉPÔT%'
-             OR UPPER(nom) LIKE '%DEPOT%'
-           )
-         ORDER BY est_principal DESC, id ASC`,
-      );
-      res.json(successResponse(rows));
+      // Lot 13-B : une seule définition du périmètre de vente (StockMagasinService).
+      // Lot 13-D1 : seulement les boutiques où l'utilisateur vend, sa boutique
+      // par défaut en tête (`est_defaut`) ; une seule → l'écran ne demande rien.
+      const user = (req as AuthRequest).user;
+      res.json(successResponse(user ? await boutiquesDeVente({ id: user.id, role: user.role }) : await getMagasinLocations()));
     } catch (error: any) {
       loggerError('GET /api/produits/ventes/locations', error);
       res.status(500).json({ success: false, error: 'Erreur serveur' });
@@ -176,22 +170,19 @@ export class ProduitController {
   static async create(req: Request, res: Response): Promise<void> {
     try {
       const authReq = req as AuthRequest;
-      const produit = await produitService.create({
-        ...req.body,
-        cree_par: authReq.user?.id,
-      });
-
-      await logAudit({
-        utilisateur_id: authReq.user?.id || null,
-        action: 'create',
-        table_name: 'produits',
-        record_id: produit.id,
-        req,
-        new_values: produit,
-      });
+      // Lot 26-A2 : la trace est écrite par le service, dans la transaction.
+      const produit = await produitService.create(
+        { ...req.body, cree_par: authReq.user?.id },
+        req
+      );
 
       res.status(201).json(successResponse(redact(req, produit), 'Produit créé'));
     } catch (error: any) {
+      const statut = businessStatusOf(error);
+      if (statut) {
+        res.status(statut).json({ success: false, error: error.message, code: error.code });
+        return;
+      }
       if (error.code === '23505') {
         res.status(400).json({ success: false, error: uniqueViolationMessage(error) });
         return;
@@ -244,29 +235,32 @@ export class ProduitController {
         res.status(400).json({ success: false, error: 'Aucun champ à mettre à jour' });
         return;
       }
-      const produit = await produitService.update(parseInt(req.params.id), {
-        ...body,
-        modifie_par: authReq.user?.id,
-      });
+      // Lot 10-B : `If-Match` = la date `updated_at` lue à l'ouverture de la fiche.
+      const siVersion = lireVersionFiche(req.get('If-Match'));
+      if (siVersion === 'illisible') {
+        res.status(400).json({ success: false, error: 'En-tête If-Match illisible : attendu la date de modification du produit.' });
+        return;
+      }
+      const produit = await produitService.update(
+        parseInt(req.params.id),
+        { ...body, modifie_par: authReq.user?.id },
+        { siVersion, req }
+      );
 
       if (!produit) {
         res.status(404).json({ success: false, error: 'Produit non trouvé' });
         return;
       }
 
-      await logAudit({
-        utilisateur_id: authReq.user?.id || null,
-        action: 'update',
-        table_name: 'produits',
-        record_id: produit.id,
-        req,
-        new_values: req.body,
-      });
-
       res.json(successResponse(redact(req, produit), 'Produit modifié'));
     } catch (error: any) {
       if (error.message === 'Aucun champ à mettre à jour') {
         res.status(400).json({ success: false, error: error.message });
+        return;
+      }
+      const statut = businessStatusOf(error);
+      if (statut) {
+        res.status(statut).json({ success: false, error: error.message, code: error.code });
         return;
       }
       if (error.code === '23505') {
@@ -281,23 +275,20 @@ export class ProduitController {
   static async delete(req: Request, res: Response): Promise<void> {
     try {
       const id = parseInt(req.params.id);
-      const deleted = await produitService.softDelete(id);
+      const deleted = await produitService.supprimer(id, (req as AuthRequest).user?.id ?? null, req);
 
       if (!deleted) {
         res.status(404).json({ success: false, error: 'Produit non trouvé' });
         return;
       }
 
-      await logAudit({
-        utilisateur_id: (req as AuthRequest).user?.id || null,
-        action: 'delete',
-        table_name: 'produits',
-        record_id: id,
-        req,
-      });
-
       res.json(successResponse(null, 'Produit supprimé'));
     } catch (error: any) {
+      const statut = businessStatusOf(error);
+      if (statut) {
+        res.status(statut).json({ success: false, error: error.message, code: error.code });
+        return;
+      }
       if (error.code === '23503') {
         res.status(400).json({ success: false, error: 'Ce produit est lié à des factures' });
         return;
@@ -307,30 +298,45 @@ export class ProduitController {
     }
   }
 
+  /** Lot 10-B : `POST /produits/:id/corriger-cout` (gérant, admin). `apercu` n'écrit rien. */
+  static async corrigerCout(req: Request, res: Response): Promise<void> {
+    try {
+      const authReq = req as AuthRequest;
+      const { cout, motif, apercu } = req.body;
+      const resultat = await produitService.corrigerCout(
+        parseInt(req.params.id),
+        { cout, motif, apercu },
+        authReq.user?.id,
+        req
+      );
+      if (!resultat) {
+        res.status(404).json({ success: false, error: 'Produit non trouvé' });
+        return;
+      }
+      res.json(successResponse(resultat, apercu ? 'Aperçu de la correction' : 'Coût corrigé'));
+    } catch (error: any) {
+      const statut = businessStatusOf(error);
+      if (statut) {
+        res.status(statut).json({ success: false, error: error.message, code: error.code });
+        return;
+      }
+      loggerError('POST /api/produits/:id/corriger-cout', error);
+      res.status(500).json({ success: false, error: 'Erreur serveur' });
+    }
+  }
+
   static async adjustStock(req: Request, res: Response): Promise<void> {
     try {
       const id = parseInt(req.params.id);
-      const { quantite, location_id, raison } = req.body;
-      const result = await produitService.adjustStock(id, quantite, location_id, raison);
+      const { quantite, fixer_a, stock_lu, location_id, raison, motif_code } = req.body;
+      const ecart = fixer_a !== undefined ? { fixer_a, stock_lu } : quantite;
+      const result = await produitService.adjustStock(id, ecart, location_id, raison, (req as AuthRequest).user?.id, motif_code, req);
 
       if (!result) {
         res.status(404).json({ success: false, error: 'Produit non trouvé' });
         return;
       }
 
-      await logAudit({
-        utilisateur_id: (req as AuthRequest).user?.id || null,
-        action: 'update',
-        table_name: 'produits',
-        record_id: id,
-        req,
-        new_values: {
-          stock: result.stock,
-          quantite,
-          location_id: result.location_id,
-          mouvement_id: result.mouvement_id,
-        },
-      });
 
       res.json(successResponse(result, 'Stock mis à jour'));
     } catch (error: any) {
@@ -346,7 +352,12 @@ export class ProduitController {
     }
     const status = businessStatusOf(error);
     if (status) {
-      res.status(status).json({ success: false, error: error.message, ...(error.code ? { code: error.code } : {}) });
+      res.status(status).json({
+        success: false,
+        error: error.message,
+        ...(error.code ? { code: error.code } : {}),
+        ...(error.details ?? {}),
+      });
       return;
     }
     loggerError(context, error);
@@ -383,10 +394,21 @@ export class ProduitController {
     }
   }
 
+  static async getStockParEmplacement(req: Request, res: Response): Promise<void> {
+    try {
+      const data = await produitService.getStockParEmplacement(parseInt(req.params.id));
+      res.json(successResponse(data));
+    } catch (error) {
+      loggerError('GET /api/produits/:id/stock-emplacements', error);
+      res.status(500).json({ success: false, error: 'Erreur serveur' });
+    }
+  }
+
   static async getStockHistory(req: Request, res: Response): Promise<void> {
     try {
       const data = await produitService.getStockHistory(parseInt(req.params.id), parseInt(req.query.limit as string) || 50);
-      res.json(successResponse(data));
+      // Lot 15-C : le dépôt voit les quantités, jamais la valeur d'un mouvement.
+      res.json(successResponse(redact(req, data)));
     } catch (error) {
       loggerError('GET /api/produits/:id/mouvements', error);
       res.status(500).json({ success: false, error: 'Erreur serveur' });
@@ -396,23 +418,18 @@ export class ProduitController {
   static async addStockMovement(req: Request, res: Response): Promise<void> {
     try {
       const id = parseInt(req.params.id);
-      const { type_mouvement, quantite, location_id, raison, reference_liee } = req.body;
-      // NOTE: service signature is (produitId, type, quantite, locationId?, raison?, reference_liee?)
-      const result = await produitService.addStockMovement(id, type_mouvement, quantite, location_id, raison, reference_liee);
+      const { type_mouvement, quantite, fixer_a, stock_lu, location_id, raison, reference_liee, motif_code } = req.body;
+      // « Fixer à » (lot 12-A) : l'écart est calculé par le service, sur le stock verrouillé.
+      const ecart = fixer_a !== undefined ? { fixer_a, stock_lu } : quantite;
+      const result = await produitService.addStockMovement(
+        id, type_mouvement, ecart, location_id, raison, reference_liee, (req as AuthRequest).user?.id, motif_code, req
+      );
 
       if (!result) {
         res.status(404).json({ success: false, error: 'Produit non trouvé' });
         return;
       }
 
-      await logAudit({
-        utilisateur_id: (req as AuthRequest).user?.id || null,
-        action: 'update',
-        table_name: 'produits',
-        record_id: id,
-        req,
-        new_values: { type_mouvement, quantite, location_id: result.location_id, mouvement_id: result.mouvement_id },
-      });
 
       res.status(201).json(successResponse(result, 'Mouvement enregistré'));
     } catch (error: any) {
@@ -448,14 +465,35 @@ export class ProduitController {
 
       const defaultSupplier = supplierResult.rows[0];
 
-      // Queries 2-6 are independent of each other (only keyed on productId) and
-      // run after the existence check above — fire them in parallel rather than
-      // as six sequential round-trips.
+      // Lot 16-A : un achat est ce qui est entré (une réception, à son coût)
+      // ou une facture fournisseur saisie seule (ni commande ni réception) —
+      // jamais une ligne de commande, qui n'est qu'une intention. Une facture
+      // rattachée à une commande ou à une réception est déjà comptée par la
+      // réception : la compter aussi doublerait l'achat.
+      const ACHATS_SQL = `
+        SELECT rl.cout_unitaire AS prix_unitaire, rl.quantite_recue AS quantite,
+               r.date_reception::timestamp AS date_achat, r.numero_reception AS numero,
+               t.raison_sociale AS fournisseur_nom, 'reception' AS source
+          FROM reception_lignes rl
+          JOIN receptions r ON r.id = rl.reception_id
+          LEFT JOIN commandes_fournisseur c ON c.id = r.commande_id
+          LEFT JOIN tiers t ON t.id = c.tiers_id
+         WHERE rl.produit_id = $1 AND rl.quantite_recue > 0
+        UNION ALL
+        SELECT ffl.prix_unitaire, ffl.quantite,
+               ff.date_facture::timestamp, ff.numero_facture_fournisseur,
+               t.raison_sociale, 'facture'
+          FROM facture_fournisseur_lignes ffl
+          JOIN factures_fournisseur ff ON ff.id = ffl.facture_id AND ff.statut <> 'annulee'
+          LEFT JOIN tiers t ON t.id = ff.tiers_id
+         WHERE ffl.produit_id = $1 AND ff.commande_id IS NULL AND ff.reception_id IS NULL`;
+
+      // Queries 2-5 are independent of each other (only keyed on productId) and
+      // run after the existence check above — fire them in parallel.
       const [
         priceStatsResult,
         recentPurchaseResult,
         purchaseHistoryResult,
-        orderHistoryResult,
         topBuyerResult,
       ] = await Promise.all([
         // 2. Purchase price stats (min, max, avg, count)
@@ -464,66 +502,23 @@ export class ProduitController {
                   MIN(prix_unitaire) as prix_min,
                   MAX(prix_unitaire) as prix_max,
                   ROUND(AVG(prix_unitaire), 0)::numeric(15,0) as prix_moyen
-           FROM (
-             SELECT ffl.prix_unitaire
-             FROM facture_fournisseur_lignes ffl
-             JOIN factures_fournisseur ff ON ffl.facture_id = ff.id AND ff.statut != 'annulee'
-             WHERE ffl.produit_id = $1
-             UNION ALL
-             SELECT cl.prix_unitaire
-             FROM commande_lignes cl
-             JOIN commandes_fournisseur cf ON cl.commande_id = cf.id AND cf.statut NOT IN ('annulee')
-             WHERE cl.produit_id = $1
-           ) all_prices`,
+           FROM (${ACHATS_SQL}) achats`,
           [productId],
         ),
-        // 3. Most recent actual purchase price (from supplier invoices or orders)
+        // 3. Most recent purchase
         pool.query(
-          `SELECT prix_unitaire, fournisseur_nom, source, date_achat FROM (
-             SELECT ffl.prix_unitaire, t.raison_sociale as fournisseur_nom,
-                    'facture' as source, ff.date_facture as date_achat
-             FROM facture_fournisseur_lignes ffl
-             JOIN factures_fournisseur ff ON ffl.facture_id = ff.id AND ff.statut != 'annulee'
-             LEFT JOIN tiers t ON ff.tiers_id = t.id
-             WHERE ffl.produit_id = $1
-             UNION ALL
-             SELECT cl.prix_unitaire, t.raison_sociale as fournisseur_nom,
-                    'commande' as source, cf.date_commande as date_achat
-             FROM commande_lignes cl
-             JOIN commandes_fournisseur cf ON cl.commande_id = cf.id AND cf.statut NOT IN ('annulee')
-             LEFT JOIN tiers t ON cf.tiers_id = t.id
-             WHERE cl.produit_id = $1
-           ) combined
-           ORDER BY date_achat DESC
-           LIMIT 1`,
+          `SELECT prix_unitaire, fournisseur_nom, source, date_achat
+             FROM (${ACHATS_SQL}) achats
+            ORDER BY date_achat DESC
+            LIMIT 1`,
           [productId],
         ),
-        // 4a. Purchase history from supplier invoices
+        // 4. Last purchases (réceptions and stand-alone supplier invoices)
         pool.query(
-          `SELECT ff.numero_facture_fournisseur, ff.date_facture,
-                  ffl.prix_unitaire, ffl.quantite,
-                  t.raison_sociale as fournisseur_nom
-           FROM facture_fournisseur_lignes ffl
-           JOIN factures_fournisseur ff ON ffl.facture_id = ff.id
-             AND ff.statut != 'annulee'
-           LEFT JOIN tiers t ON ff.tiers_id = t.id
-           WHERE ffl.produit_id = $1
-           ORDER BY ff.date_facture DESC
-           LIMIT 10`,
-          [productId],
-        ),
-        // 4b. Also from commandes_fournisseur for additional purchase history
-        pool.query(
-          `SELECT cl.prix_unitaire, cl.quantite,
-                  cf.numero_commande, cf.date_commande,
-                  t.raison_sociale as fournisseur_nom
-           FROM commande_lignes cl
-           JOIN commandes_fournisseur cf ON cl.commande_id = cf.id
-             AND cf.statut NOT IN ('annulee')
-           LEFT JOIN tiers t ON cf.tiers_id = t.id
-           WHERE cl.produit_id = $1
-           ORDER BY cf.date_commande DESC
-           LIMIT 10`,
+          `SELECT prix_unitaire, quantite, date_achat, numero, fournisseur_nom, source
+             FROM (${ACHATS_SQL}) achats
+            ORDER BY date_achat DESC
+            LIMIT 10`,
           [productId],
         ),
         // 5. Top buyer (client who buys this product the most)
@@ -562,15 +557,10 @@ export class ProduitController {
               : null,
             purchase_history: purchaseHistoryResult.rows.map((r) => ({
               fournisseur: r.fournisseur_nom,
-              numero: r.numero_facture_fournisseur,
-              date: r.date_facture,
+              numero: r.numero,
+              date: r.date_achat,
               quantite: r.quantite,
-            })),
-            order_history: orderHistoryResult.rows.map((r) => ({
-              fournisseur: r.fournisseur_nom,
-              numero: r.numero_commande,
-              date: r.date_commande,
-              quantite: r.quantite,
+              source: r.source,
             })),
             top_buyer: null,
           }),
@@ -602,17 +592,11 @@ export class ProduitController {
             : null,
           purchase_history: purchaseHistoryResult.rows.map((r) => ({
             fournisseur: r.fournisseur_nom,
-            numero: r.numero_facture_fournisseur,
-            date: r.date_facture,
+            numero: r.numero,
+            date: r.date_achat,
             prix_unitaire: parseFloat(r.prix_unitaire) || 0,
             quantite: r.quantite,
-          })),
-          order_history: orderHistoryResult.rows.map((r) => ({
-            fournisseur: r.fournisseur_nom,
-            numero: r.numero_commande,
-            date: r.date_commande,
-            prix_unitaire: parseFloat(r.prix_unitaire) || 0,
-            quantite: r.quantite,
+            source: r.source,
           })),
           top_buyer: topBuyerResult.rows[0]
             ? {

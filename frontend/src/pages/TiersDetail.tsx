@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import { Link, useParams } from 'react-router-dom';
 import {
   AlertCircle,
+  Archive,
+  ArchiveRestore,
+  Ban,
   Calendar,
   CheckCircle2,
   CircleDashed,
@@ -10,6 +13,7 @@ import {
   FileText,
   GitMerge,
   ListTodo,
+  LockOpen,
   Mail,
   MessageSquare,
   Phone,
@@ -50,6 +54,7 @@ import { StatusBadge } from '@/components/StatusBadge';
 import { TiersRoleBadge } from '@/components/TiersRoleBadge';
 import { getErrorMessage } from '@/utils/errors';
 import { formatCurrency, formatDate, formatNumber, toNumber } from '@/utils/format';
+import { DESCRIPTION_ARCHIVAGE } from '@/utils/contacts';
 import { formatPaymentMethod, PAYMENT_METHOD_OPTIONS } from '@/utils/paymentMethod';
 import { balanceDirection, tiersMovementHref, tiersMovementLabel, tiersMovementOpenLabel, type BalanceSide } from '@/utils/ledger';
 
@@ -73,15 +78,24 @@ interface TiersInfo {
   rccm: string | null;
   est_client: boolean;
   est_fournisseur: boolean;
+  /** Lot 06-A : `null` = sans limite, 0 = pas de crédit, > 0 = plafond. */
   credit_max: Amount;
+  credit_bloque?: boolean;
+  credit_bloque_motif?: string | null;
+  credit_bloque_le?: string | null;
+  /** Lot 19-A : archivé = absent des listes et des recherches de contacts. */
+  archive_le?: string | null;
 }
 
 interface CompteTotaux {
+  /**
+   * Lot 04-A : le solde de la liste, du plafond et de Crédit clients —
+   * factures dues − acomptes disponibles − avoirs pas encore utilisés.
+   */
   client: {
-    total_facture: number;
-    total_paye: number;
-    total_avoir: number;
-    total_acompte: number;
+    factures_dues: number;
+    acomptes_disponibles: number;
+    avoirs_disponibles: number;
     solde_client: number;
   };
   fournisseur: {
@@ -100,7 +114,10 @@ interface Mouvement {
   libelle: string;
   debit: number;
   credit: number;
+  /** Lot 04-A : imputation d'un acompte ou d'un avoir — montant cité, ni débit ni crédit. */
+  montant_mention?: number | null;
   document_id: number | null;
+  facture_id?: number | null;
   role: 'Client' | 'Fournisseur';
 }
 
@@ -108,6 +125,8 @@ interface Compte {
   tiers: TiersInfo;
   totaux: CompteTotaux;
   mouvements: Mouvement[];
+  /** Lot 04-A : solde client à la veille de la date de début (null sans elle) et à la fin de la période. */
+  releve?: { client: { solde_ouverture: number | null; solde_cloture: number } };
 }
 
 interface Acompte {
@@ -223,6 +242,18 @@ function MovementRef({ reference, text }: { reference?: string | null; text?: st
   return <>{text || '—'}</>;
 }
 
+/** Lot 04-A : une imputation est une mention (« Acompte n° 7 appliqué sur FAC-… · 200 000 FCFA »). */
+function estMention(m: Mouvement): boolean {
+  return m.montant_mention != null;
+}
+
+/** Veille d'une date `yyyy-MM-dd`, au même format. */
+function veille(iso: string): string {
+  const [a, m, j] = iso.split('-').map(Number);
+  const d = new Date(a, m - 1, j - 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 /** Sens d'un solde en mots seuls (« Il vous doit ») : ni flèche ni couleur pour le redire. */
 function BalanceHint({ solde, side }: { solde: number; side: BalanceSide }) {
   return <span>{balanceDirection(solde, side).label}</span>;
@@ -255,6 +286,8 @@ export default function TiersDetail() {
   const confirm = useConfirm();
   const { hasRole } = useAuth();
   const isAdmin = hasRole('admin');
+  // Lot 19-A : gérant et admin archivent et réactivent (l'API refuse les autres rôles).
+  const canArchive = hasRole('admin', 'manager');
 
   // Compte (soldes + relevé)
   const [compte, setCompte] = useState<Compte | null>(null);
@@ -290,6 +323,9 @@ export default function TiersDetail() {
   const [refundForm, setRefundForm] = useState({ montant: '', methode: 'espece', session_caisse_id: '', notes: '' });
   const [refundError, setRefundError] = useState<string | undefined>();
   const [submitting, setSubmitting] = useState(false);
+  const [showBlocage, setShowBlocage] = useState(false);
+  const [motifBlocage, setMotifBlocage] = useState('');
+  const [motifError, setMotifError] = useState<string | undefined>();
   const [showInteractionForm, setShowInteractionForm] = useState(false);
   const [interactionForm, setInteractionForm] = useState(BLANK_INTERACTION);
   const [showTacheForm, setShowTacheForm] = useState(false);
@@ -457,10 +493,22 @@ export default function TiersDetail() {
   const isMixed = isClient && isFourn;
   const nom = `${tiers.raison_sociale}${tiers.prenom ? ` ${tiers.prenom}` : ''}`;
   const soldeClient = totaux.client.solde_client;
+  const releveClient = compte.releve?.client ?? null;
+  // Lot 27-B1 : le PDF est un relevé client. Il s'offre à qui a des mouvements
+  // client — un ancien débiteur sans la case « Client » compris —, pas à un
+  // fournisseur seul (le serveur le refuse : rien à y porter).
+  const aUnReleveClient =
+    isClient ||
+    mouvements.some((m) => m.role === 'Client') ||
+    (releveClient != null && (releveClient.solde_cloture !== 0 || (releveClient.solde_ouverture ?? 0) !== 0));
   const soldeFourn = totaux.fournisseur.solde_fournisseur;
   const canCompensate = isMixed && soldeClient > 0 && soldeFourn > 0;
   const maxComp = canCompensate ? Math.min(soldeClient, soldeFourn) : 0;
+  // Lot 06-A : le crédit se donne. NULL = sans limite, 0 = pas de crédit.
+  const estComptoir = tiers.code === 'PASS';
+  const sansLimite = tiers.credit_max === null;
   const creditMax = toNumber(tiers.credit_max) ?? 0;
+  const creditBloque = !!tiers.credit_bloque;
   const acomptesClientDispo = acomptesClient.reduce((s, a) => s + (toNumber(a.montant_restant) ?? 0), 0);
   const acomptesFournDispo = acomptesFourn.reduce((s, a) => s + (toNumber(a.montant_restant) ?? 0), 0);
   const allAcomptes: Array<{ kind: AcompteKind; acompte: Acompte }> = [
@@ -550,6 +598,85 @@ export default function TiersDetail() {
       toast.error(getErrorMessage(err, 'Impossible d’enregistrer la compensation.'));
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const openBlocage = () => {
+    setMotifBlocage('');
+    setMotifError(undefined);
+    setShowBlocage(true);
+  };
+
+  const handleBlocage = async (e: FormEvent) => {
+    e.preventDefault();
+    const motif = motifBlocage.trim();
+    if (!motif) {
+      setMotifError('Indiquez pourquoi le crédit est bloqué.');
+      requestAnimationFrame(() => document.getElementById('blocage-motif')?.focus());
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await tiersService.update(tiersId, { credit_bloque: true, credit_bloque_motif: motif });
+      toast.success('Crédit bloqué : les ventes à crédit à ce client sont refusées');
+      setShowBlocage(false);
+      void loadCompte();
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Impossible de bloquer le crédit. Réessayez.'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDeblocage = async () => {
+    if (
+      !(await confirm({
+        title: `Débloquer le crédit de «\u00A0${nom}\u00A0» ?`,
+        description: sansLimite
+          ? 'Ses ventes à crédit seront de nouveau acceptées, sans limite de montant.'
+          : creditMax > 0
+            ? `Ses ventes à crédit seront de nouveau acceptées jusqu’à son plafond de ${formatCurrency(creditMax)}.`
+            : 'Il n’a pas de crédit accordé : il continuera de payer comptant tant que vous ne lui en ouvrez pas.',
+        confirmLabel: 'Débloquer le crédit',
+      }))
+    )
+      return;
+    try {
+      await tiersService.update(tiersId, { credit_bloque: false });
+      toast.success('Crédit débloqué');
+      void loadCompte();
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Impossible de débloquer le crédit. Réessayez.'));
+    }
+  };
+
+  // Lot 19-A : archiver garde la fiche, les pièces et la dette ; seul le nom
+  // sort des listes et des recherches de contacts.
+  const handleArchive = async () => {
+    if (
+      !(await confirm({
+        title: `Archiver le contact «\u00A0${nom}\u00A0» ?`,
+        description: DESCRIPTION_ARCHIVAGE,
+        confirmLabel: 'Archiver le contact',
+      }))
+    )
+      return;
+    try {
+      await tiersService.archiver(tiersId);
+      toast.success('Contact archivé : il n’apparaît plus dans les listes ni les recherches');
+      void loadCompte();
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Impossible d’archiver ce contact. Réessayez.'));
+    }
+  };
+
+  const handleReactivate = async () => {
+    try {
+      await tiersService.reactiver(tiersId);
+      toast.success(`«\u00A0${nom}\u00A0» revient dans les listes et les recherches`);
+      void loadCompte();
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Impossible de réactiver ce contact. Réessayez.'));
     }
   };
 
@@ -760,13 +887,17 @@ export default function TiersDetail() {
         footer={
           <BalanceBreakdown
             rows={[
-              { label: 'Facturé', value: totaux.client.total_facture },
-              { label: 'Payé', value: totaux.client.total_paye },
-              { label: 'Avoirs', value: totaux.client.total_avoir, show: totaux.client.total_avoir > 0 },
+              // Lot 04-A : ce qui reste dû, moins l'avance du client — le compte fait le solde.
+              { label: 'Factures dues', value: totaux.client.factures_dues },
               {
-                label: 'Acomptes et compensations',
-                value: totaux.client.total_acompte,
-                show: totaux.client.total_acompte > 0,
+                label: 'Acomptes disponibles',
+                value: -totaux.client.acomptes_disponibles,
+                show: totaux.client.acomptes_disponibles > 0,
+              },
+              {
+                label: 'Avoirs disponibles',
+                value: -totaux.client.avoirs_disponibles,
+                show: totaux.client.avoirs_disponibles > 0,
               },
             ]}
           />
@@ -833,18 +964,22 @@ export default function TiersDetail() {
     );
   }
   if (isClient) {
-    tiles.push(
-      <StatTile
-        key="plafond"
-        label="Plafond de crédit"
-        value={creditMax > 0 ? <Money value={creditMax} unit="subtle" /> : 'Aucune limite'}
-        hint={
-          creditMax > 0
-            ? 'Les ventes à crédit qui le dépassent sont refusées'
-            : 'Les ventes à crédit ne sont pas plafonnées'
-        }
-      />
-    );
+    // Lot 06-A : « Crédit : pas de crédit / plafond / sans limite », ou bloqué.
+    const credit: { value: ReactNode; hint: string } = estComptoir
+      ? { value: 'Jamais à crédit', hint: 'Le client comptoir paie toujours comptant' }
+      : creditBloque
+        ? {
+            value: 'Bloqué',
+            hint: [tiers.credit_bloque_motif, tiers.credit_bloque_le ? `depuis le ${formatDate(tiers.credit_bloque_le)}` : null]
+              .filter(Boolean)
+              .join(' · '),
+          }
+        : sansLimite
+          ? { value: 'Sans limite', hint: 'Les ventes à crédit ne sont jamais refusées pour leur montant' }
+          : creditMax > 0
+            ? { value: <Money value={creditMax} unit="subtle" />, hint: 'Plafond : une vente à crédit qui le dépasse est refusée' }
+            : { value: 'Pas de crédit', hint: 'Les ventes à crédit sont refusées ; ouvrez-en un en modifiant le contact' };
+    tiles.push(<StatTile key="credit" label="Crédit" value={credit.value} hint={credit.hint} />);
   }
 
   const hasCoordonnees = !!(tiers.telephone || tiers.email || tiers.adresse || tiers.nif || tiers.rccm);
@@ -869,17 +1004,30 @@ export default function TiersDetail() {
         <>
           {isClient && <TiersRoleBadge role="client" />}
           {isFourn && <TiersRoleBadge role="fournisseur" />}
+          {tiers.archive_le && (
+            <span className="text-sm text-muted-foreground">Archivé le {formatDate(tiers.archive_le)}</span>
+          )}
         </>
       }
       actions={secondaryActions}
       primaryAction={primaryAction}
       moreActions={[
+        isClient &&
+          !estComptoir &&
+          !creditBloque && { label: 'Bloquer le crédit', icon: Ban, onSelect: openBlocage },
+        isClient &&
+          creditBloque && { label: 'Débloquer le crédit', icon: LockOpen, onSelect: () => void handleDeblocage() },
         isAdmin &&
           isClient && {
             label: 'Recalculer les soldes des factures',
             icon: RefreshCw,
             onSelect: () => void handleRecompute(),
           },
+        canArchive &&
+          !estComptoir &&
+          !tiers.archive_le && { label: 'Archiver le contact', icon: Archive, onSelect: () => void handleArchive() },
+        canArchive &&
+          !!tiers.archive_le && { label: 'Réactiver le contact', icon: ArchiveRestore, onSelect: () => void handleReactivate() },
       ]}
     >
       {/* Tuiles pleine largeur sur téléphone : le détail facturé / payé n'y tient pas à deux colonnes. */}
@@ -936,16 +1084,18 @@ export default function TiersDetail() {
                   {periodText} · {pluralize(mouvements.length, 'mouvement', 'mouvements')}
                 </CardDescription>
               </div>
-              <Button
-                variant="outline"
-                size="touch"
-                className="gap-2 self-start"
-                onClick={() => void handleDownloadReleve()}
-                disabled={downloading}
-              >
-                {downloading ? <Spinner /> : <FileDown className="h-4 w-4" aria-hidden="true" />}
-                Télécharger le relevé (PDF)
-              </Button>
+              {aUnReleveClient && (
+                <Button
+                  variant="outline"
+                  size="touch"
+                  className="gap-2 self-start"
+                  onClick={() => void handleDownloadReleve()}
+                  disabled={downloading}
+                >
+                  {downloading ? <Spinner /> : <FileDown className="h-4 w-4" aria-hidden="true" />}
+                  {isFourn ? 'Télécharger le relevé client (PDF)' : 'Télécharger le relevé (PDF)'}
+                </Button>
+              )}
             </div>
             <div className="flex flex-wrap items-end gap-3">
               <div className="flex flex-col gap-1.5">
@@ -969,6 +1119,26 @@ export default function TiersDetail() {
                 </Button>
               )}
             </div>
+            {/* Lot 04-A : avec une période, d'où part le compte client et où il arrive
+                (sans période, la fin redirait la tuile « Solde client »). */}
+            {isClient && releveClient && (dateFrom || dateTo) && !ledgerState.loading && !ledgerState.error && (
+              <KeyValueList columns={2}>
+                {dateFrom && releveClient.solde_ouverture != null && (
+                  <KeyValue label={`Solde client au ${formatDate(veille(dateFrom))}`}>
+                    <Money value={Math.abs(releveClient.solde_ouverture)} />{' '}
+                    <span className="font-normal text-muted-foreground">
+                      · {balanceDirection(releveClient.solde_ouverture, 'client').label}
+                    </span>
+                  </KeyValue>
+                )}
+                <KeyValue label={`Solde client au ${formatDate(dateTo || new Date())}`}>
+                  <Money value={Math.abs(releveClient.solde_cloture)} />{' '}
+                  <span className="font-normal text-muted-foreground">
+                    · {balanceDirection(releveClient.solde_cloture, 'client').label}
+                  </span>
+                </KeyValue>
+              </KeyValueList>
+            )}
           </CardHeader>
           <CardContent inset="flush" className="md:border-t">
             <QueryState
@@ -1004,6 +1174,24 @@ export default function TiersDetail() {
                         const href = tiersMovementHref(m);
                         const ref = m.reference || m.libelle;
                         const label = tiersMovementLabel(m.type);
+                        if (estMention(m)) {
+                          return (
+                            <TableRow key={`${m.type}-${m.document_id ?? ''}-${i}`}>
+                              <TableCell className="whitespace-nowrap text-muted-foreground">{formatDate(m.date)}</TableCell>
+                              {isMixed && (
+                                <TableCell>
+                                  <TiersRoleBadge role="client" />
+                                </TableCell>
+                              )}
+                              <TableCell className="text-muted-foreground">{label}</TableCell>
+                              <TableCell className="text-muted-foreground">
+                                {m.libelle} · <Money value={m.montant_mention} />
+                              </TableCell>
+                              <TableCell numeric />
+                              <TableCell numeric />
+                            </TableRow>
+                          );
+                        }
                         return (
                           <TableRow key={`${m.type}-${m.document_id ?? ''}-${i}`}>
                             <TableCell className="whitespace-nowrap text-muted-foreground">{formatDate(m.date)}</TableCell>
@@ -1038,6 +1226,19 @@ export default function TiersDetail() {
                   const href = tiersMovementHref(m);
                   const label = tiersMovementLabel(m.type);
                   const ref = m.reference || m.libelle;
+                  if (estMention(m)) {
+                    return (
+                      <DataCard
+                        key={`${m.type}-${m.document_id ?? ''}-${i}`}
+                        title={m.libelle}
+                        badge={isMixed ? <TiersRoleBadge role="client" /> : undefined}
+                      >
+                        <DataCardRow label="Date" value={formatDate(m.date)} />
+                        <DataCardRow label="Type" value={label} />
+                        <DataCardRow label="Montant imputé" value={<Money value={m.montant_mention} />} numeric />
+                      </DataCard>
+                    );
+                  }
                   return (
                     <DataCard
                       key={`${m.type}-${m.document_id ?? ''}-${i}`}
@@ -1628,6 +1829,47 @@ export default function TiersDetail() {
               </Button>
               <Button type="submit" disabled={submitting}>
                 {submitting ? 'Enregistrement…' : 'Enregistrer l’acompte'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* ---------- Dialogue : bloquer le crédit (lot 06-A) ---------- */}
+      <Dialog open={showBlocage} onOpenChange={(open) => !submitting && setShowBlocage(open)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Bloquer le crédit de {nom}</DialogTitle>
+            <DialogDescription>
+              Toute vente à crédit à ce client sera refusée, même sous son plafond. Ses factures restent dues et il peut
+              toujours payer comptant.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleBlocage} className="space-y-3" noValidate>
+            <div className="space-y-1.5">
+              <Label htmlFor="blocage-motif">
+                Motif <RequiredMark />
+              </Label>
+              <Textarea
+                id="blocage-motif"
+                value={motifBlocage}
+                onChange={(e) => {
+                  setMotifBlocage(e.target.value);
+                  setMotifError(undefined);
+                }}
+                rows={2}
+                maxLength={500}
+                placeholder="Chèque rejeté, retard de paiement…"
+                {...fieldErrorProps('blocage-motif', motifError)}
+              />
+              <FieldError id="blocage-motif">{motifError}</FieldError>
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setShowBlocage(false)} disabled={submitting}>
+                Annuler
+              </Button>
+              <Button type="submit" variant="destructive" disabled={submitting}>
+                {submitting ? 'Enregistrement…' : 'Bloquer le crédit'}
               </Button>
             </DialogFooter>
           </form>

@@ -24,7 +24,11 @@ export const Permissions = {
     TRANSFERT_CREATE: 'transfert:create',
     TRANSFERT_CREATE_PROACTIVE: 'transfert:create:proactive',
     TRANSFERT_READ: 'transfert:read',
+    /** « Expédier et réceptionner » d'un geste : gérant, admin (lot 13-E). */
     TRANSFERT_EXECUTE: 'transfert:execute',
+    TRANSFERT_SHIP: 'transfert:ship',
+    /** Réceptionner : le serveur dit pour quel transfert (`peut_recevoir`). */
+    TRANSFERT_RECEIVE: 'transfert:receive',
     TRANSFERT_CANCEL: 'transfert:cancel',
 
     // Ventes
@@ -52,7 +56,8 @@ const ROLE_PERMISSIONS: Record<string, Permission[]> = {
         Permissions.DEMANDE_EXECUTE,
         Permissions.TRANSFERT_CREATE_PROACTIVE,
         Permissions.TRANSFERT_READ,
-        Permissions.TRANSFERT_EXECUTE,
+        Permissions.TRANSFERT_SHIP,
+        Permissions.TRANSFERT_RECEIVE,
         // `POST /stock-transfers/:id/cancel` : admin, manager, depot_staff.
         Permissions.TRANSFERT_CANCEL,
     ],
@@ -67,6 +72,7 @@ const ROLE_PERMISSIONS: Record<string, Permission[]> = {
         Permissions.DEMANDE_CANCEL,
         Permissions.DEMANDE_CLOSE,
         Permissions.TRANSFERT_READ,
+        Permissions.TRANSFERT_RECEIVE,
         Permissions.FACTURE_CREATE,
         Permissions.DEVIS_CREATE,
         Permissions.DEVIS_UPDATE,
@@ -96,6 +102,8 @@ const ROLE_PERMISSIONS: Record<string, Permission[]> = {
         Permissions.TRANSFERT_CREATE_PROACTIVE,
         Permissions.TRANSFERT_READ,
         Permissions.TRANSFERT_EXECUTE,
+        Permissions.TRANSFERT_SHIP,
+        Permissions.TRANSFERT_RECEIVE,
         Permissions.TRANSFERT_CANCEL,
         Permissions.FACTURE_CREATE,
         Permissions.DEVIS_CREATE,
@@ -107,6 +115,7 @@ const ROLE_PERMISSIONS: Record<string, Permission[]> = {
         Permissions.STOCK_MAGASIN_VIEW,
         Permissions.STOCK_MAGASIN_WRITE,
         Permissions.TRANSFERT_READ,
+        Permissions.TRANSFERT_RECEIVE,
         Permissions.FACTURE_CREATE,
         Permissions.DEVIS_CREATE,
     ],

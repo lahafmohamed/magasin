@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { companySettingsService, CompanySettings } from '../../services/api';
 import { buildBrand } from '@/lib/brand';
-import { formatCurrency, formatDateNumeric, formatNumber, toNumber } from '@/utils/format';
+import { formatCurrency, formatDateNumeric, formatNumber, formatPercent, toNumber } from '@/utils/format';
 
 // ============================================================
 // Modèle d'impression commun — devis, facture, bon de livraison, avoir.
@@ -15,8 +15,11 @@ interface PrintLigne {
   produit_reference?: string;
   description?: string;
   quantite: number | string;
-  quantite_livree?: number | string;
+  quantite_livree?: number | string | null;
   prix_unitaire: number | string;
+  /** Lot 27-A : montant enregistré de la ligne (remises comprises) et taux de remise. */
+  total_ligne?: number | string | null;
+  remise_pct?: number | string | null;
 }
 
 interface DocumentPrintProps {
@@ -41,7 +44,24 @@ interface DocumentPrintProps {
    * comprise). Par défaut : total imprimé − déjà payé.
    */
   resteAPayer?: number | string | null;
+  /**
+   * Lot 27-A : total **enregistré** du document. L'aperçu additionnait
+   * quantité × prix (remises oubliées : un devis à 81 225 s'imprimait 95 000).
+   */
+  total?: number | string | null;
+  /** Remise sur le total enregistrée (devis ; facture d'avant 03-B). */
+  remiseGlobale?: number | string | null;
+  /** Document annulé : bandeau en tête, ni « déjà payé » ni « reste ». */
+  annule?: boolean;
 }
+
+/** Bandeau d'un document annulé (lot 27-A). */
+const bandeauAnnule: Record<DocType, string> = {
+  devis: 'Devis annulé',
+  facture: 'Facture annulée – ne pas payer',
+  bl: 'Bon de livraison annulé – ne pas livrer',
+  avoir: 'Avoir annulé',
+};
 
 const titleLabel: Record<DocType, string> = {
   devis: 'Devis',
@@ -94,6 +114,9 @@ export function DocumentPrint({
   format = 'A4',
   montantPaye,
   resteAPayer,
+  total,
+  remiseGlobale,
+  annule = false,
 }: DocumentPrintProps) {
   const [settings, setSettings] = useState<CompanySettings | null>(null);
 
@@ -106,11 +129,21 @@ export function DocumentPrint({
   const rows = lignes.map((l) => {
     const qte = Number(docType === 'bl' ? (l.quantite_livree ?? l.quantite) : l.quantite) || 0;
     const pu = Number(l.prix_unitaire) || 0;
-    const montant = qte * pu;
-    return { ...l, qte, pu, montant };
+    const brut = Math.round(qte * pu * 100) / 100;
+    // Lot 27-A : le montant de la ligne est celui enregistré (remise comprise).
+    const montant = toNumber(l.total_ligne) ?? brut;
+    const remise = brut - montant >= 0.5 ? brut - montant : 0;
+    const pct = remise > 0 ? toNumber(l.remise_pct) ?? 0 : 0;
+    return { ...l, qte, pu, montant, remise, pct };
   });
 
-  const sousTotal = rows.reduce((s, r) => s + r.montant, 0);
+  const remisesLignes = rows.reduce((s, r) => s + r.remise, 0);
+  const aDesRemises = remisesLignes > 0;
+  const remiseSurTotal = Math.max(0, toNumber(remiseGlobale) ?? 0);
+  // Lot 27-A : le total imprimé est le total enregistré ; à défaut, la somme
+  // des lignes (remises comprises) moins la remise sur le total.
+  const totalDoc = toNumber(total) ?? rows.reduce((s, r) => s + r.montant, 0) - remiseSurTotal;
+  const sousTotal = totalDoc + remiseSurTotal + remisesLignes;
 
   const labels = dateLabels[docType];
   const seller = sellerName(vendeur);
@@ -122,9 +155,9 @@ export function DocumentPrint({
   // Logo du client seulement : jamais le `/logo.png` livré (bannière nolyxERP sur
   // damier gris), ni d'image vide quand aucun logo n'est enregistré.
   const logoUrl = buildBrand(settings).logoUrl;
-  const paid = docType === 'facture' ? Math.max(0, toNumber(montantPaye) ?? 0) : 0;
+  const paid = docType === 'facture' && !annule ? Math.max(0, toNumber(montantPaye) ?? 0) : 0;
   const partPaid = paid > 0;
-  const reste = Math.max(0, toNumber(resteAPayer) ?? sousTotal - paid);
+  const reste = Math.max(0, toNumber(resteAPayer) ?? totalDoc - paid);
   const contactInfo = [settings?.adresse, settings?.telephone, settings?.email].filter(Boolean).join(' · ');
 
   return (
@@ -151,6 +184,11 @@ export function DocumentPrint({
         <h1 className="pbd-title">
           {titleLabel[docType]} n° {numero}
         </h1>
+        {annule && (
+          <p className="pbd-annule" role="note">
+            {bandeauAnnule[docType]}
+          </p>
+        )}
 
         {/* Colonnes d'en-tête : échéance et vendeur seulement s'ils existent. */}
         <div className="pbd-meta" style={{ gridTemplateColumns: `repeat(${metaCols}, minmax(0, 1fr))` }}>
@@ -179,6 +217,7 @@ export function DocumentPrint({
               <th className="pbd-col-desc">Désignation</th>
               <th className="pbd-col-qte">Quantité</th>
               <th className="pbd-col-pu">Prix unitaire</th>
+              {aDesRemises && <th className="pbd-col-pu">Remise</th>}
               <th className="pbd-col-mt">Montant</th>
             </tr>
           </thead>
@@ -197,6 +236,18 @@ export function DocumentPrint({
                   </td>
                   <td className="pbd-col-qte">{fmtQty(r.qte)}</td>
                   <td className="pbd-col-pu">{fmtMoney(r.pu)}</td>
+                  {aDesRemises && (
+                    <td className="pbd-col-pu">
+                      {r.remise > 0 ? (
+                        <>
+                          −{fmtMoney(r.remise)}
+                          {r.pct > 0 && <div className="pbd-subdesc">{formatPercent(r.pct, 2)}</div>}
+                        </>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                  )}
                   <td className="pbd-col-mt">{fmtMoney(r.montant)}</td>
                 </tr>
               );
@@ -210,11 +261,32 @@ export function DocumentPrint({
             {/* Une seule ligne (ni taxe ni remise) : « Montant total » répétait le même nombre.
                 Facture en partie payée : le client lit ce qu'il doit encore, pas le total. */}
             <div className="pbd-totals-box">
+              {/* Lot 27-A : remises détaillées, comme la fiche ; le total est l'enregistré. */}
+              {(aDesRemises || remiseSurTotal > 0) && (
+                <>
+                  <div className="pbd-total-row">
+                    <span>Sous-total</span>
+                    <span className="pbd-num">{fmtMoney(sousTotal)}</span>
+                  </div>
+                  {aDesRemises && (
+                    <div className="pbd-total-row">
+                      <span>Remises</span>
+                      <span className="pbd-num">−{fmtMoney(remisesLignes)}</span>
+                    </div>
+                  )}
+                  {remiseSurTotal > 0 && (
+                    <div className="pbd-total-row">
+                      <span>Remise sur le total</span>
+                      <span className="pbd-num">−{fmtMoney(remiseSurTotal)}</span>
+                    </div>
+                  )}
+                </>
+              )}
               {partPaid ? (
                 <>
                   <div className="pbd-total-row">
                     <span>Total de la facture</span>
-                    <span className="pbd-num">{fmtMoney(sousTotal)}</span>
+                    <span className="pbd-num">{fmtMoney(totalDoc)}</span>
                   </div>
                   <div className="pbd-total-row">
                     <span>Déjà payé</span>
@@ -227,8 +299,8 @@ export function DocumentPrint({
                 </>
               ) : (
                 <div className="pbd-total-row pbd-total-grand">
-                  <span>{totalLabel[docType]}</span>
-                  <span>{fmtMoney(sousTotal)}</span>
+                  <span>{annule ? 'Total' : totalLabel[docType]}</span>
+                  <span>{fmtMoney(totalDoc)}</span>
                 </div>
               )}
             </div>
@@ -314,6 +386,17 @@ export function DocumentPrint({
           font-weight: 300;
           color: #666;
           margin: 0 0 28px;
+        }
+        /* Lot 27-A : un document annulé le dit en tête, lisible en noir et blanc. */
+        .pbd-annule {
+          border: 2px solid #111;
+          color: #111;
+          font-weight: 700;
+          font-size: 16px;
+          text-align: center;
+          text-transform: uppercase;
+          padding: 8px 12px;
+          margin: -12px 0 24px;
         }
         .pbd-meta {
           display: grid;

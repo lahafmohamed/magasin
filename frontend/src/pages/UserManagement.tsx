@@ -41,7 +41,9 @@ interface User {
   role: string;
   role_id: number;
   actif: boolean;
-  locations: { id: number; nom: string; type: string }[] | null;
+  locations: { id: number; nom: string; type: string; est_defaut?: boolean }[] | null;
+  /** Lot 13-C : emplacement par défaut, parmi les emplacements cochés. */
+  location_defaut_id?: number | null;
   created_at: string;
 }
 
@@ -72,6 +74,7 @@ const BLANK_FORM = {
   role_id: '',
   actif: true,
   location_ids: [] as number[],
+  location_defaut_id: null as number | null,
 };
 
 function asArray<T>(value: unknown): T[] {
@@ -170,17 +173,23 @@ export default function UserManagement() {
       role_id: user.role_id?.toString() || '',
       actif: user.actif,
       location_ids: user.locations ? user.locations.map((l) => l.id) : [],
+      location_defaut_id: user.location_defaut_id ?? user.locations?.find((l) => l.est_defaut)?.id ?? null,
     });
     setShowForm(true);
   };
 
+  // Lot 13-C : le défaut reste parmi les cases cochées ; le premier coché le prend sinon.
   const toggleLocation = (id: number) => {
-    setFormData((prev) => ({
-      ...prev,
-      location_ids: prev.location_ids.includes(id)
+    setFormData((prev) => {
+      const location_ids = prev.location_ids.includes(id)
         ? prev.location_ids.filter((locId) => locId !== id)
-        : [...prev.location_ids, id],
-    }));
+        : [...prev.location_ids, id];
+      const location_defaut_id =
+        prev.location_defaut_id != null && location_ids.includes(prev.location_defaut_id)
+          ? prev.location_defaut_id
+          : (location_ids[0] ?? null);
+      return { ...prev, location_ids, location_defaut_id };
+    });
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -260,6 +269,7 @@ export default function UserManagement() {
         {u.locations.map((loc) => (
           <Tag key={loc.id} icon={MapPin}>
             {loc.nom}
+            {loc.est_defaut && u.locations!.length > 1 ? ' · par défaut' : ''}
           </Tag>
         ))}
       </span>
@@ -589,6 +599,32 @@ export default function UserManagement() {
                       </label>
                     );
                   })}
+                </div>
+              )}
+              {formData.location_ids.length > 1 && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="user-location-defaut">Emplacement par défaut</Label>
+                  <Select
+                    name="location_defaut"
+                    value={formData.location_defaut_id != null ? String(formData.location_defaut_id) : undefined}
+                    onValueChange={(v) => setFormData((prev) => ({ ...prev, location_defaut_id: Number(v) }))}
+                  >
+                    <SelectTrigger id="user-location-defaut" className="w-full" aria-describedby="user-location-defaut-aide">
+                      <SelectValue placeholder="Choisir parmi les emplacements cochés" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {locations
+                        .filter((loc) => formData.location_ids.includes(loc.id))
+                        .map((loc) => (
+                          <SelectItem key={loc.id} value={String(loc.id)}>
+                            {loc.nom}
+                          </SelectItem>
+                        ))}
+                    </SelectContent>
+                  </Select>
+                  <p id="user-location-defaut-aide" className="text-xs text-muted-foreground">
+                    Celui où cette personne travaille d’habitude
+                  </p>
                 </div>
               )}
             </fieldset>

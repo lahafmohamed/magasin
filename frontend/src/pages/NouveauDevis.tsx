@@ -553,8 +553,9 @@ export default function NouveauDevis() {
                 const lineErrors = errors.lignes?.[index];
                 const qty = Number.isFinite(l.quantite) ? l.quantite : 0;
                 const price = Number.isFinite(l.prix_unitaire) ? l.prix_unitaire : 0;
-                const lineTotal = qty * price;
-                const marginAbs = qty * (price - l.prix_revient);
+                // Lot 03-B : la ligne au franc, comme le serveur.
+                const lineTotal = totals.lineTotals[index] ?? 0;
+                const marginAbs = lineTotal - qty * l.prix_revient;
                 const marginPct = price > 0 ? ((price - l.prix_revient) / price) * 100 : null;
                 const belowCost = isBelowCost(l);
                 const overstock = qty > l.stock_dispo;

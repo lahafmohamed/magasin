@@ -142,6 +142,74 @@ describe('NouvelAvoir', () => {
     expect(tiersService.getById).toHaveBeenCalledWith(12);
   });
 
+  it('lot 05-A/1 : sans retour, le motif est « Remise commerciale » et « Retour marchandise » n’est pas proposé', async () => {
+    renderAt('/avoirs/nouveau');
+    expect(await screen.findByRole('radio', { name: 'Remise commerciale' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.queryByRole('radio', { name: 'Retour marchandise' })).not.toBeInTheDocument();
+  });
+
+  it('lot 05-A/1 : dit ce qui reste à créditer et refuse un avoir qui le dépasse, sans envoi', async () => {
+    mocked(factureService.getById).mockResolvedValue({ ...facture, total: 6000, montant_credite: 4000, reste_creditable: 2000 });
+    const user = userEvent.setup({ delay: null });
+    renderAt('/avoirs/nouveau?facture_id=110');
+    const reste = await screen.findByText(/Reste à créditer sur cette facture/);
+    expect(reste.textContent?.replace(/\s/g, ' ')).toBe('Reste à créditer sur cette facture : 2 000 FCFA (déjà crédité : 4 000 FCFA)');
+
+    await user.type(screen.getByRole('textbox', { name: 'Description — ligne 1' }), 'Geste commercial');
+    const prix = screen.getByRole('textbox', { name: 'Prix unitaire — Geste commercial' });
+    await user.type(prix, '3000');
+    await user.click(screen.getAllByRole('button', { name: 'Créer l’avoir' })[0]);
+    const erreur = await screen.findByText(/réduisez l’avoir/);
+    expect(erreur.textContent?.replace(/\s/g, ' ')).toBe(
+      'Il ne reste que 2 000 FCFA à créditer sur la facture FAC-2026-00110 : réduisez l’avoir.'
+    );
+    expect(creditNoteService.createManual).not.toHaveBeenCalled();
+
+    await user.clear(prix);
+    await user.type(prix, '2000');
+    await user.click(screen.getAllByRole('button', { name: 'Créer l’avoir' })[0]);
+    await waitFor(() => expect(creditNoteService.createManual).toHaveBeenCalledTimes(1));
+    expect(creditNoteService.createManual).toHaveBeenCalledWith(
+      expect.objectContaining({ facture_origine_id: 110, avoir_type: 'remise_commerciale', retour_id: undefined })
+    );
+  });
+
+  it('lot 05-A/1 : une facture déjà entièrement créditée est signalée avant la saisie', async () => {
+    mocked(factureService.getById).mockResolvedValue({ ...facture, total: 6000, montant_credite: 6000, reste_creditable: 0 });
+    renderAt('/avoirs/nouveau?facture_id=110');
+    expect(await screen.findByText(/est déjà entièrement créditée : un nouvel avoir y serait refusé/)).toBeInTheDocument();
+  });
+
+  it('lot 05-A/1 : un refus du serveur (plafond) s’affiche et le reste à créditer est relu', async () => {
+    mocked(factureService.getById).mockResolvedValue({ ...facture, total: 6000, montant_credite: 0, reste_creditable: 6000 });
+    mocked(creditNoteService.createManual).mockRejectedValue({
+      response: {
+        status: 422,
+        data: {
+          success: false,
+          code: 'CREDIT_DEPASSE_FACTURE',
+          error: 'La facture FAC-2026-00110 ne peut plus être créditée que de 1 000 FCFA (6 000 FCFA, dont 5 000 FCFA déjà crédités) : cet avoir en vaut 3 000 FCFA.',
+        },
+      },
+    });
+    const user = userEvent.setup({ delay: null });
+    renderAt('/avoirs/nouveau?facture_id=110');
+    await screen.findByText(/Reste à créditer sur cette facture/);
+    expect(factureService.getById).toHaveBeenCalledTimes(1);
+
+    await user.type(screen.getByRole('textbox', { name: 'Description — ligne 1' }), 'Geste commercial');
+    await user.type(screen.getByRole('textbox', { name: 'Prix unitaire — Geste commercial' }), '3000');
+    mocked(factureService.getById).mockResolvedValue({ ...facture, total: 6000, montant_credite: 5000, reste_creditable: 1000 });
+    await user.click(screen.getAllByRole('button', { name: 'Créer l’avoir' })[0]);
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        'La facture FAC-2026-00110 ne peut plus être créditée que de 1 000 FCFA (6 000 FCFA, dont 5 000 FCFA déjà crédités) : cet avoir en vaut 3 000 FCFA.'
+      )
+    );
+    await waitFor(() => expect(factureService.getById).toHaveBeenCalledTimes(2));
+    expect((await screen.findByText(/Reste à créditer sur cette facture/)).textContent?.replace(/\s/g, ' ')).toContain('1 000 FCFA');
+  });
+
   it('valide au clic : facture d’origine et lignes obligatoires, aucun envoi', async () => {
     const user = userEvent.setup({ delay: null });
     renderAt('/avoirs/nouveau');

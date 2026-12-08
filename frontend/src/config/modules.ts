@@ -193,13 +193,6 @@ export const MODULES: ModuleDefinition[] = [
     paths: ['/demandes'],
   },
   {
-    key: 'affectations',
-    label: 'Affectations',
-    description: 'Attribuer des emplacements aux utilisateurs.',
-    categorie: 'Administration',
-    paths: ['/affectations-locations'],
-  },
-  {
     key: 'valorisation',
     label: 'Valorisation du stock',
     description: 'Ce que vaut le stock au prix d’achat et à la revente.',
@@ -242,13 +235,6 @@ export const MODULES: ModuleDefinition[] = [
     description: 'Rapprochement des encaissements en espèces avec les sessions de caisse.',
     categorie: 'Caisse',
     paths: ['/caisse/audit'],
-  },
-  {
-    key: 'comptabilite',
-    label: 'Comptabilité',
-    description: 'Écritures, grand-livre, balance, plan comptable et saisie manuelle (OHADA).',
-    categorie: 'Gestion',
-    paths: ['/general-ledger', '/comptabilite'],
   },
   {
     key: 'rapports',

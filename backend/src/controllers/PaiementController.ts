@@ -1,12 +1,16 @@
 import { Request, Response } from 'express';
 import pool from '../db/connection';
-import { businessStatusOf } from '../utils/errors';
+import { businessStatusOf, rejouerSurInterblocage, respondWithError } from '../utils/errors';
 import { parsePagination } from '../utils/pagination';
 import { logger } from '../utils/logger';
 import { paiementService } from '../services/PaiementService';
 import { pdfService } from '../services/PDFService';
 import { AuthRequest } from '../middleware/auth';
 import { successResponse } from '../utils/response';
+import { encaissementSql } from '../services/Encaissement';
+
+/** Lot 05-B (D7) : un encaissement est de l'argent reçu (`services/Encaissement.ts`). */
+const ENCAISSEMENT = encaissementSql('p');
 
 /**
  * Thin HTTP layer over PaiementService: parse the request, call the service,
@@ -31,7 +35,7 @@ export class PaiementController {
       }
 
       const userId = (req as AuthRequest).user?.id || null;
-      const result = await paiementService.create({
+      const result = await rejouerSurInterblocage(() => paiementService.create({
         factureId: Number(factureId),
         montant: req.body.montant,
         methode_paiement: req.body.methode_paiement,
@@ -43,7 +47,7 @@ export class PaiementController {
         appliquer_acomptes: req.body.appliquer_acomptes,
         skip_acompte_application: req.body.skip_acompte_application,
         userId,
-      });
+      }));
 
       if (result.idempotent) {
         res.status(200).json({
@@ -174,37 +178,42 @@ export class PaiementController {
   }
 
   /**
-   * Get payment statistics
+   * Get payment statistics. Lot 05-B (D7) : des encaissements — l'argent
+   * reçu. La déduction d'un avoir n'en est pas un (`ENCAISSEMENT`).
    */
   static async getStats(req: Request, res: Response): Promise<void> {
     try {
       // Total payments by method
       const { rows: parMethode } = await pool.query(
-        `SELECT methode_paiement, COUNT(*) as nombre, SUM(montant) as total
-         FROM paiements
-         GROUP BY methode_paiement
+        `SELECT p.methode_paiement, COUNT(*) as nombre, SUM(p.montant) as total
+         FROM paiements p
+         WHERE ${ENCAISSEMENT}
+         GROUP BY p.methode_paiement
          ORDER BY total DESC`
       );
 
       // Payments this month
       const { rows: moisActuel } = await pool.query(
-        `SELECT COUNT(*) as nombre, COALESCE(SUM(montant), 0) as total
-         FROM paiements
-         WHERE EXTRACT(MONTH FROM date_paiement) = EXTRACT(MONTH FROM CURRENT_DATE)
-           AND EXTRACT(YEAR FROM date_paiement) = EXTRACT(YEAR FROM CURRENT_DATE)`
+        `SELECT COUNT(*) as nombre, COALESCE(SUM(p.montant), 0) as total
+         FROM paiements p
+         WHERE p.date_paiement >= date_trunc('month', CURRENT_DATE)
+           AND p.date_paiement < date_trunc('month', CURRENT_DATE) + INTERVAL '1 month'
+           AND ${ENCAISSEMENT}`
       );
 
-      // Payments today
+      // Payments today — lot 23-A : en plage (index utilisable), pas `DATE()`.
       const { rows: aujourdhui } = await pool.query(
-        `SELECT COUNT(*) as nombre, COALESCE(SUM(montant), 0) as total
-         FROM paiements
-         WHERE DATE(date_paiement) = CURRENT_DATE`
+        `SELECT COUNT(*) as nombre, COALESCE(SUM(p.montant), 0) as total
+         FROM paiements p
+         WHERE p.date_paiement >= CURRENT_DATE AND p.date_paiement < CURRENT_DATE + 1
+           AND ${ENCAISSEMENT}`
       );
 
       // Average payment amount
       const { rows: moyenne } = await pool.query(
-        `SELECT AVG(montant) as moyenne_paiement
-         FROM paiements`
+        `SELECT AVG(p.montant) as moyenne_paiement
+         FROM paiements p
+         WHERE ${ENCAISSEMENT}`
       );
 
       successResponse(res, {
@@ -234,9 +243,8 @@ export class PaiementController {
       }, userId);
       successResponse(res, null, 'Paiement mis à jour et allocation FIFO recalculée');
     } catch (error: any) {
-      logger.error({ err: error }, 'Erreur PUT /api/paiements/:id');
-      const status = businessStatusOf(error);
-      res.status(status ?? 500).json({ success: false, error: status ? error.message : 'Erreur serveur' });
+      // Lot 05-B : le code métier suit (PAIEMENT_AVOIR : une déduction d'avoir).
+      respondWithError(res, error, 'Erreur PUT /api/paiements/:id', 'Erreur serveur');
     }
   }
 
@@ -249,9 +257,7 @@ export class PaiementController {
       await paiementService.delete(Number(req.params.id), userId);
       successResponse(res, null, 'Paiement supprimé et allocation FIFO recalculée');
     } catch (error: any) {
-      logger.error({ err: error }, 'Erreur DELETE /api/paiements/:id');
-      const status = businessStatusOf(error);
-      res.status(status ?? 500).json({ success: false, error: status ? error.message : 'Erreur serveur' });
+      respondWithError(res, error, 'Erreur DELETE /api/paiements/:id', 'Erreur serveur');
     }
   }
 
@@ -260,11 +266,28 @@ export class PaiementController {
     try {
       const id = Number(req.params.id);
       const { rows } = await pool.query(
-        'SELECT id FROM paiements WHERE id = $1 AND deleted_at IS NULL',
+        `SELECT p.id,
+                COALESCE(fa.numero_avoir,
+                         (SELECT av.numero_avoir FROM acompte_applications aa
+                            JOIN acomptes_clients a ON a.id = aa.acompte_id
+                            JOIN factures_avoir av ON av.id = a.avoir_id
+                           WHERE aa.paiement_id = p.id LIMIT 1)) AS numero_avoir
+           FROM paiements p
+           LEFT JOIN factures_avoir fa ON fa.id = p.avoir_id
+          WHERE p.id = $1 AND p.deleted_at IS NULL`,
         [id]
       );
       if (!rows[0]) {
         res.status(404).json({ success: false, error: 'Paiement introuvable' });
+        return;
+      }
+      // Lot 05-B (D7) : la déduction d'un avoir n'est pas un encaissement.
+      if (rows[0].numero_avoir) {
+        res.status(422).json({
+          success: false,
+          code: 'RECU_AVOIR',
+          error: `Pas de reçu pour la déduction de l’avoir ${rows[0].numero_avoir} : ce n’est pas un encaissement. Imprimez l’avoir.`,
+        });
         return;
       }
       const buffer = await pdfService.generatePaiementRecuPDF(id);

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import DevisDetail from '../DevisDetail';
 
@@ -10,8 +11,9 @@ vi.mock('@/lib/AuthContext', () => ({
   useOptionalAuth: () => ({ user: auth.user }),
 }));
 
+const confirmMock = vi.hoisted(() => vi.fn());
 vi.mock('@/components/ui/confirm-dialog', () => ({
-  useConfirm: () => vi.fn(),
+  useConfirm: () => confirmMock,
 }));
 
 vi.mock('sonner', () => ({
@@ -24,6 +26,8 @@ vi.mock('@/services/api', () => ({
 }));
 
 import { devisService } from '@/services/api';
+import { toast } from 'sonner';
+import { localDateParam } from '@/utils/revenueSeries';
 
 const devis = (overrides: Record<string, unknown> = {}) => ({
   id: 7,
@@ -101,5 +105,274 @@ describe('DevisDetail — ligne d’en-tête (T2)', () => {
     const validite = await screen.findByText('valable jusqu’au 17 nov. 2026');
     expect(textOf(validite.closest('p'))).toMatch(/^GBAGBO Christelle · 18 oct\. 2026/);
     expect(screen.queryByRole('link', { name: 'GBAGBO Christelle' })).not.toBeInTheDocument();
+  });
+});
+
+describe('DevisDetail — lot 03-A (01-D, étape 1) : le total est celui du devis', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    auth.user = { id: 2, role: 'manager' };
+  });
+
+  it('−10 % sur la ligne puis −5 % sur le total : 132 525 affichés, comme le bon et la facture (avant : 139 500)', async () => {
+    vi.mocked(devisService.getById).mockResolvedValue(
+      devis({
+        statut: 'accepte',
+        sous_total: '139500',
+        remise_globale: '6975',
+        total: '132525',
+        lignes: [
+          {
+            id: 1,
+            produit_id: 3,
+            produit_nom: 'Riz parfumé 25 kg',
+            produit_reference: 'ALI-RIZ-025',
+            quantite: 10,
+            prix_unitaire: '15500',
+            remise_pct: '10',
+            remise_montant: '0',
+            total_ligne: '139500',
+          },
+        ],
+      })
+    );
+    renderPage();
+
+    const totaux = await screen.findByLabelText('Total du devis');
+    expect(textOf(totaux)).toBe(
+      'Sous-total155 000 FCFARemises−15 500 FCFARemise sur le total−6 975 FCFATotal132 525 FCFA'
+    );
+    const table = screen.getByRole('table', { name: /Produits du devis/ });
+    expect(within(table).getByRole('columnheader', { name: 'Remise' })).toBeInTheDocument();
+    expect(within(table).getByRole('columnheader', { name: 'Net' })).toBeInTheDocument();
+    const ligne = within(table).getByText('Riz parfumé 25 kg').closest('tr');
+    expect(textOf(ligne)).toContain('−15 500 FCFA10 %');
+    expect(textOf(ligne)).toContain('139 500 FCFA');
+  });
+
+  it('un devis sans remise garde le seul total', async () => {
+    vi.mocked(devisService.getById).mockResolvedValue(devis());
+    renderPage();
+    const totaux = await screen.findByLabelText('Total du devis');
+    expect(textOf(totaux)).toBe('Total56 000 FCFA');
+    expect(screen.queryByRole('columnheader', { name: 'Remise' })).toBeNull();
+  });
+});
+
+describe('DevisDetail — lot 02-A : un devis confirmé se livre en une ou plusieurs fois', () => {
+  const riz = {
+    id: 1,
+    produit_id: 3,
+    produit_nom: 'Riz parfumé 25 kg',
+    produit_reference: 'ALI-RIZ-025',
+    quantite: 10,
+    prix_unitaire: '15500',
+    total_ligne: '155000',
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    auth.user = { id: 2, role: 'manager' };
+  });
+
+  it('livré en partie : « Livrer » ouvre le bon sur ce devis, colonnes Livré et Reste', async () => {
+    vi.mocked(devisService.getById).mockResolvedValue(
+      devis({
+        statut: 'accepte',
+        total: '155000',
+        lignes: [{ ...riz, deja_livre: 8, livre: 6, reste: 2 }],
+        livraison: { etat: 'partielle', quantite: 10, sur_bons: 8, livre: 6, reste: 2 },
+      })
+    );
+    renderPage();
+
+    const livrer = await screen.findByRole('link', { name: 'Livrer' });
+    expect(livrer).toHaveAttribute('href', '/bons-livraison/nouveau?devis=7');
+    expect(screen.getByText('Livré partiellement')).toBeInTheDocument();
+    const table = screen.getByRole('table', { name: /Produits du devis/ });
+    expect(within(table).getByRole('columnheader', { name: 'Livré' })).toBeInTheDocument();
+    expect(within(table).getByRole('columnheader', { name: 'Reste' })).toBeInTheDocument();
+    const ligne = within(table).getByText('Riz parfumé 25 kg').closest('tr');
+    // 6 sortis, 2 sur un bon pas encore livré, 2 à livrer.
+    expect(textOf(ligne)).toContain('6+ 2 sur un bon à livrer2');
+  });
+
+  it('tout livré : plus de « Livrer »', async () => {
+    vi.mocked(devisService.getById).mockResolvedValue(
+      devis({
+        statut: 'accepte',
+        total: '155000',
+        lignes: [{ ...riz, deja_livre: 10, livre: 10, reste: 0 }],
+        livraison: { etat: 'complete', quantite: 10, sur_bons: 10, livre: 10, reste: 0 },
+      })
+    );
+    renderPage();
+    await screen.findByRole('table', { name: /Produits du devis/ });
+    expect(screen.queryByRole('link', { name: 'Livrer' })).toBeNull();
+  });
+
+  it('un ancien bon a livré plus que le devis : l’excédent est dit, pas un reste négatif', async () => {
+    vi.mocked(devisService.getById).mockResolvedValue(
+      devis({
+        statut: 'accepte',
+        total: '31000',
+        lignes: [{ ...riz, quantite: 2, total_ligne: '31000', deja_livre: 5, livre: 5, reste: -3 }],
+        livraison: { etat: 'complete', quantite: 2, sur_bons: 5, livre: 5, reste: 0 },
+      })
+    );
+    renderPage();
+    const table = await screen.findByRole('table', { name: /Produits du devis/ });
+    expect(within(table).getByText('3 livrés en trop')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Livrer' })).toBeNull();
+  });
+
+  it('confirmer ne crée plus de bon : le message mène à « Livrer »', async () => {
+    vi.mocked(devisService.getById)
+      .mockResolvedValueOnce(devis())
+      .mockResolvedValue(
+        devis({ statut: 'accepte', lignes: [{ ...riz, deja_livre: 0, livre: 0, reste: 10 }], livraison: { etat: 'aucune', quantite: 10, sur_bons: 0, livre: 0, reste: 10 } })
+      );
+    vi.mocked(devisService.updateStatut).mockResolvedValue({ statut: 'accepte' });
+    confirmMock.mockResolvedValue(true);
+    const user = userEvent.setup({ delay: null });
+    renderPage();
+
+    await user.click((await screen.findAllByRole('button', { name: 'Confirmer le devis' }))[0]);
+    expect(confirmMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: 'Confirmer le devis DEV-2026-00007 ?',
+        description: expect.stringContaining('par « Livrer », en une ou plusieurs fois'),
+        confirmLabel: 'Confirmer le devis',
+      })
+    );
+    await waitFor(() => expect(devisService.updateStatut).toHaveBeenCalledWith(7, 'accepte'));
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith('Devis DEV-2026-00007 confirmé', {
+        action: { label: 'Livrer', onClick: expect.any(Function) },
+      })
+    );
+    // Après confirmation, la fiche propose de livrer.
+    expect(await screen.findByRole('link', { name: 'Livrer' })).toHaveAttribute('href', '/bons-livraison/nouveau?devis=7');
+  });
+});
+
+describe('DevisDetail — lot 01-A : un devis expiré se confirme en le prolongeant', () => {
+  const sac = {
+    id: 1,
+    produit_id: 3,
+    produit_nom: 'Sac à dos laptop 15,6″',
+    produit_reference: 'INF-SAC-001',
+    quantite: 2,
+    prix_unitaire: '28000',
+    prix_catalogue: '30000',
+    total_ligne: '56000',
+  };
+  const souris = {
+    id: 2,
+    produit_id: 4,
+    produit_nom: 'Souris sans fil',
+    quantite: 1,
+    prix_unitaire: '6000',
+    prix_catalogue: '6000',
+    total_ligne: '6000',
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    auth.user = { id: 2, role: 'manager' };
+  });
+
+  it('« Expiré » sur la fiche ; « Confirmer » ouvre « Prolonger » avec le seul prix changé, puis confirme avec la nouvelle date', async () => {
+    vi.mocked(devisService.getById).mockResolvedValue(
+      devis({ expire: true, date_devis: '2025-12-01', date_validite: '2026-01-01', total: '62000', lignes: [sac, souris] })
+    );
+    vi.mocked(devisService.updateStatut).mockResolvedValue({ statut: 'accepte' });
+    const user = userEvent.setup({ delay: null });
+    renderPage();
+
+    expect(await screen.findByText('Expiré')).toBeInTheDocument();
+    await user.click((await screen.findAllByRole('button', { name: 'Confirmer le devis' }))[0]);
+    expect(confirmMock).not.toHaveBeenCalled();
+
+    const fenetre = await screen.findByRole('dialog', { name: 'Prolonger le devis DEV-2026-00007' });
+    expect(textOf(fenetre)).toContain('Il était valable jusqu’au 1 janv. 2026 : choisissez une nouvelle date pour le confirmer');
+    const prix = within(fenetre).getByRole('list', { name: 'Prix du catalogue changés depuis le devis' });
+    expect(within(prix).getAllByRole('listitem')).toHaveLength(1);
+    expect(textOf(prix)).toBe('Sac à dos laptop 15,6″devis 28 000 FCFA · catalogue 30 000 FCFA');
+    expect(textOf(fenetre)).toContain('Le devis garde ses prix. Pour prendre ceux du catalogue, modifiez le devis avant de le confirmer.');
+    expect(within(fenetre).getByRole('link', { name: 'modifiez le devis' })).toHaveAttribute('href', '/devis/7/edit');
+
+    await user.click(within(fenetre).getByRole('button', { name: 'Prolonger et confirmer' }));
+    await waitFor(() =>
+      expect(devisService.updateStatut).toHaveBeenCalledWith(7, 'accepte', { prolongerJusquAu: localDateParam(-30) })
+    );
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith('Devis DEV-2026-00007 confirmé', {
+        action: { label: 'Livrer', onClick: expect.any(Function) },
+      })
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Prolonger le devis/ })).toBeNull());
+  });
+
+  it('une date refusée par le serveur reste dans la fenêtre, sous le champ', async () => {
+    vi.mocked(devisService.getById).mockResolvedValue(devis({ expire: true, date_validite: '2026-01-01', lignes: [souris] }));
+    vi.mocked(devisService.updateStatut).mockRejectedValue({
+      response: {
+        status: 400,
+        data: { success: false, code: 'PROLONGATION_INVALIDE', error: 'La nouvelle validité doit être aujourd’hui ou plus tard.' },
+      },
+    });
+    const user = userEvent.setup({ delay: null });
+    renderPage();
+
+    await user.click((await screen.findAllByRole('button', { name: 'Confirmer le devis' }))[0]);
+    const fenetre = await screen.findByRole('dialog', { name: 'Prolonger le devis DEV-2026-00007' });
+    expect(textOf(fenetre)).toContain('Les prix du catalogue n’ont pas changé depuis le devis');
+    await user.click(within(fenetre).getByRole('button', { name: 'Prolonger et confirmer' }));
+    expect(await within(fenetre).findByText('La nouvelle validité doit être aujourd’hui ou plus tard.')).toBeInTheDocument();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('un bon de ce devis serait refusé pour le crédit : la confirmation passe et le message le dit, sans « Livrer »', async () => {
+    vi.mocked(devisService.getById).mockResolvedValue(devis());
+    const avertissement =
+      'Un bon de livraison de ce devis serait refusé aujourd’hui. Pas de crédit accordé à GBAGBO Christelle ; le gérant peut en ouvrir un.';
+    vi.mocked(devisService.updateStatut).mockResolvedValue({ statut: 'accepte', avertissement });
+    confirmMock.mockResolvedValue(true);
+    const user = userEvent.setup({ delay: null });
+    renderPage();
+
+    await user.click((await screen.findAllByRole('button', { name: 'Confirmer le devis' }))[0]);
+    await waitFor(() => expect(devisService.updateStatut).toHaveBeenCalledWith(7, 'accepte'));
+    await waitFor(() =>
+      expect(toast.warning).toHaveBeenCalledWith('Devis DEV-2026-00007 confirmé', { description: avertissement, duration: 12000 })
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('expiré depuis l’ouverture de la fiche : le refus 409 ouvre « Prolonger » avec les prix qu’il porte', async () => {
+    vi.mocked(devisService.getById).mockResolvedValue(devis({ lignes: [sac] }));
+    vi.mocked(devisService.updateStatut).mockRejectedValue({
+      response: {
+        status: 409,
+        data: {
+          success: false,
+          code: 'DEVIS_EXPIRE',
+          error: 'Le devis DEV-2026-00007 était valable jusqu’au 17/11/2026 : prolongez-le pour le confirmer.',
+          date_validite: '2026-11-17',
+          prix_changes: [{ ligne_id: 1, produit_id: 3, produit_nom: 'Sac à dos laptop 15,6″', prix_devis: 28000, prix_catalogue: 31000 }],
+        },
+      },
+    });
+    confirmMock.mockResolvedValue(true);
+    const user = userEvent.setup({ delay: null });
+    renderPage();
+
+    await user.click((await screen.findAllByRole('button', { name: 'Confirmer le devis' }))[0]);
+    const fenetre = await screen.findByRole('dialog', { name: 'Prolonger le devis DEV-2026-00007' });
+    const prix = within(fenetre).getByRole('list', { name: 'Prix du catalogue changés depuis le devis' });
+    expect(textOf(prix)).toBe('Sac à dos laptop 15,6″devis 28 000 FCFA · catalogue 31 000 FCFA');
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });

@@ -40,7 +40,6 @@ describe('Contacts — création par la caisse et client comptoir (D4)', () => {
 
   afterAll(async () => {
     if (createdTiersIds.length) {
-      await pool.query(`DELETE FROM audit_log WHERE table_name = 'tiers' AND record_id = ANY($1::int[])`, [createdTiersIds]);
       await pool.query('DELETE FROM tiers WHERE id = ANY($1::int[])', [createdTiersIds]);
     }
     await removeRoleFixtures(fixtures);

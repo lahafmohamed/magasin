@@ -208,3 +208,35 @@ export function getErrorMessage(error: unknown, fallback = DEFAULT_MESSAGE): str
 
   return fallback;
 }
+
+/**
+ * Lot 29-B : la requête est partie sans qu'aucune réponse revienne (coupure,
+ * serveur injoignable). Le serveur a peut-être enregistré : l'écran doit
+ * vérifier avant de dire « pas enregistré ». Un refus du serveur (4xx, 5xx)
+ * n'en est pas un : il a répondu.
+ */
+export function isNetworkError(error: unknown): boolean {
+  const err = error as MaybeAxiosError | null;
+  if (!err || typeof err !== 'object' || err.response) return false;
+  const code = asText(err.code);
+  if (code === 'ERR_NETWORK' || code === 'ECONNABORTED') return true;
+  const rawMessage = asText(err.message);
+  return Boolean(rawMessage && /^(network error|failed to fetch)$/i.test(rawMessage));
+}
+
+/**
+ * Lot 29-B : issue inconnue d'une écriture — pas de réponse, ou une passerelle
+ * qui répond à la place du serveur (502, 503, 504 : redémarrage pendant une
+ * mise à jour). Le serveur a pu écrire : l'écran vérifie avant de conclure.
+ */
+export function issueIncertaine(error: unknown): boolean {
+  if (isNetworkError(error)) return true;
+  const status = (error as MaybeAxiosError | null)?.response?.status;
+  return status === 502 || status === 503 || status === 504;
+}
+
+/** Lot 29-B : phrases communes des écrans qui écrivent. */
+export const VERIFICATION_EN_COURS = 'La connexion a coupé. Vérification…';
+export const HORS_LIGNE_ECRITURE = 'Hors ligne : rien ne peut être enregistré avant le retour du réseau.';
+export const VERIFICATION_IMPOSSIBLE =
+  'La connexion est toujours coupée : impossible de savoir si c’est enregistré. Ne refaites rien ailleurs ; l’écran vérifiera au retour du réseau.';

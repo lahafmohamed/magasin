@@ -56,7 +56,6 @@ describe('InventaireService (intégration)', () => {
   });
 
   afterAll(async () => {
-    await pool.query(`DELETE FROM audit_log WHERE table_name = 'inventaires'`);
     await removeRoleFixtures(fixtures);
     await pool.query('DELETE FROM stock_locations WHERE id = ANY($1::int[])', [[locationId, autreLocationId]]);
     await pool.end();
@@ -178,7 +177,7 @@ describe('InventaireService (intégration)', () => {
 
     // Effacer un comptage rend la ligne « à compter ».
     const ligneSaisie = lignes.find((l: any) => l.produit_id === saisi);
-    await inventaireService.effacerComptage(inv.id, ligneSaisie.id);
+    await inventaireService.effacerComptage(inv.id, ligneSaisie.id, null);
     const aCompter = (await inventaireService.getLignes(inv.id, { filtre: 'a_compter' }, 'admin'))!.data;
     expect(aCompter.map((l: any) => l.produit_id)).toEqual([saisi]);
   });

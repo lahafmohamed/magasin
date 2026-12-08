@@ -29,11 +29,24 @@ describe('modes de règlement — liste canonique vs contraintes SQL', () => {
   }
 
   it.each([
-    'paiements_methode_paiement_check',
     'mouvements_caisse_methode_paiement_check',
     'depenses_methode_paiement_check',
   ])('%s accepte exactement les 8 modes canoniques', async (constraint) => {
     expect(await constraintMembers(constraint)).toEqual([...PAYMENT_METHODS].sort());
+  });
+
+  it('paiements_methode_paiement_check accepte les 8 modes plus « avoir » (lot 05-B)', async () => {
+    // « avoir » marque la déduction d'un avoir sur sa facture : écrite par le
+    // serveur seul (CreditNoteService), jamais saisie comme mode de règlement.
+    expect(await constraintMembers('paiements_methode_paiement_check')).toEqual(
+      [...PAYMENT_METHODS, 'avoir'].sort()
+    );
+  });
+
+  it('« avoir » n’est pas un mode de règlement saisi', () => {
+    expect(PAYMENT_METHODS).not.toContain('avoir');
+    const parsed = createPaiementSchema.safeParse({ facture_id: 1, montant: 1000, methode_paiement: 'avoir' });
+    expect(parsed.success).toBe(false);
   });
 
   it.each([

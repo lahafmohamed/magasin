@@ -53,6 +53,7 @@ import { useRouteAccess } from '@/hooks/useRouteAccess';
 import { getErrorMessage } from '@/utils/errors';
 import { formatCurrency, formatDate, formatNumber, formatPercent, toNumber } from '@/utils/format';
 import { formatPaymentMethod, paymentMethodHue } from '@/utils/paymentMethod';
+import { arrondiFranc, lineGross } from '@/utils/salesPrice';
 
 interface LigneFacture extends FactureLigne {
   /** Coût d'achat unitaire figé à la vente (analyse de rentabilité, gérants). */
@@ -99,6 +100,19 @@ const HEADER_LINK_CLASS =
 
 const restantAcompte = (a: AcompteDisponible) => toNumber(a.montant_restant) ?? toNumber(a.montant) ?? 0;
 const quantiteOf = (ligne: LigneFacture) => toNumber(ligne.quantite) ?? 0;
+
+/**
+ * Lot 03-B : remise d'une ligne = ligne avant remise (quantité × prix, au
+ * franc) − ce que la ligne coûte. Une ligne sans remise enregistrée (toutes
+ * les factures d'avant 03-B, où le prix était déjà net) n'en montre aucune.
+ */
+function remiseDeLigne(ligne: LigneFacture): number {
+  const pct = toNumber(ligne.remise_pct) ?? 0;
+  const montant = toNumber(ligne.remise_montant) ?? 0;
+  if (pct <= 0 && montant <= 0) return 0;
+  const brut = lineGross({ quantite: quantiteOf(ligne), prix_unitaire: toNumber(ligne.prix_unitaire) ?? 0 });
+  return Math.max(0, brut - (toNumber(ligne.total_ligne) ?? 0));
+}
 
 export default function FactureDetail() {
   const { id } = useParams<{ id: string }>();
@@ -292,6 +306,10 @@ export default function FactureDetail() {
       setCompensationError('Saisissez un montant supérieur à 0 FCFA.');
       return;
     }
+    if (!Number.isInteger(montant)) {
+      setCompensationError('Saisissez un montant en francs entiers, sans centimes.');
+      return;
+    }
     if (montant > maxCompensable + 0.005) {
       setCompensationError(`Le montant dépasse le maximum compensable (${formatCurrency(maxCompensable)}).`);
       return;
@@ -327,6 +345,10 @@ export default function FactureDetail() {
     const montant = Number(applyMontant);
     if (!applyMontant || !Number.isFinite(montant) || montant <= 0 || montant > acompteMaxApply + 0.005) {
       setApplyError(`Saisissez un montant entre 1 et ${formatCurrency(acompteMaxApply)}.`);
+      return;
+    }
+    if (!Number.isInteger(montant)) {
+      setApplyError('Saisissez un montant en francs entiers, sans centimes.');
       return;
     }
     setApplyLoading(true);
@@ -437,7 +459,24 @@ export default function FactureDetail() {
   const profit = total - totalCost;
   const marginPercentage = total > 0 ? (profit / total) * 100 : 0;
   const showCompensation = isManager && soldeFourn > 0 && isOpenForPayment;
-  const showSousTotal = Math.round(sousTotal) !== Math.round(total);
+  // Lot 03-B : prix, remise et net, ligne par ligne ; les totaux reprennent les
+  // montants enregistrés (sous-total, remise sur le total d'une facture
+  // ancienne ou arrondie au franc par la migration 130, total).
+  const remisesLignes = lignes.map(remiseDeLigne);
+  const totalRemisesLignes = remisesLignes.reduce((sum, r) => sum + r, 0);
+  const aDesRemises = totalRemisesLignes > 0;
+  // Montants au franc (comme `Money`) : une facture ancienne arrondie par la
+  // migration 130 (sous-total 22 503,50, total 22 503) affiche 22 504 − 1 =
+  // 22 503, jamais 22 504 − 0 = 22 503.
+  const sousTotalFrancs = arrondiFranc(sousTotal);
+  const remiseSurTotal = Math.max(0, sousTotalFrancs - arrondiFranc(total));
+  const totalRows = [
+    ...(aDesRemises || remiseSurTotal > 0
+      ? [{ label: 'Sous-total', value: sousTotalFrancs + totalRemisesLignes }]
+      : []),
+    ...(aDesRemises ? [{ label: 'Remises', value: -totalRemisesLignes }] : []),
+    ...(remiseSurTotal > 0 ? [{ label: 'Remise sur le total', value: -remiseSurTotal }] : []),
+  ];
 
   const downloadPdf = async () => {
     try {
@@ -461,6 +500,8 @@ export default function FactureDetail() {
     !isCancelled && { label: 'Imprimer le ticket de caisse', onSelect: () => void imprimerTicket() },
     montantPaye > 0 &&
       !isCancelled &&
+      // Lot 05-A/1 : rien à créditer de plus sur une facture déjà entièrement créditée.
+      (toNumber(facture.reste_creditable ?? null) ?? 1) > 0 &&
       canOpen('/avoirs/nouveau') && {
         label: 'Créer un avoir',
         to: `/avoirs/nouveau?facture_id=${facture.id}`,
@@ -483,11 +524,12 @@ export default function FactureDetail() {
           <TableHead>Produit</TableHead>
           <TableHead numeric>Quantité</TableHead>
           <TableHead numeric>Prix unitaire</TableHead>
-          <TableHead numeric>Total</TableHead>
+          {aDesRemises && <TableHead numeric>Remise</TableHead>}
+          <TableHead numeric>{aDesRemises ? 'Net' : 'Total'}</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
-        {lignes.map((ligne) => (
+        {lignes.map((ligne, index) => (
           <TableRow key={ligne.id}>
             <TableCell className="font-medium">
               {ligne.produit_nom}
@@ -509,6 +551,22 @@ export default function FactureDetail() {
             <TableCell numeric>
               <Money value={ligne.prix_unitaire} />
             </TableCell>
+            {aDesRemises && (
+              <TableCell numeric>
+                {remisesLignes[index] > 0 ? (
+                  <>
+                    <Money value={-remisesLignes[index]} />
+                    {(toNumber(ligne.remise_pct) ?? 0) > 0 && (
+                      <span className="block text-xs text-muted-foreground">
+                        {formatPercent(toNumber(ligne.remise_pct) ?? 0, 2)}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">—</span>
+                )}
+              </TableCell>
+            )}
             <TableCell numeric className="font-medium">
               <Money value={ligne.total_ligne} />
             </TableCell>
@@ -518,14 +576,29 @@ export default function FactureDetail() {
     </Table>
   );
 
-  const lignesCards = lignes.map((ligne) => (
+  const lignesCards = lignes.map((ligne, index) => (
     <DataCard key={ligne.id} title={ligne.produit_nom} wrapTitle titleAs="h3">
       {ligne.produit_reference && (
         <DataCardRow label="Référence" value={<DocumentCode>{ligne.produit_reference}</DocumentCode>} />
       )}
       <DataCardRow label="Quantité" value={formatNumber(quantiteOf(ligne))} numeric />
       <DataCardRow label="Prix unitaire" value={<Money value={ligne.prix_unitaire} />} numeric />
-      <DataCardRow label="Total" value={<Money value={ligne.total_ligne} className="font-medium" />} numeric />
+      {remisesLignes[index] > 0 && (
+        <DataCardRow
+          label={
+            (toNumber(ligne.remise_pct) ?? 0) > 0
+              ? `Remise (${formatPercent(toNumber(ligne.remise_pct) ?? 0, 2)})`
+              : 'Remise'
+          }
+          value={<Money value={-remisesLignes[index]} />}
+          numeric
+        />
+      )}
+      <DataCardRow
+        label={aDesRemises ? 'Net' : 'Total'}
+        value={<Money value={ligne.total_ligne} className="font-medium" />}
+        numeric
+      />
     </DataCard>
   ));
 
@@ -621,7 +694,7 @@ export default function FactureDetail() {
           )}
           <DocumentTotals
             aria-label="Totaux de la facture"
-            rows={showSousTotal ? [{ label: 'Sous-total', value: sousTotal }] : []}
+            rows={totalRows}
             total={{ label: 'Total', value: total }}
           />
         </CardContent>
@@ -897,6 +970,10 @@ export default function FactureDetail() {
         acomptesDisponibles={acomptesTotal}
         cashTill={cashTill}
         caisseHref={canOpen('/caisse') ? '/caisse' : null}
+        verifierPaiement={async (cle) =>
+          (await paiementService.listForFacture(facture.id)).some((p) => p.idempotency_key === cle)
+        }
+        onPaiementVerifie={() => void loadFacture()}
       />
 
       <PrintPreview open={showPrintLayout} onOpenChange={setShowPrintLayout} format={printFormat} onFormatChange={setPrintFormat}>
@@ -911,6 +988,9 @@ export default function FactureDetail() {
           lignes={lignes}
           montantPaye={montantPaye}
           resteAPayer={remainingDue}
+          total={facture.total}
+          remiseGlobale={remiseSurTotal}
+          annule={isCancelled}
         />
       </PrintPreview>
     </PageShell>

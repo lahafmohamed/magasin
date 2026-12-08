@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { PaymentHistory } from './PaymentHistory';
@@ -8,9 +8,11 @@ vi.mock('../services/api', () => ({
   paiementService: { downloadRecu: vi.fn() },
 }));
 
+const auth = vi.hoisted(() => ({ role: 'caissier' }));
+
 vi.mock('@/lib/AuthContext', () => ({
-  useAuth: () => ({ user: { id: 3, role: 'caissier' } }),
-  useOptionalAuth: () => ({ user: { id: 3, role: 'caissier' } }),
+  useAuth: () => ({ user: { id: 3, role: auth.role } }),
+  useOptionalAuth: () => ({ user: { id: 3, role: auth.role } }),
 }));
 
 /** Les montants portent des espaces insécables : on compare le texte lu. */
@@ -162,5 +164,59 @@ describe('PaymentHistory — paiements reportés entre factures (E1-R1)', () => 
       />
     );
     expect(screen.queryByRole('list', { name: 'Paiements reportés entre factures' })).not.toBeInTheDocument();
+  });
+});
+
+/**
+ * Lot 05-B (D7) : la déduction d'un avoir est écrite comme un paiement
+ * d'origine « avoir » sur sa facture. Ce n'est pas de l'argent reçu : pas de
+ * reçu, pas de suppression (on annule l'avoir), et la ligne le dit.
+ */
+describe('PaymentHistory — déduction d’un avoir (lot 05-B)', () => {
+  afterEach(() => {
+    auth.role = 'caissier';
+  });
+
+  const deduction = paiement({
+    id: 41,
+    montant: 135000,
+    methode_paiement: 'avoir',
+    source: 'avoir',
+    avoir_id: 9,
+    numero_avoir: 'AVOIR-2026-00009',
+    reference: 'AVOIR-2026-00009',
+    notes: 'Avoir AVOIR-2026-00009 déduit de sa facture d’origine',
+    supprimable: false,
+  });
+
+  it('ni reçu ni suppression pour la déduction ; le paiement direct garde les siens', () => {
+    renderHistory(<PaymentHistory paiements={[deduction, paiement({ id: 42, montant: 20000 })]} onDelete={vi.fn()} />);
+
+    expect(screen.queryByRole('button', { name: /reçu du paiement de 135\s000/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Supprimer le paiement de 135\s000/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /reçu du paiement de 20\s000/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Supprimer le paiement de 20\s000/ })).toBeInTheDocument();
+  });
+
+  it('l’origine dit « Avoir », le mode « Déduction », la référence est le numéro de l’avoir', () => {
+    renderHistory(<PaymentHistory paiements={[deduction]} />);
+
+    const [, ligne] = within(screen.getByRole('table', { name: 'Paiements de la facture' })).getAllByRole('row');
+    const cellules = within(ligne).getAllByRole('cell').map(lu);
+    expect(cellules[1]).toBe('Avoir');
+    expect(cellules[2]).toBe('Déduction');
+    expect(cellules[3]).toBe('135 000 FCFA');
+    expect(cellules[4]).toBe('AVOIR-2026-00009');
+    // Le caissier n'ouvre pas les avoirs : le numéro sans lien.
+    expect(screen.queryByRole('link', { name: 'Voir l’avoir AVOIR-2026-00009' })).not.toBeInTheDocument();
+  });
+
+  it('le gérant ouvre l’avoir depuis la ligne', () => {
+    auth.role = 'manager';
+    renderHistory(<PaymentHistory paiements={[deduction]} />);
+
+    const liens = screen.getAllByRole('link', { name: 'Voir l’avoir AVOIR-2026-00009' });
+    expect(liens.length).toBeGreaterThan(0);
+    for (const lien of liens) expect(lien).toHaveAttribute('href', '/avoirs/9');
   });
 });

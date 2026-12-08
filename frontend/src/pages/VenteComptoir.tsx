@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import { AlertTriangle, Minus, Plus, Printer, ScanBarcode, X } from 'lucide-react';
 import { caisseService, factureService, tiersService, ventesService, type VenteComptoirResult } from '@/services/api';
 import { ProductCombobox } from '@/components/ProductCombobox';
+import { StockAilleurs } from '@/components/StockAilleurs';
 import { NumericField } from '@/components/NumericField';
 import { TiersPicker, type TiersPickerValue } from '@/components/TiersPicker';
 import {
@@ -25,10 +26,20 @@ import { Label } from '@/components/ui/label';
 import { Money } from '@/components/ui/money';
 import { MoneyInput } from '@/components/ui/money-input';
 import { Spinner } from '@/components/ui/loading';
-import { getErrorMessage } from '@/utils/errors';
+import {
+  getErrorCode,
+  getErrorMessage,
+  HORS_LIGNE_ECRITURE,
+  issueIncertaine,
+  VERIFICATION_EN_COURS,
+  VERIFICATION_IMPOSSIBLE,
+} from '@/utils/errors';
+import { verifierApresCoupure } from '@/utils/apresCoupure';
+import { useNetworkStatus } from '@/hooks/useNetworkStatus';
+import { signalerSaisieEnCours } from '@/utils/chargementPage';
 import { formatCurrency, toNumber } from '@/utils/format';
 import { PAYMENT_METHOD_OPTIONS, type PaymentMethod } from '@/utils/paymentMethod';
-import { getValidSalePrice, saleDisabledReason } from '@/utils/salesPrice';
+import { getValidSalePrice, lineTotal, saleDisabledReason } from '@/utils/salesPrice';
 import { insufficientStockMessage, lineFieldLabel, plural } from '@/validation/salesForms';
 import { printTicket } from '@/utils/ticket';
 import { montantsProposes } from '@/utils/caisseComptoir';
@@ -95,6 +106,12 @@ function focusScan() {
 export default function VenteComptoir() {
   const canOpen = useRouteAccess();
   const [lignes, setLignes] = useState<Ligne[]>([]);
+  // Lot 29-C : un panier en cours n'est jamais perdu par un rechargement automatique
+  // (nouvelle version déployée) : l'écran le propose au lieu de le faire.
+  useEffect(() => {
+    signalerSaisieEnCours('vente-comptoir', lignes.length > 0);
+    return () => signalerSaisieEnCours('vente-comptoir', false);
+  }, [lignes.length]);
   const [locationId, setLocationId] = useState<number | null>(null);
   const [client, setClient] = useState<TiersPickerValue | null>(null);
   const [comptoir, setComptoir] = useState<TiersPickerValue | null>(null);
@@ -108,6 +125,10 @@ export default function VenteComptoir() {
   const [caisse, setCaisse] = useState<CaisseState>({ status: 'loading' });
   const [announce, setAnnounce] = useState('');
   const idempotencyKey = useRef(newIdempotencyKey());
+  // Lot 29-B : après une coupure, la vente est vérifiée par sa clé avant que
+  // le panier redevienne encaissable.
+  const [verification, setVerification] = useState<'en_cours' | 'inconnu' | null>(null);
+  const { online } = useNetworkStatus();
 
   // --- Emplacement, stock, caisse -------------------------------------------
   const sales = useSalesLocations((list) => setLocationId((current) => defaultLocationId(list, current)));
@@ -188,8 +209,10 @@ export default function VenteComptoir() {
     focusScan();
   };
 
+  // Lot 03-B : chaque ligne au franc, comme le serveur — le total affiché est
+  // le montant que l'API attend à l'encaissement, jamais un demi-franc.
   const total = useMemo(
-    () => Math.round(lignes.reduce((acc, l) => acc + (Number.isFinite(l.quantite) ? l.quantite : 0) * l.prix, 0) * 100) / 100,
+    () => lignes.reduce((acc, l) => acc + lineTotal({ quantite: l.quantite, prix_unitaire: l.prix }), 0),
     [lignes]
   );
   const articles = lignes.reduce((acc, l) => acc + (Number.isFinite(l.quantite) ? l.quantite : 0), 0);
@@ -202,8 +225,20 @@ export default function VenteComptoir() {
   const recuInsuffisant = methode === 'espece' && recuNum !== null && recuNum < total;
   const especesBloquees = methode === 'espece' && caisse.status === 'fermee';
 
+  // Lot 07-C : une quantité au-delà du stock du magasin bloque l'encaissement
+  // (l'API refuserait). Pendant le rechargement du stock (changement de
+  // magasin), on attend : le panier est recontrôlé avant d'encaisser.
   const peutEncaisser =
-    lignes.length > 0 && quantitesValides && total > 0 && !recuInsuffisant && !especesBloquees && !submitting;
+    lignes.length > 0 &&
+    quantitesValides &&
+    total > 0 &&
+    !recuInsuffisant &&
+    !especesBloquees &&
+    !surStock &&
+    stock.state !== 'loading' &&
+    online &&
+    verification === null &&
+    !submitting;
 
   // --- Encaissement ------------------------------------------------------------
   const nouvelleVente = () => {
@@ -231,6 +266,54 @@ export default function VenteComptoir() {
       setPrinting(false);
     }
   };
+
+  /**
+   * Lot 29-B : la connexion a coupé pendant l'encaissement. La clé est gardée :
+   * la vente est relue par elle (`GET /factures/comptoir/:cle`). Enregistrée →
+   * on l'affiche comme une vente normale ; absente → « Réessayez », et le
+   * nouvel « Encaisser » repart avec la même clé (aucun doublon possible) ;
+   * réseau toujours coupé → on revérifie à son retour.
+   */
+  const verifierVente = async () => {
+    setVerification('en_cours');
+    setAnnounce(VERIFICATION_EN_COURS);
+    try {
+      const verdict = await verifierApresCoupure(async () => {
+        try {
+          return await factureService.getVenteComptoir(idempotencyKey.current);
+        } catch (e) {
+          if (getErrorCode(e) === 'VENTE_ABSENTE') return null;
+          throw e;
+        }
+      });
+      if (verdict.etat === 'fait') {
+        setVerification(null);
+        const terminee: VenteTerminee = { result: verdict.valeur, especesRecues: verdict.valeur.especes_recues };
+        setVente(terminee);
+        setAnnounce(`Vente bien enregistrée malgré la coupure. ${verdict.valeur.message}`);
+        toast.success('Vente bien enregistrée malgré la coupure.');
+        if (autoPrint) void imprimer(terminee);
+      } else if (verdict.etat === 'pas_fait') {
+        setVerification(null);
+        setAnnounce('');
+        toast.error('Vente pas enregistrée : la connexion a coupé avant. Le panier est gardé, encaissez de nouveau.');
+      } else {
+        setVerification('inconnu');
+        setAnnounce(VERIFICATION_IMPOSSIBLE);
+      }
+    } catch (e) {
+      setVerification(null);
+      setAnnounce('');
+      toast.error(getErrorMessage(e, 'Impossible de vérifier la vente. Ouvrez la liste des factures avant de réessayer.'));
+    }
+  };
+
+  // Réseau revenu alors que la vérification n'avait pas pu conclure : on reprend.
+  const verifierVenteRef = useRef(verifierVente);
+  verifierVenteRef.current = verifierVente;
+  useEffect(() => {
+    if (online && verification === 'inconnu') void verifierVenteRef.current();
+  }, [online, verification]);
 
   const encaisser = async () => {
     if (!peutEncaisser) {
@@ -262,6 +345,27 @@ export default function VenteComptoir() {
       setAnnounce(result.message);
       if (autoPrint) void imprimer(terminee);
     } catch (err) {
+      // Lot 07-A : cette clé a déjà enregistré une vente (le panier a changé
+      // depuis, par exemple après une coupure). On montre la vente enregistrée,
+      // dont le dialogue propose « Nouvelle vente » ; la clé n'est jamais
+      // renouvelée en silence.
+      if (getErrorCode(err) === 'VENTE_CLE_AUTRE_PANIER') {
+        toast.error(getErrorMessage(err, 'Une vente est déjà enregistrée sous ce ticket.'));
+        try {
+          const enregistree = await factureService.getVenteComptoir(idempotencyKey.current);
+          setVente({ result: enregistree, especesRecues: enregistree.especes_recues });
+          setAnnounce(enregistree.message);
+        } catch {
+          /* la vente enregistrée n'a pas pu être relue : le message suffit */
+        }
+        return;
+      }
+      // Lot 29-B : pas de réponse ne veut pas dire « pas enregistrée » — le
+      // serveur a pu écrire la vente avant la coupure. On relit par la clé.
+      if (issueIncertaine(err)) {
+        void verifierVente();
+        return;
+      }
       toast.error(getErrorMessage(err, 'La vente n’a pas été enregistrée. Vérifiez les articles puis réessayez.'));
       // Caisse peut-être fermée entre-temps : l'état affiché se met à jour.
       void loadCaisse();
@@ -342,7 +446,10 @@ export default function VenteComptoir() {
                         {manque && (
                           <p className="mt-1 flex items-start gap-1 text-xs text-warning-700">
                             <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
-                            {insufficientStockMessage(dispo ?? 0)}
+                            <span>
+                              {dispo === 0 ? 'Rupture ici.' : insufficientStockMessage(dispo ?? 0)}{' '}
+                              <StockAilleurs produitId={l.produit_id} ici={locationId} />
+                            </span>
                           </p>
                         )}
                       </div>
@@ -379,7 +486,7 @@ export default function VenteComptoir() {
                         </Button>
                       </div>
                       <Money
-                        value={(Number.isFinite(l.quantite) ? l.quantite : 0) * l.prix}
+                        value={lineTotal({ quantite: l.quantite, prix_unitaire: l.prix })}
                         className="w-28 text-right font-medium"
                       />
                       <Button
@@ -518,8 +625,16 @@ export default function VenteComptoir() {
             {surStock && (
               <p className="flex items-start gap-1 text-xs text-warning-700">
                 <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
-                Une quantité dépasse le stock du magasin : la vente sera refusée.
+                Une quantité dépasse le stock du magasin : réduisez-la ou retirez l’article pour encaisser.
               </p>
+            )}
+
+            {verification !== null ? (
+              <p className="text-sm text-warning-700">
+                {verification === 'en_cours' ? VERIFICATION_EN_COURS : VERIFICATION_IMPOSSIBLE}
+              </p>
+            ) : (
+              !online && <p className="text-sm text-warning-700">{HORS_LIGNE_ECRITURE}</p>
             )}
 
             <Button
@@ -529,8 +644,14 @@ export default function VenteComptoir() {
               disabled={!peutEncaisser}
               onClick={() => void encaisser()}
             >
-              {submitting ? <Spinner /> : null}
-              {submitting ? 'Encaissement…' : total > 0 ? `Encaisser ${formatCurrency(total)}` : 'Encaisser'}
+              {submitting || verification === 'en_cours' ? <Spinner /> : null}
+              {verification === 'en_cours'
+                ? 'Vérification…'
+                : submitting
+                  ? 'Encaissement…'
+                  : total > 0
+                    ? `Encaisser ${formatCurrency(total)}`
+                    : 'Encaisser'}
             </Button>
 
             <label className="flex cursor-pointer items-center gap-2 text-sm">

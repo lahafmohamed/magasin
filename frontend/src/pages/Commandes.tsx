@@ -38,7 +38,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { useRouteAccess } from '@/hooks/useRouteAccess';
-import { formatDate, formatDateNumeric, toNumber } from '@/utils/format';
+import { formatDate, formatDateNumeric, formatNumber, toNumber } from '@/utils/format';
 import { getErrorMessage } from '@/utils/errors';
 
 interface Commande {
@@ -50,23 +50,28 @@ interface Commande {
   date_livraison_prevue: string | null;
   sous_total: number | string;
   statut: string;
+  /** Lot 16-B : unités commandées, reçues, et encore attendues (0 si soldée ou annulée). */
+  quantite_commandee?: number;
+  quantite_recue?: number;
+  reste_a_recevoir?: number;
 }
 
 /** `GET /commandes/stats` : nombre de commandes par statut (toutes, sans filtre). */
 interface CommandeStats {
-  en_attente?: number | string;
-  validee?: number | string;
-  expediee?: number | string;
-  livree?: number | string;
+  brouillon?: number | string;
+  envoyee?: number | string;
+  recue_partiel?: number | string;
+  recue?: number | string;
+  soldee?: number | string;
   annulee?: number | string;
 }
 
-type Transition = 'validee' | 'expediee' | 'annulee';
+type Transition = 'envoyee' | 'annulee';
 
-/** Statuts encore modifiables : l'annulation n'a plus de sens une fois reçue. */
-const CANCELLABLE = ['en_attente', 'validee', 'expediee'];
-/** Statuts proposés à la réception (`/receptions/pending`). */
-const RECEIVABLE = ['validee', 'expediee'];
+/** Lot 16-B : s'annule tant que rien n'est reçu (brouillon ou envoyée). */
+const CANCELLABLE = ['brouillon', 'envoyee'];
+/** Statuts proposés à la réception (`/receptions/pending`) : envoyée ou reçue en partie. */
+const RECEIVABLE = ['envoyee', 'recue_partiel'];
 
 /**
  * Créer, modifier ou faire avancer une commande fournisseur : gérant et
@@ -81,7 +86,8 @@ function todayIso(): string {
 }
 
 function isLate(c: Commande): boolean {
-  if (!c.date_livraison_prevue || !CANCELLABLE.includes(c.statut)) return false;
+  // Lot 16-B : en retard = attendue (envoyée ou reçue en partie) après sa date.
+  if (!c.date_livraison_prevue || !RECEIVABLE.includes(c.statut)) return false;
   return c.date_livraison_prevue.slice(0, 10) < todayIso();
 }
 
@@ -102,15 +108,27 @@ function LivraisonPrevue({ commande }: { commande: Commande }) {
   );
 }
 
-const CSV_HEADERS = ['N° de commande', 'Fournisseur', 'Date', 'Montant (FCFA)', 'Livraison prévue', 'Statut'];
+const CSV_HEADERS = ['N° de commande', 'Fournisseur', 'Date', 'Montant (FCFA)', 'Livraison prévue', 'Reste à recevoir', 'Statut'];
 const csvRow = (c: Commande) => [
   c.numero_commande,
   c.fournisseur_nom ?? '',
   formatDateNumeric(c.date_commande),
   toNumber(c.sous_total) ?? 0,
   c.date_livraison_prevue ? formatDateNumeric(c.date_livraison_prevue) : '',
+  c.reste_a_recevoir ?? 0,
   getStatusLabel('commande', c.statut),
 ];
+
+/** Lot 16-B : « 6 sur 10 » tant que la commande attend, « — » sinon. */
+function ResteARecevoir({ commande }: { commande: Commande }) {
+  if (!RECEIVABLE.includes(commande.statut)) return <span className="text-muted-foreground">—</span>;
+  return (
+    <span className="whitespace-nowrap">
+      {formatNumber(commande.reste_a_recevoir ?? 0)}
+      <span className="text-muted-foreground"> sur {formatNumber(commande.quantite_commandee ?? 0)}</span>
+    </span>
+  );
+}
 
 /** Toutes les commandes des filtres courants (pages de 200, le maximum du serveur). */
 async function fetchAllCommandes(search: string, statut: string | undefined): Promise<Commande[]> {
@@ -131,31 +149,25 @@ function useCommandeActions(onDone: () => void) {
       statut === 'annulee'
         ? {
             title: `Annuler la commande ${c.numero_commande} ?`,
-            description: 'Elle ne pourra plus être réceptionnée.',
+            description: 'Rien n’a été reçu. Elle ne pourra plus être réceptionnée ni modifiée.',
             confirmLabel: 'Annuler la commande',
             cancelLabel: 'Garder la commande',
             destructive: true,
           }
-        : statut === 'validee'
-          ? {
-              title: `Valider la commande ${c.numero_commande} ?`,
-              description:
-                'Une fois validée, la commande ne peut plus être modifiée. Elle pourra être réceptionnée à l’arrivée des produits.',
-              confirmLabel: 'Valider la commande',
-            }
-          : {
-              title: `Marquer la commande ${c.numero_commande} comme expédiée ?`,
-              description: 'Le fournisseur a envoyé les produits : vous les réceptionnerez à leur arrivée.',
-              confirmLabel: 'Marquer comme expédiée',
-            };
+        : {
+            title: `Marquer la commande ${c.numero_commande} comme envoyée ?`,
+            description:
+              'Une fois envoyée au fournisseur, la commande ne se modifie plus. Vous la réceptionnerez à l’arrivée des produits.',
+            confirmLabel: 'Marquer comme envoyée',
+          };
     if (!(await confirm(opts))) return;
     try {
       await commandeService.updateStatut(c.id, statut);
-      const done = statut === 'annulee' ? 'annulée' : statut === 'validee' ? 'validée' : 'marquée comme expédiée';
-      toast.success(`Commande ${c.numero_commande} ${done}`);
+      toast.success(`Commande ${c.numero_commande} ${statut === 'annulee' ? 'annulée' : 'marquée comme envoyée'}`);
       onDone();
     } catch (err) {
       toast.error(getErrorMessage(err, 'Impossible de mettre à jour la commande. Réessayez.'));
+      onDone();
     }
   };
 
@@ -192,13 +204,14 @@ function CommandesList({ canWrite, onCreate }: { canWrite: boolean; onCreate: ()
   // « À valider 1 · Reçues 4 » ne faisait que répéter les puces.
   const chipCounts = (s: CommandeStats) => {
     const byStatus = {
-      en_attente: toNumber(s.en_attente),
-      validee: toNumber(s.validee),
-      expediee: toNumber(s.expediee),
-      livree: toNumber(s.livree),
+      brouillon: toNumber(s.brouillon),
+      envoyee: toNumber(s.envoyee),
+      recue_partiel: toNumber(s.recue_partiel),
+      recue: toNumber(s.recue),
+      soldee: toNumber(s.soldee),
       annulee: toNumber(s.annulee),
     };
-    // Les cinq statuts sont tous ceux qu'admet la base : leur somme est le total.
+    // Les six statuts sont tous ceux qu'admet la base : leur somme est le total.
     const values = Object.values(byStatus);
     const all = values.every((v) => v !== null) ? values.reduce<number>((sum, v) => sum + (v ?? 0), 0) : null;
     return { all, ...byStatus };
@@ -210,15 +223,15 @@ function CommandesList({ canWrite, onCreate }: { canWrite: boolean; onCreate: ()
     const receivable = canWrite && RECEIVABLE.includes(c.statut) && canOpen('/receptions');
     return (
       <div className="flex items-center justify-end gap-1.5">
-        {canWrite && c.statut === 'en_attente' && (
+        {canWrite && c.statut === 'brouillon' && (
           <Button
             variant="outline"
             size="touch"
             className="sm:min-w-32"
-            onClick={() => void changeStatut(c, 'validee')}
-            aria-label={`Valider la commande ${c.numero_commande}`}
+            onClick={() => void changeStatut(c, 'envoyee')}
+            aria-label={`Marquer la commande ${c.numero_commande} comme envoyée`}
           >
-            Valider
+            Envoyée
           </Button>
         )}
         {receivable && (
@@ -239,10 +252,10 @@ function CommandesList({ canWrite, onCreate }: { canWrite: boolean; onCreate: ()
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-60">
-            {canWrite && c.statut === 'validee' && (
-              <DropdownMenuItem className="gap-2" onSelect={() => void changeStatut(c, 'expediee')}>
+            {canWrite && c.statut === 'recue_partiel' && (
+              <DropdownMenuItem className="gap-2" onSelect={() => navigate(`/commandes/${c.id}`)}>
                 <Truck className="h-4 w-4" aria-hidden="true" />
-                Marquer comme expédiée
+                Solder le reste…
               </DropdownMenuItem>
             )}
             <DropdownMenuItem className="gap-2" onSelect={() => void downloadPdf(c)}>
@@ -284,6 +297,12 @@ function CommandesList({ canWrite, onCreate }: { canWrite: boolean; onCreate: ()
       render: (c) => <Money value={c.sous_total} />,
     },
     { header: 'Livraison prévue', sortKey: 'livraison', render: (c) => <LivraisonPrevue commande={c} /> },
+    {
+      header: 'Reste à recevoir',
+      align: 'right',
+      numeric: true,
+      render: (c) => <ResteARecevoir commande={c} />,
+    },
     { header: 'Statut', card: 'badge', render: (c) => <StatusBadge type="commande" statut={c.statut} /> },
     {
       header: 'Actions',

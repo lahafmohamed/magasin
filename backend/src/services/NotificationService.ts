@@ -163,14 +163,15 @@ export class NotificationService {
     const ids = [...new Set(produitIds)].filter((id) => Number.isInteger(id) && id > 0);
     if (ids.length === 0) return;
     try {
+      // Lot 05-C/2 : le stock vendable (`stock_vendable()`, seule définition :
+      // emplacements actifs, hors « Défectueux »). L'ancienne somme comptait
+      // aussi les emplacements désactivés.
       const { rows } = await pool.query(
-        `SELECT p.id, p.nom, p.reference, p.stock_min,
-                COALESCE(SUM(spl.quantite), 0)::int AS stock
+        `SELECT p.id, p.nom, p.reference, p.stock_min, v.stock
            FROM produits p
-           LEFT JOIN stock_par_location spl ON spl.produit_id = p.id
+           CROSS JOIN LATERAL (SELECT stock_vendable(p.id) AS stock) v
           WHERE p.id = ANY($1::int[]) AND p.deleted_at IS NULL
-          GROUP BY p.id
-         HAVING COALESCE(SUM(spl.quantite), 0) <= p.stock_min`,
+            AND v.stock <= p.stock_min`,
         [ids]
       );
       for (const produit of rows) {

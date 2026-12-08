@@ -1,7 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
 import app from '../server';
 import pool from '../db/connection';
 import { returnService } from './ReturnService';
@@ -21,8 +19,12 @@ const factureService = new FactureService();
  * crédit au relevé du client. Le KPI « Total remboursé » additionnait aussi
  * les retours en attente et annulés.
  *
- * La base de test est construite depuis ci-baseline.sql : tant que la
- * baseline n'est pas régénérée, la migration est appliquée ici (idempotente).
+ * La base de test est construite depuis ci-baseline.sql, qui porte la 106 et
+ * sa réécriture de la 134 : rejouer la 106 ici remettait l'ancienne fonction
+ * (sans la ligne vendue) pour les fichiers lancés après celui-ci.
+ *
+ * Lot 05-B : l'avoir d'un retour se déduit d'office de sa facture d'origine
+ * jusqu'à ce qu'elle doit encore.
  */
 describe('Avoir depuis un retour (U-08)', () => {
   let authToken: string;
@@ -57,8 +59,6 @@ describe('Avoir depuis un retour (U-08)', () => {
   }
 
   beforeAll(async () => {
-    await pool.query(readFileSync(path.join(__dirname, '../db/106_fix_avoir_retour_et_messages_caisse.sql'), 'utf8'));
-
     const login = await request(app).post('/api/auth/login').send({ username: 'admin', password: 'admin123' });
     authToken = login.body.data.token;
 
@@ -74,6 +74,7 @@ describe('Avoir depuis un retour (U-08)', () => {
   afterAll(async () => {
     const { rows: avoirs } = await pool.query('SELECT id FROM factures_avoir WHERE retour_id = ANY($1::int[])', [retourIds]);
     const avoirIds = avoirs.map((a) => a.id);
+    await pool.query('DELETE FROM paiements WHERE avoir_id = ANY($1::int[])', [avoirIds]);
     await pool.query(`DELETE FROM document_lignes WHERE document_type = 'avoir' AND document_id = ANY($1::int[])`, [avoirIds]);
     await pool.query('DELETE FROM factures_avoir WHERE id = ANY($1::int[])', [avoirIds]);
     await pool.query('DELETE FROM retour_lignes WHERE retour_id = ANY($1::int[])', [retourIds]);
@@ -94,16 +95,22 @@ describe('Avoir depuis un retour (U-08)', () => {
     const res = await request(app).post('/api/avoirs/from-retour').set(auth()).send({ retour_id: r.retourId });
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     expect(res.body.data.numero_avoir).toMatch(/^AVOIR-\d{4}-\d{5}$/);
+    // Lot 05-B : la facture (impayée) doit 12 500 ; l'avoir de 5 000 s'en déduit tout entier.
+    expect(res.body.data).toMatchObject({ montant_impute: r.total, reste: 0 });
 
     const detail = await request(app).get(`/api/avoirs/${res.body.data.avoir_id}`).set(auth());
     expect(detail.body.data).toMatchObject({
       tiers_id: tiersId,
       retour_id: r.retourId,
       facture_origine_id: r.factureId,
-      statut: 'valide',
+      statut: 'utilise',
       avoir_type: 'retour',
+      reste: 0,
     });
     expect(Number(detail.body.data.total)).toBe(r.total);
+    expect(Number(detail.body.data.montant_impute)).toBe(r.total);
+    const { rows: [f] } = await pool.query('SELECT remaining_due FROM factures WHERE id = $1', [r.factureId]);
+    expect(Number(f.remaining_due)).toBe(12500 - r.total);
     expect(detail.body.data.lignes).toHaveLength(1);
     expect(detail.body.data.lignes[0]).toMatchObject({ produit_id: r.produitId, quantite: 2 });
 

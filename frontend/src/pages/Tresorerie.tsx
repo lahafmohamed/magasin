@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { CalendarClock } from 'lucide-react';
+import { AlertTriangle, CalendarClock } from 'lucide-react';
 import {
   Bar,
   CartesianGrid,
@@ -54,21 +54,49 @@ interface Semaine {
   solde: number | string;
 }
 
+/**
+ * Lot 21-A : une pièce de la prévision. En retard (ou sans date) : jour 0 ;
+ * `deduit` = part couverte par un acompte ou un avoir déjà en main.
+ */
 interface Echeance {
-  echeance: string;
-  montant: number | string;
+  type: 'facture' | 'facture_fournisseur' | 'commande' | 'paie';
+  document_id: number;
   reference: string | null;
   tiers_nom?: string | null;
-  description?: string | null;
+  echeance: string | null;
+  jour: number;
+  en_retard: boolean;
+  montant_brut: number | string;
+  deduit: number | string;
+  montant: number | string;
 }
 
 interface TresorerieData {
   echeancier?: Semaine[];
   encaissements?: Echeance[];
   decaissements?: Echeance[];
-  depenses?: Echeance[];
   total_encaissements?: number | string;
   total_decaissements?: number | string;
+  retard_encaissements?: number | string;
+  retard_decaissements?: number | string;
+  a_deduire_encaissements?: number | string;
+  a_deduire_decaissements?: number | string;
+}
+
+/** Nature d'un décaissement (une facture client n'a pas d'étiquette : c'est la règle de la liste). */
+const NATURES: Record<Exclude<Echeance['type'], 'facture'>, { label: string; hue: 2 | 4 | 6 }> = {
+  facture_fournisseur: { label: 'Facture fournisseur', hue: 4 },
+  commande: { label: 'Commande', hue: 6 },
+  paie: { label: 'Paie', hue: 2 },
+};
+
+/** « échéance : 12 déc. », « en retard depuis le 3 déc. », « livraison prévue : … ». */
+function quand(e: Echeance): string {
+  if (!e.echeance) return e.type === 'commande' ? 'sans date de livraison' : 'à payer dès maintenant';
+  if (e.en_retard) return `en retard depuis le ${formatDate(e.echeance)}`;
+  if (e.type === 'commande') return `livraison prévue : ${formatDate(e.echeance)}`;
+  if (e.type === 'paie') return `fin de période : ${formatDate(e.echeance)}`;
+  return `échéance : ${formatDate(e.echeance)}`;
 }
 
 interface ChartPoint {
@@ -97,7 +125,7 @@ function EcheanceList({
   emptyTitle,
   emptyDescription,
 }: {
-  rows: Array<Echeance & { kind?: 'commande' | 'depense' }>;
+  rows: Echeance[];
   emptyTitle: string;
   emptyDescription: string;
 }) {
@@ -109,25 +137,41 @@ function EcheanceList({
   return (
     <>
       <ul className="divide-y">
-        {visible.map((e, i) => (
-        <li key={`${e.reference ?? 'ref'}-${i}`} className="flex items-start justify-between gap-3 py-2.5 text-sm">
-          <div className="min-w-0">
-            <p className="flex flex-wrap items-center gap-2 font-medium">
-              <span className="min-w-0 break-words">{e.tiers_nom || e.description || '—'}</span>
-              {e.kind && <Tag hue={e.kind === 'commande' ? 6 : 4}>{e.kind === 'commande' ? 'Commande' : 'Dépense'}</Tag>}
-            </p>
-            <p className="text-xs text-muted-foreground">
-              {e.reference && (
-                <>
-                  <DocumentCode>{e.reference}</DocumentCode> —{' '}
-                </>
-              )}
-              <span className="whitespace-nowrap">échéance : {formatDate(e.echeance)}</span>
-            </p>
-          </div>
-          <Money value={e.montant} className="shrink-0" />
-        </li>
-        ))}
+        {visible.map((e) => {
+          const nature = e.type === 'facture' ? null : NATURES[e.type];
+          const deduit = toNumber(e.deduit) ?? 0;
+          return (
+            <li key={`${e.type}-${e.document_id}`} className="flex items-start justify-between gap-3 py-2.5 text-sm">
+              <div className="min-w-0">
+                <p className="flex flex-wrap items-center gap-2 font-medium">
+                  <span className="min-w-0 break-words">{e.tiers_nom || '—'}</span>
+                  {nature && <Tag hue={nature.hue}>{nature.label}</Tag>}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {e.reference && (
+                    <>
+                      <DocumentCode>{e.reference}</DocumentCode> —{' '}
+                    </>
+                  )}
+                  {e.en_retard ? (
+                    <span className="inline-flex items-center gap-1 whitespace-nowrap font-medium text-danger-700">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      {quand(e)}
+                    </span>
+                  ) : (
+                    <span className="whitespace-nowrap">{quand(e)}</span>
+                  )}
+                </p>
+                {deduit > 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    Reste <Money value={e.montant_brut} />, dont <Money value={deduit} /> déjà couverts par une avance
+                  </p>
+                )}
+              </div>
+              <Money value={e.montant} className="shrink-0" />
+            </li>
+          );
+        })}
       </ul>
       {rows.length > VISIBLE_ECHEANCES && (
         <div className="flex justify-center border-t pt-3">
@@ -167,9 +211,15 @@ export default function TresoreriePage() {
 
   const totalEnc = toNumber(data?.total_encaissements);
   const totalDec = toNumber(data?.total_decaissements);
+  const retardEnc = toNumber(data?.retard_encaissements) ?? 0;
+  const retardDec = toNumber(data?.retard_decaissements) ?? 0;
   const solde = totalEnc !== null && totalDec !== null ? totalEnc - totalDec : null;
   const unavailable = !loading && !!error;
   const nbFactures = data?.encaissements?.length ?? 0;
+  const nbDecaissements = data?.decaissements?.length ?? 0;
+  /** « dont 1 200 000 FCFA en retard » sous un total (lot 21-A). */
+  const dontRetard = (montant: number, sinon: string) =>
+    montant > 0 ? `dont ${formatCurrency(montant)} en retard` : sinon;
 
   const points = useMemo<ChartPoint[]>(() => {
     let cumul = 0;
@@ -193,14 +243,6 @@ export default function TresoreriePage() {
   const hasFlows = (totalEnc ?? 0) !== 0 || (totalDec ?? 0) !== 0;
   const weeksHaveData = points.some((p) => p.encaissements !== 0 || p.decaissements !== 0);
 
-  const decaissementsPrevus = useMemo(
-    () =>
-      [
-        ...(data?.decaissements ?? []).map((e) => ({ ...e, kind: 'commande' as const })),
-        ...(data?.depenses ?? []).map((e) => ({ ...e, kind: 'depense' as const })),
-      ].sort((a, b) => new Date(a.echeance).getTime() - new Date(b.echeance).getTime()),
-    [data]
-  );
 
   let chartBody: ReactNode;
   if (loading) {
@@ -214,7 +256,7 @@ export default function TresoreriePage() {
       <EmptyState
         icon={CalendarClock}
         title="Aucune échéance sur la période"
-        description={`Aucune facture à encaisser ni commande ou dépense prévue dans les ${jours} prochains jours`}
+        description={`Aucune facture à encaisser ni facture fournisseur, commande ou paie à payer d’ici ${jours} jours`}
       />
     );
   } else if (!weeksHaveData) {
@@ -312,7 +354,7 @@ export default function TresoreriePage() {
   return (
     <PageShell
       title="Trésorerie prévisionnelle"
-      description={`Encaissements et décaissements attendus sur les ${jours} prochains jours`}
+      description={`Ce qui doit entrer et sortir d’ici ${jours} jours, retards compris`}
       toolbar={
         <ChoiceGroup<Horizon>
           label="Période"
@@ -333,23 +375,27 @@ export default function TresoreriePage() {
           tone={solde !== null && solde < 0 ? 'danger' : 'default'}
           loading={loading}
           unavailable={unavailable}
-          hint={solde !== null && solde < 0 ? 'Trésorerie négative prévue' : 'Encaissements − décaissements'}
+          hint={
+            solde !== null && solde < 0
+              ? 'Plus à payer qu’à encaisser, sans compter l’argent déjà en caisse'
+              : 'À encaisser − à payer, sans compter l’argent déjà en caisse'
+          }
         />
         <StatTile
-          label="Encaissements prévus"
+          label="À encaisser"
           format="money"
           value={totalEnc ?? undefined}
           loading={loading}
           unavailable={unavailable}
-          hint={`${nbFactures} ${plural(nbFactures, 'facture', 'factures')} à encaisser`}
+          hint={dontRetard(retardEnc, `${nbFactures} ${plural(nbFactures, 'facture', 'factures')} client`)}
         />
         <StatTile
-          label="Décaissements prévus"
+          label="À payer"
           format="money"
           value={totalDec ?? undefined}
           loading={loading}
           unavailable={unavailable}
-          hint="Commandes fournisseur et dépenses"
+          hint={dontRetard(retardDec, `${nbDecaissements} ${plural(nbDecaissements, 'pièce', 'pièces')} fournisseur ou paie`)}
         />
       </StatGrid>
 
@@ -367,27 +413,27 @@ export default function TresoreriePage() {
         <div className="grid gap-4 sm:gap-6 lg:grid-cols-[3fr_2fr] lg:items-start">
           <Card className="min-w-0">
             <CardHeader>
-              <CardTitle>Encaissements attendus</CardTitle>
-              <CardDescription>Factures clients non soldées, par date d’échéance</CardDescription>
+              <CardTitle>À encaisser</CardTitle>
+              <CardDescription>Factures clients non soldées, les retards d’abord, avances déjà reçues déduites</CardDescription>
             </CardHeader>
             <CardContent>
               <EcheanceList
                 rows={data?.encaissements ?? []}
                 emptyTitle="Aucune facture à encaisser sur la période"
-                emptyDescription="Les factures non soldées dont l’échéance tombe dans la période apparaîtront ici"
+                emptyDescription="Les factures non soldées, en retard ou à échéance dans la période, apparaîtront ici"
               />
             </CardContent>
           </Card>
           <Card className="min-w-0">
             <CardHeader>
-              <CardTitle>Décaissements prévus</CardTitle>
-              <CardDescription>Commandes fournisseur à livrer et dépenses programmées</CardDescription>
+              <CardTitle>À payer</CardTitle>
+              <CardDescription>Factures et commandes fournisseur, paies validées ; une commande compte par sa facture dès qu’elle existe</CardDescription>
             </CardHeader>
             <CardContent>
               <EcheanceList
-                rows={decaissementsPrevus}
-                emptyTitle="Aucun décaissement prévu sur la période"
-                emptyDescription="Les commandes fournisseur et les dépenses datées dans la période apparaîtront ici"
+                rows={data?.decaissements ?? []}
+                emptyTitle="Rien à payer sur la période"
+                emptyDescription="Les factures fournisseur dues, les commandes envoyées sans facture et les paies validées apparaîtront ici"
               />
             </CardContent>
           </Card>

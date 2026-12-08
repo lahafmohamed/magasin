@@ -1,5 +1,5 @@
 import pool from '../db/connection';
-import { logAudit } from '../middleware/audit';
+import { AuditService } from './AuditService';
 import { logger } from '../utils/logger';
 import { businessError } from '../utils/errors';
 import { costedStockIn } from './StockCostingService';
@@ -339,13 +339,13 @@ export class DemandeService {
             // COMMIT et non bloquant, comme les autres notifications.
             NotificationService.safely(() => NotificationService.demandeChanged('create'));
 
-            await logAudit({
-                utilisateur_id: created_by_user_id,
+            await AuditService.noter({
+                userId: created_by_user_id,
                 action: 'create',
-                table_name: 'demandes_reapprovisionnement',
-                record_id: demandeId,
+                table: 'demandes_reapprovisionnement',
+                recordId: demandeId,
                 req,
-                new_values: { numero, magasin_id, depot_id, lignes_count: lignes.length },
+                apres: { numero, magasin_id, depot_id, lignes_count: lignes.length },
             });
 
             logger.info({ demandeId, numero }, 'Demande de réapprovisionnement créée');
@@ -415,12 +415,12 @@ export class DemandeService {
             // COMMIT et non bloquant, comme les autres notifications.
             NotificationService.safely(() => NotificationService.demandeChanged('update'));
 
-            await logAudit({
-                utilisateur_id: userId,
+            await AuditService.noter({
+                userId: userId,
                 action: 'update',
-                table_name: 'demandes_reapprovisionnement',
-                record_id: demandeId,
-                new_values: updates,
+                table: 'demandes_reapprovisionnement',
+                recordId: demandeId,
+                apres: updates,
             });
         } catch (error) {
             await client.query('ROLLBACK');
@@ -458,11 +458,11 @@ export class DemandeService {
             // COMMIT et non bloquant, comme les autres notifications.
             NotificationService.safely(() => NotificationService.demandeChanged('send'));
 
-            await logAudit({
-                utilisateur_id: userId,
+            await AuditService.noter({
+                userId: userId,
                 action: 'send',
-                table_name: 'demandes_reapprovisionnement',
-                record_id: demandeId,
+                table: 'demandes_reapprovisionnement',
+                recordId: demandeId,
                 req,
             });
 
@@ -581,13 +581,13 @@ export class DemandeService {
             // COMMIT et non bloquant, comme les autres notifications.
             NotificationService.safely(() => NotificationService.demandeChanged('decide'));
 
-            await logAudit({
-                utilisateur_id: input.user_id,
+            await AuditService.noter({
+                userId: input.user_id,
                 action: input.decision,
-                table_name: 'demandes_reapprovisionnement',
-                record_id: demandeId,
+                table: 'demandes_reapprovisionnement',
+                recordId: demandeId,
                 req: input.req,
-                new_values: { decision: input.decision, raison_refus: input.raison_refus },
+                apres: { decision: input.decision, raison_refus: input.raison_refus },
             });
 
             logger.info({ demandeId, decision: input.decision }, 'Décision prise sur demande');
@@ -728,12 +728,19 @@ export class DemandeService {
                 tlDemandeLigneIds.push(ligne.id);
             }
 
-            // Transfer lines with demande_ligne_id link (one statement)
+            // Transfer lines with demande_ligne_id link (one statement). Lot
+            // 13-E : une demande s'exécute encore d'un geste (expédiée et reçue
+            // en entier, fiche 14 pour la suite) — coût figé et quantité reçue
+            // écrits comme pour un transfert expédié puis réceptionné.
+            const tlCouts = tlProduits.map((pid) => {
+                const cmp = Number((depotByProduit.get(pid) as any)?.cmp ?? 0);
+                return cmp > 0 ? cmp : null;
+            });
             await client.query(
                 `INSERT INTO stock_transfer_lignes (
-                    transfer_id, produit_id, quantite_demandee, quantite_transferee, demande_ligne_id
-                ) SELECT $1, unnest($2::int[]), unnest($3::int[]), unnest($3::int[]), unnest($4::int[])`,
-                [transfertId, tlProduits, tlQuantites, tlDemandeLigneIds]
+                    transfer_id, produit_id, quantite_demandee, quantite_transferee, quantite_recue, demande_ligne_id, cout_unitaire
+                ) SELECT $1, unnest($2::int[]), unnest($3::int[]), unnest($3::int[]), unnest($3::int[]), unnest($4::int[]), unnest($5::numeric[])`,
+                [transfertId, tlProduits, tlQuantites, tlDemandeLigneIds, tlCouts]
             );
 
             // Decrement depot stock (validated above under lock — no guard needed)
@@ -810,8 +817,11 @@ export class DemandeService {
 
             // Update transfer to delivered
             await client.query(
-                `UPDATE stock_transfers SET statut = 'livre' WHERE id = $1`,
-                [transfertId]
+                `UPDATE stock_transfers
+                 SET statut = 'livre', expedie_par = $2, expedie_le = CURRENT_TIMESTAMP,
+                     recu_par = $2, recu_le = CURRENT_TIMESTAMP
+                 WHERE id = $1`,
+                [transfertId, userId ?? null]
             );
 
             // Update demande to livree (executed)
@@ -834,13 +844,13 @@ export class DemandeService {
             // COMMIT et non bloquant, comme les autres notifications.
             NotificationService.safely(() => NotificationService.demandeChanged('execute'));
 
-            await logAudit({
-                utilisateur_id: userId,
+            await AuditService.noter({
+                userId: userId,
                 action: 'execute',
-                table_name: 'demandes_reapprovisionnement',
-                record_id: demandeId,
+                table: 'demandes_reapprovisionnement',
+                recordId: demandeId,
                 req,
-                new_values: { transfert_id: transfertId, numero_transfer: numeroTransfer },
+                apres: { transfert_id: transfertId, numero_transfer: numeroTransfer },
             });
 
             logger.info({ demandeId, transfertId, numeroTransfer }, 'Demande exécutée et stock transféré');
@@ -883,11 +893,11 @@ export class DemandeService {
             // COMMIT et non bloquant, comme les autres notifications.
             NotificationService.safely(() => NotificationService.demandeChanged('close'));
 
-            await logAudit({
-                utilisateur_id: userId,
+            await AuditService.noter({
+                userId: userId,
                 action: 'close',
-                table_name: 'demandes_reapprovisionnement',
-                record_id: demandeId,
+                table: 'demandes_reapprovisionnement',
+                recordId: demandeId,
                 req,
             });
 
@@ -949,11 +959,11 @@ export class DemandeService {
             // COMMIT et non bloquant, comme les autres notifications.
             NotificationService.safely(() => NotificationService.demandeChanged('cancel'));
 
-            await logAudit({
-                utilisateur_id: userId,
+            await AuditService.noter({
+                userId: userId,
                 action: 'cancel',
-                table_name: 'demandes_reapprovisionnement',
-                record_id: demandeId,
+                table: 'demandes_reapprovisionnement',
+                recordId: demandeId,
                 req,
             });
 

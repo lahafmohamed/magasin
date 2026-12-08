@@ -1,7 +1,14 @@
+import type { Request } from 'express';
+import type { PoolClient } from 'pg';
 import pool from '../db/connection';
 import { BaseService, PaginatedResult, PaginationParams } from './BaseService';
-import { applyStockMovement, costedStockIn, StockMovementType } from './StockCostingService';
+import { AuditService, champsChanges, magasinDeLocation } from './AuditService';
+import { applyStockMovement, declarerActeur, noterReevaluations, StockMovementType } from './StockCostingService';
 import { businessError } from '../utils/errors';
+import { nextProduitReference } from './NumberingService';
+import { formatMontantFcfa } from '../utils/money';
+import { MOTIF_LIBELLES, refusSensMotif, type MotifMouvement } from '../utils/motifsStock';
+import { EMPLACEMENT_VENDABLE_SQL } from './StockMagasinService';
 
 /** What a recorded stock movement reports back (stock = at that location). */
 export interface StockMovementOutcome {
@@ -32,11 +39,12 @@ export interface ProduitRecord {
 }
 
 export interface CreateProduitInput {
-  reference: string;
+  /** Facultative : vide, une référence `P-00001` est donnée (lot 10-E). */
+  reference?: string;
   nom: string;
   code_barre?: string;
   description?: string;
-  categorie?: string;
+  categorie?: string | null;
   prix_achat: number;
   prix_vente: number;
   stock?: number;
@@ -47,12 +55,110 @@ export interface CreateProduitInput {
   cree_par?: number;
 }
 
+/** Lot 10-B : la correction du coût d'un produit, avant et après, par emplacement. */
+export interface CorrectionCout {
+  produit_id: number;
+  reference: string;
+  nom: string;
+  apercu: boolean;
+  quantite: number;
+  cout_avant: number;
+  cout_apres: number;
+  valeur_avant: number;
+  valeur_apres: number;
+  ecart: number;
+  sites: Array<{
+    location_id: number;
+    nom: string;
+    quantite: number;
+    cout_avant: number;
+    valeur_avant: number;
+    valeur_apres: number;
+  }>;
+}
+
+const centimes = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * Verrouille les lignes de stock d'un produit, dans l'ordre des emplacements.
+ * À prendre AVANT le verrou du produit : une vente ou une réception verrouille
+ * sa ligne de stock, puis le produit (triggers de synchro). L'ordre inverse
+ * interbloquerait.
+ */
+async function verrouillerStock(client: { query: (sql: string, params?: unknown[]) => Promise<unknown> }, produitId: number) {
+  await client.query(
+    'SELECT 1 FROM stock_par_location WHERE produit_id = $1 ORDER BY location_id FOR UPDATE',
+    [produitId]
+  );
+}
+
+/**
+ * Lot 10-B : indicateurs de coût, sur tous les emplacements (actifs ou non).
+ *  - `cout_modifiable` : aucun stock valorisé (quantité > 0 au CMP > 0) — le
+ *    prix d'achat de la fiche se saisit encore ; après, « Corriger le coût » ;
+ *  - `cout_a_renseigner` : du stock sans coût (CMP 0) — sa valeur est fausse.
+ */
+const COUT_INDICATEURS = (produit: string) => `
+  NOT EXISTS (SELECT 1 FROM stock_par_location cx
+               WHERE cx.produit_id = ${produit}.id AND cx.quantite > 0 AND cx.cmp > 0) AS cout_modifiable,
+  EXISTS (SELECT 1 FROM stock_par_location cx
+           WHERE cx.produit_id = ${produit}.id AND cx.quantite > 0 AND COALESCE(cx.cmp, 0) = 0) AS cout_a_renseigner`;
+
+/** `If-Match` : la date `updated_at` lue à l'ouverture de la fiche (ISO, guillemets tolérés). */
+/** « Fixer à » : le stock voulu et celui que l'écran affichait (lot 12-A). */
+export interface FixerStock {
+  fixer_a: number;
+  stock_lu: number;
+}
+
+/**
+ * Lot 12-A : refuse un ajustement ou une perte si un inventaire en cours couvre
+ * ce produit à cet emplacement — tout l'emplacement, sa catégorie, ou une
+ * ligne de sa feuille (un produit ajouté au comptage). Le comptage tient déjà
+ * compte de la casse vue en rayon : la corriger aussi ici la retirerait deux
+ * fois à la validation (D1). Ventes, réceptions, transferts et retours ne
+ * passent pas par ici et restent permis.
+ */
+async function refuserSiInventaireEnCours(
+  client: PoolClient,
+  produitId: number,
+  produitNom: string,
+  location: { id: number; nom: string }
+): Promise<void> {
+  const { rows } = await client.query(
+    `SELECT i.id, i.numero
+     FROM inventaires i
+     WHERE i.location_id = $2 AND i.statut = 'en_cours'
+       AND (i.categorie IS NULL
+            OR i.categorie = (SELECT categorie FROM produits WHERE id = $1)
+            OR EXISTS (SELECT 1 FROM inventaire_lignes l WHERE l.inventaire_id = i.id AND l.produit_id = $1))
+     ORDER BY i.id
+     LIMIT 1`,
+    [produitId, location.id]
+  );
+  if (rows[0]) {
+    throw businessError(
+      409,
+      `Inventaire ${rows[0].numero} en cours à ${location.nom} : corrigez le comptage de « ${produitNom} » dans l’inventaire, l’écart sera appliqué à sa validation.`,
+      'INVENTAIRE_EN_COURS',
+      { inventaire_id: Number(rows[0].id), inventaire_numero: rows[0].numero }
+    );
+  }
+}
+
+export function lireVersionFiche(entete: string | undefined | null): Date | null | 'illisible' {
+  if (!entete || !entete.trim()) return null;
+  const brut = entete.trim().replace(/^W\//, '').replace(/^"|"$/g, '');
+  const date = new Date(brut);
+  return Number.isNaN(date.getTime()) ? 'illisible' : date;
+}
+
 export interface UpdateProduitInput {
   reference?: string;
   nom?: string;
   code_barre?: string | null;
   description?: string;
-  categorie?: string;
+  categorie?: string | null;
   prix_achat?: number;
   prix_vente?: number;
   stock?: number;
@@ -73,6 +179,52 @@ function normalizeCodeBarre(value?: string | null): string | null {
 /** Shared with ProduitController, which maps it to 400/422. */
 export const EMPLACEMENT_INVALIDE = 'Emplacement invalide ou inactif.';
 
+type Requeteur = { query: (text: string, params?: unknown[]) => Promise<{ rows: any[] }> };
+
+/**
+ * Lot 10-E : « REF », « ref » et « REF␠ » étaient trois produits. Une
+ * référence déjà prise, à la casse et aux espaces près, est refusée (409) en
+ * nommant le produit qui la porte.
+ */
+async function assertReferenceLibre(db: Requeteur, reference: string, saufId?: number): Promise<void> {
+  const { rows } = await db.query(
+    `SELECT reference, nom FROM produits
+      WHERE lower(trim(reference)) = lower(trim($1)) AND ($2::int IS NULL OR id <> $2)
+      LIMIT 1`,
+    [reference, saufId ?? null]
+  );
+  if (rows[0]) {
+    throw businessError(
+      409,
+      `La référence « ${rows[0].reference} » est déjà celle du produit « ${rows[0].nom} ». Choisissez-en une autre ou laissez-la vide.`,
+      'REFERENCE_EXISTE'
+    );
+  }
+}
+
+/**
+ * Lot 10-E : « Riz », « riz » et « RIZ␠ » étaient trois catégories. Une
+ * catégorie saisie reprend l'écriture d'une catégorie existante équivalente
+ * (casse et espaces ignorés) ; vide = sans catégorie.
+ */
+async function categorieCanonique(db: Requeteur, categorie: string | null | undefined): Promise<string | null> {
+  const nette = (categorie ?? '').replace(/\s+/g, ' ').trim();
+  if (!nette) return null;
+  const { rows } = await db.query(
+    `SELECT categorie FROM produits
+      WHERE lower(regexp_replace(trim(categorie), '\\s+', ' ', 'g')) = lower($1)
+      GROUP BY categorie ORDER BY count(*) DESC, categorie LIMIT 1`,
+    [nette]
+  );
+  return rows[0]?.categorie ?? nette;
+}
+
+/** Champs d'une fiche produit gardés au journal, avant → après (lot 26-A2). */
+const CHAMPS_FICHE_TRACES = [
+  'reference', 'nom', 'code_barre', 'description', 'categorie',
+  'prix_vente', 'prix_achat', 'stock_min', 'fournisseur_id',
+];
+
 export class ProduitService extends BaseService<ProduitRecord> {
   protected tableName = 'produits';
   protected selectColumns = 'id, reference, nom, code_barre, description, categorie, prix_achat, prix_vente, stock, stock_min, fournisseur_id, created_at, updated_at';
@@ -90,25 +242,35 @@ export class ProduitService extends BaseService<ProduitRecord> {
     pagination: PaginationParams = { page: 1, limit: 20, sort: 'p.nom', order: 'ASC' },
     locationId?: number
   ): Promise<PaginatedResult<ProduitRecord>> {
+    let emplacementDefectueux = false;
     if (locationId !== undefined) {
       const { rows: locationRows } = await pool.query(
-        'SELECT id FROM stock_locations WHERE id = $1 AND actif = true LIMIT 1',
+        'SELECT id, location_type FROM stock_locations WHERE id = $1 AND actif = true LIMIT 1',
         [locationId]
       );
 
       if (!locationRows[0]) {
         throw new Error(EMPLACEMENT_INVALIDE);
       }
+      emplacementDefectueux = locationRows[0].location_type === 'defectueux';
     }
 
     const locationFilterJoin = locationId !== undefined
       ? ' AND spl.location_id = $1'
       : '';
 
+    // Emplacements actifs seulement (lot 15-A) : la seconde jointure sur
+    // stock_locations ne filtrait rien, le stock d'un emplacement désactivé
+    // entrait dans la liste alors que `produits.stock` l'exclut (122).
+    // Lot 05-C/2 : sans emplacement, le stock vendable — hors « Défectueux »,
+    // comme `stock_vendable()` ; filtrée sur un emplacement, la liste montre
+    // le sien, Défectueux compris.
+    const vendableSeulement = locationId === undefined ? ` AND ${EMPLACEMENT_VENDABLE_SQL}` : '';
     let baseQuery = `
       FROM produits p
-      LEFT JOIN stock_par_location spl ON p.id = spl.produit_id${locationFilterJoin}
-      LEFT JOIN stock_locations sl ON spl.location_id = sl.id AND sl.actif = true
+      LEFT JOIN (stock_par_location spl
+                 JOIN stock_locations sl ON sl.id = spl.location_id AND sl.actif${vendableSeulement})
+             ON p.id = spl.produit_id${locationFilterJoin}
       WHERE p.deleted_at IS NULL
     `;
     const params: any[] = [];
@@ -136,11 +298,17 @@ export class ProduitService extends BaseService<ProduitRecord> {
     // (a stock_par_location row exists there). The LEFT JOIN otherwise turned
     // every product never stocked at a depot into « 0 ≤ minimum »: a dépôt
     // dashboard listed the whole catalogue as low stock.
-    const havingClause = lowStock
-      ? locationId !== undefined
-        ? ' HAVING COUNT(spl.id) > 0 AND COALESCE(SUM(spl.quantite), 0) <= p.stock_min'
-        : ' HAVING COALESCE(SUM(spl.quantite), 0) <= p.stock_min'
-      : '';
+    //
+    // Lot 05-C/2 : un « Défectueux » ne liste que ce qu'il contient — ni le
+    // catalogue en « Non stocké ici », ni de stock bas (son stock ne se vend
+    // pas : un minimum n'y a pas de sens, le filtre est sans effet).
+    const havingClause = emplacementDefectueux
+      ? ' HAVING COALESCE(SUM(spl.quantite), 0) > 0'
+      : lowStock
+        ? locationId !== undefined
+          ? ' HAVING COUNT(spl.id) > 0 AND COALESCE(SUM(spl.quantite), 0) <= p.stock_min'
+          : ' HAVING COALESCE(SUM(spl.quantite), 0) <= p.stock_min'
+        : '';
 
     // `stocke_ici`: the product is carried at the filtered location (a
     // stock_par_location row exists there, even at 0) — the UI says « Non
@@ -151,7 +319,14 @@ export class ProduitService extends BaseService<ProduitRecord> {
              p.prix_achat, p.prix_vente,
              COALESCE(SUM(spl.quantite), 0)::integer as stock,
              (COUNT(spl.id) > 0) AS stocke_ici,
-             p.stock_min, p.created_at, p.updated_at
+             -- Lot 15-A : valeur au coût et coût moyen du stock listé (de
+             -- l'emplacement filtré, sinon de tous) ; l'export les reprend.
+             COALESCE(SUM(spl.valeur_stock), 0)::float AS valeur_stock,
+             ${locationId !== undefined
+               ? 'MAX(spl.cmp)::float'
+               : 'ROUND(SUM(spl.valeur_stock) FILTER (WHERE spl.quantite > 0) / NULLIF(SUM(spl.quantite) FILTER (WHERE spl.quantite > 0), 0), 2)::float'} AS cout_moyen,
+             p.stock_min, p.created_at, p.updated_at,
+             ${COUT_INDICATEURS('p')}
       ${baseQuery}
       GROUP BY p.id
       ${havingClause}
@@ -160,7 +335,7 @@ export class ProduitService extends BaseService<ProduitRecord> {
     // The low-stock filter lives in HAVING, so the count must group exactly
     // like the data query. COUNT(DISTINCT p.id) over the bare WHERE counted the
     // whole catalogue (U-10: « 40 produits sous leur stock minimum » for 3).
-    const countQuery = lowStock
+    const countQuery = havingClause
       ? `SELECT COUNT(*) as total FROM (SELECT p.id ${baseQuery} GROUP BY p.id ${havingClause}) low_stock_products`
       : `SELECT COUNT(DISTINCT p.id) as total ${baseQuery}`;
 
@@ -196,11 +371,12 @@ export class ProduitService extends BaseService<ProduitRecord> {
   /**
    * Create a new product
    */
-  async create(input: CreateProduitInput): Promise<ProduitRecord> {
+  async create(input: CreateProduitInput, req?: Request): Promise<ProduitRecord> {
     const client = await pool.connect();
 
     try {
       await client.query('BEGIN');
+      await declarerActeur(client, input.cree_par);
 
       const requestedInitialStock = input.initial_stock ?? input.stock ?? 0;
       if (requestedInitialStock < 0) {
@@ -211,45 +387,61 @@ export class ProduitService extends BaseService<ProduitRecord> {
 
       if (input.location_id !== undefined) {
         const { rows: locationRows } = await client.query(
-          'SELECT id FROM stock_locations WHERE id = $1 AND actif = true LIMIT 1',
+          'SELECT id, nom, location_type FROM stock_locations WHERE id = $1 AND actif = true LIMIT 1',
           [input.location_id]
         );
 
         if (!locationRows[0]) {
           throw new Error(EMPLACEMENT_INVALIDE);
         }
+        // Lot 05-C/2 : le Défectueux ne reçoit que des articles rendus défectueux.
+        if (locationRows[0].location_type === 'defectueux' && requestedInitialStock > 0) {
+          throw businessError(
+            422,
+            `« ${locationRows[0].nom} » ne reçoit que les articles rendus défectueux : rangez le stock initial dans une boutique ou un dépôt.`,
+            'EMPLACEMENT_DEFECTUEUX'
+          );
+        }
 
         effectiveLocationId = locationRows[0].id;
       } else if (requestedInitialStock > 0) {
-        try {
-          const { rows: principalRows } = await client.query(
-            'SELECT id FROM stock_locations WHERE est_principal = true AND actif = true LIMIT 1'
+        const { rows: principalRows } = await client.query(
+          'SELECT id FROM stock_locations WHERE est_principal = true AND actif = true ORDER BY id LIMIT 1'
+        );
+        if (!principalRows[0]) {
+          // Lot 10-A : un stock qui n'est dans aucun emplacement n'existe plus.
+          throw businessError(
+            422,
+            'Aucun emplacement principal actif : précisez où ranger le stock initial.',
+            'EMPLACEMENT_REQUIS'
           );
-          if (principalRows[0]) {
-            effectiveLocationId = principalRows[0].id;
-          }
-        } catch (error: any) {
-          if (error?.code !== '42P01' && error?.code !== '42703') {
-            throw error;
-          }
         }
+        effectiveLocationId = principalRows[0].id;
       }
 
-      const initialProductStock = effectiveLocationId ? 0 : requestedInitialStock;
+      // Lot 10-E : nom et prix suffisent — la référence vide est donnée.
+      const referenceSaisie = input.reference?.trim();
+      let reference: string;
+      if (referenceSaisie) {
+        await assertReferenceLibre(client, referenceSaisie);
+        reference = referenceSaisie;
+      } else {
+        reference = await nextProduitReference(client);
+      }
+      const categorie = await categorieCanonique(client, input.categorie);
 
       const { rows: insertRows } = await client.query(
-        `INSERT INTO produits (reference, nom, code_barre, description, categorie, prix_achat, prix_vente, stock, stock_min, fournisseur_id, cree_par)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        `INSERT INTO produits (reference, nom, code_barre, description, categorie, prix_achat, prix_vente, stock_min, fournisseur_id, cree_par)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING *`,
         [
-          input.reference,
-          input.nom,
+          reference,
+          input.nom.trim(),
           normalizeCodeBarre(input.code_barre),
           input.description || null,
-          input.categorie || null,
+          categorie,
           input.prix_achat,
           input.prix_vente,
-          initialProductStock,
           input.stock_min ?? 5,
           input.fournisseur_id ?? null,
           input.cree_par || null,
@@ -259,17 +451,41 @@ export class ProduitService extends BaseService<ProduitRecord> {
       const createdProduct = insertRows[0];
 
       if (effectiveLocationId && requestedInitialStock > 0) {
-        // Costed stock-in: initial stock valued at the product's purchase price
-        // (was: bare upsert leaving cmp=0 -> stock valued at zero until first reception).
-        await costedStockIn(client, {
+        // Stock initial valued at the purchase price, AND its movement (D9:
+        // a product created with stock had no history line).
+        await applyStockMovement(client, {
           produitId: createdProduct.id,
           locationId: effectiveLocationId,
-          quantite: requestedInitialStock,
+          delta: requestedInitialStock,
           unitCost: input.prix_achat != null && input.prix_achat > 0 ? input.prix_achat : null,
+          type: 'ajustement',
+          raison: 'Stock initial',
+          reference: createdProduct.reference,
         });
       }
 
       const { rows: finalRows } = await client.query('SELECT * FROM produits WHERE id = $1', [createdProduct.id]);
+
+      // Lot 26-A2 : la fiche créée, ses prix et son stock initial (où), dans la transaction.
+      await AuditService.trace(client, {
+        userId: input.cree_par ?? null,
+        action: 'create',
+        table: 'produits',
+        recordId: Number(createdProduct.id),
+        documentNumero: createdProduct.reference,
+        magasinId: await magasinDeLocation(client, effectiveLocationId),
+        apres: {
+          reference: createdProduct.reference,
+          nom: createdProduct.nom,
+          categorie: createdProduct.categorie,
+          prix_vente: createdProduct.prix_vente,
+          prix_achat: createdProduct.prix_achat,
+          ...(effectiveLocationId && requestedInitialStock > 0
+            ? { stock_initial: requestedInitialStock, location_id: effectiveLocationId }
+            : {}),
+        },
+        req,
+      });
 
       await client.query('COMMIT');
 
@@ -282,36 +498,314 @@ export class ProduitService extends BaseService<ProduitRecord> {
     }
   }
 
-  /**
-   * Update a product
-   */
-  async update(id: number, input: UpdateProduitInput): Promise<ProduitRecord | null> {
-    const fields: string[] = [];
-    const params: any[] = [];
-    let paramIndex = 1;
-
-    if (input.reference !== undefined) { fields.push(`reference = $${paramIndex++}`); params.push(input.reference); }
-    if (input.nom !== undefined) { fields.push(`nom = $${paramIndex++}`); params.push(input.nom); }
-    if (input.code_barre !== undefined) { fields.push(`code_barre = $${paramIndex++}`); params.push(normalizeCodeBarre(input.code_barre)); }
-    if (input.description !== undefined) { fields.push(`description = $${paramIndex++}`); params.push(input.description || null); }
-    if (input.categorie !== undefined) { fields.push(`categorie = $${paramIndex++}`); params.push(input.categorie || null); }
-    if (input.prix_achat !== undefined) { fields.push(`prix_achat = $${paramIndex++}`); params.push(input.prix_achat); }
-    if (input.prix_vente !== undefined) { fields.push(`prix_vente = $${paramIndex++}`); params.push(input.prix_vente); }
-    // stock is intentionally excluded: use adjustStock() or the reception flow
-    if (input.stock_min !== undefined) { fields.push(`stock_min = $${paramIndex++}`); params.push(input.stock_min); }
-    if (input.fournisseur_id !== undefined) { fields.push(`fournisseur_id = $${paramIndex++}`); params.push(input.fournisseur_id ?? null); }
-    if (input.modifie_par !== undefined) { fields.push(`modifie_par = $${paramIndex++}`); params.push(input.modifie_par); }
-
-    if (fields.length === 0) throw new Error('Aucun champ à mettre à jour');
-
-    fields.push('updated_at = CURRENT_TIMESTAMP');
-    params.push(id);
-
+  /** La fiche, avec ses indicateurs de coût (lot 10-B). */
+  async findById(id: number): Promise<ProduitRecord | null> {
     const { rows } = await pool.query(
-      `UPDATE produits SET ${fields.join(', ')} WHERE id = $${paramIndex} RETURNING *`,
-      params
+      `SELECT ${this.selectColumns}, ${COUT_INDICATEURS('produits')}
+         FROM produits WHERE id = $1 AND deleted_at IS NULL`,
+      [id]
     );
     return rows[0] || null;
+  }
+
+  /**
+   * Update a product.
+   *
+   * Lot 10-B :
+   *  - `siVersion` (en-tête `If-Match`) : la date `updated_at` lue à
+   *    l'ouverture de la fiche ; si la fiche a changé depuis, 409 au lieu
+   *    d'écraser (une vente ou une réception ne la change plus, migration 124) ;
+   *  - `prix_achat` égal à l'actuel est ignoré (un formulaire le renvoie) ;
+   *    différent, il n'est accepté que tant qu'aucun stock n'est valorisé, et
+   *    il donne alors son coût au stock déjà là (sinon la réception suivante
+   *    moyennerait avec 0 : 10 à 0 puis 10 à 1 000 donnaient 500, D4). Après,
+   *    le coût se change par `corrigerCout`, avec un motif.
+   */
+  async update(
+    id: number,
+    input: UpdateProduitInput,
+    options: { siVersion?: Date | null; req?: Request } = {}
+  ): Promise<ProduitRecord | null> {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await declarerActeur(client, input.modifie_par);
+      // Même ordre de verrous qu'une vente ou une réception (ligne de stock,
+      // puis produit par leurs triggers) : jamais d'interblocage avec elles.
+      await verrouillerStock(client, id);
+      const { rows: [actuel] } = await client.query(
+        // Lot 26-A2 : toute la fiche est lue sous le verrou, c'est l'« avant » du journal.
+        'SELECT * FROM produits WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
+        [id]
+      );
+      if (!actuel) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      if (options.siVersion && new Date(actuel.updated_at).getTime() !== options.siVersion.getTime()) {
+        throw businessError(
+          409,
+          'Ce produit a été modifié depuis l’ouverture de la fiche. Rouvrez-la pour voir ses valeurs actuelles, puis refaites votre modification.',
+          'PRODUIT_MODIFIE'
+        );
+      }
+
+      const fields: string[] = [];
+      const params: any[] = [];
+      let paramIndex = 1;
+
+      if (input.reference !== undefined) {
+        const reference = input.reference.trim();
+        await assertReferenceLibre(client, reference, id);
+        fields.push(`reference = $${paramIndex++}`);
+        params.push(reference);
+      }
+      if (input.nom !== undefined) { fields.push(`nom = $${paramIndex++}`); params.push(input.nom.trim()); }
+      if (input.code_barre !== undefined) { fields.push(`code_barre = $${paramIndex++}`); params.push(normalizeCodeBarre(input.code_barre)); }
+      if (input.description !== undefined) { fields.push(`description = $${paramIndex++}`); params.push(input.description || null); }
+      // Modification : l'écriture choisie est appliquée telle quelle (espaces
+      // nettoyés) — c'est ainsi qu'on corrige « riz » en « Riz », un produit ou
+      // une sélection à la fois. Seule la création reprend une catégorie existante.
+      if (input.categorie !== undefined) {
+        const nette = (input.categorie ?? '').replace(/\s+/g, ' ').trim();
+        fields.push(`categorie = $${paramIndex++}`);
+        params.push(nette || null);
+      }
+      let nouveauCout: number | null = null;
+      if (input.prix_achat !== undefined) {
+        const voulu = centimes(Number(input.prix_achat));
+        if (voulu !== centimes(Number(actuel.prix_achat ?? 0))) {
+          const { rows: [valorise] } = await client.query(
+            `SELECT round(SUM(quantite * cmp) / NULLIF(SUM(quantite), 0), 2)::float AS cmp
+               FROM stock_par_location WHERE produit_id = $1 AND quantite > 0 AND cmp > 0`,
+            [id]
+          );
+          if (valorise?.cmp) {
+            throw businessError(
+              409,
+              `Ce produit a déjà du stock valorisé (coût moyen ${formatMontantFcfa(valorise.cmp)}) : son coût se change par « Corriger le coût », avec un motif.`,
+              'COUT_VALORISE'
+            );
+          }
+          fields.push(`prix_achat = $${paramIndex++}`);
+          params.push(voulu);
+          nouveauCout = voulu;
+        }
+      }
+      if (input.prix_vente !== undefined) { fields.push(`prix_vente = $${paramIndex++}`); params.push(input.prix_vente); }
+      // stock is intentionally excluded: use adjustStock() or the reception flow
+      if (input.stock_min !== undefined) { fields.push(`stock_min = $${paramIndex++}`); params.push(input.stock_min); }
+      if (input.fournisseur_id !== undefined) { fields.push(`fournisseur_id = $${paramIndex++}`); params.push(input.fournisseur_id ?? null); }
+      if (input.modifie_par !== undefined) { fields.push(`modifie_par = $${paramIndex++}`); params.push(input.modifie_par); }
+
+      if (fields.length === 0) throw new Error('Aucun champ à mettre à jour');
+
+      params.push(id);
+      await client.query(`UPDATE produits SET ${fields.join(', ')} WHERE id = $${paramIndex}`, params);
+
+      if (nouveauCout !== null && nouveauCout > 0) {
+        // Stock sans coût (CMP 0) : il prend le prix d'achat saisi.
+        await client.query(
+          `UPDATE stock_par_location SET cmp = $2 WHERE produit_id = $1`,
+          [id, nouveauCout]
+        );
+        // Lot 15-C : la valeur gagnée par ce stock est un mouvement (quantité 0).
+        await noterReevaluations(client, id, `Coût renseigné sur la fiche : ${formatMontantFcfa(nouveauCout)}`, null);
+      }
+
+      const { rows: [produit] } = await client.query(
+        `SELECT *, ${COUT_INDICATEURS('produits')} FROM produits WHERE id = $1`,
+        [id]
+      );
+      // Lot 26-A2 (D5) : les champs changés, avant → après (le prix de vente
+      // avait « — → 3000 » : une copie de la requête, sans l'ancien prix).
+      const diff = champsChanges(actuel, produit, CHAMPS_FICHE_TRACES);
+      if (diff) {
+        await AuditService.trace(client, {
+          userId: input.modifie_par ?? null,
+          action: diff.apres.prix_vente !== undefined || diff.apres.prix_achat !== undefined ? 'changer_prix' : 'update',
+          table: 'produits',
+          recordId: id,
+          documentNumero: produit.reference,
+          avant: diff.avant,
+          apres: diff.apres,
+          req: options.req,
+        });
+      }
+      await client.query('COMMIT');
+      return produit;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Lot 10-B : corriger le coût d'un produit (faute de saisie, prix oublié).
+   * Le CMP de chaque emplacement, la valeur du stock et le prix d'achat
+   * prennent le nouveau coût, dans une transaction qui verrouille le produit
+   * puis ses lignes de stock (une réception simultanée passe avant ou après,
+   * jamais au milieu) ; la trace (avant, après, écart de valeur, motif) est
+   * écrite dans la même transaction. `apercu` rend le résultat sans rien
+   * écrire. Pas d'écriture comptable de l'écart (fiches 15 et 22).
+   */
+  async corrigerCout(
+    id: number,
+    input: { cout: number; motif?: string; apercu?: boolean },
+    userId: number | null | undefined,
+    req?: Request
+  ): Promise<CorrectionCout | null> {
+    const cout = centimes(input.cout);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await declarerActeur(client, userId);
+      // Lignes de stock d'abord, produit ensuite : l'ordre d'une réception.
+      const { rows: [existe] } = await client.query(
+        'SELECT id FROM produits WHERE id = $1 AND deleted_at IS NULL',
+        [id]
+      );
+      if (!existe) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      await verrouillerStock(client, id);
+      const { rows: [p] } = await client.query(
+        'SELECT id, reference, nom, prix_achat FROM produits WHERE id = $1 FOR UPDATE',
+        [id]
+      );
+      const { rows: lignes } = await client.query(
+        `SELECT spl.location_id, sl.nom, spl.quantite,
+                COALESCE(spl.cmp, 0)::float AS cmp, COALESCE(spl.valeur_stock, 0)::float AS valeur_stock
+           FROM stock_par_location spl
+           JOIN stock_locations sl ON sl.id = spl.location_id
+          WHERE spl.produit_id = $1
+          ORDER BY spl.location_id`,
+        [id]
+      );
+      const sites = lignes.map((l: any) => ({
+        location_id: Number(l.location_id),
+        nom: l.nom as string,
+        quantite: Number(l.quantite),
+        cout_avant: Number(l.cmp),
+        valeur_avant: centimes(Number(l.valeur_stock)),
+        valeur_apres: centimes(Number(l.quantite) * cout),
+      }));
+      const quantite = sites.reduce((t, l) => t + l.quantite, 0);
+      const valeurAvant = centimes(sites.reduce((t, l) => t + l.valeur_avant, 0));
+      const valeurApres = centimes(sites.reduce((t, l) => t + l.valeur_apres, 0));
+      const resultat: CorrectionCout = {
+        produit_id: Number(p.id),
+        reference: p.reference,
+        nom: p.nom,
+        apercu: Boolean(input.apercu),
+        quantite,
+        cout_avant: quantite > 0 ? centimes(valeurAvant / quantite) : centimes(Number(p.prix_achat ?? 0)),
+        cout_apres: cout,
+        valeur_avant: valeurAvant,
+        valeur_apres: valeurApres,
+        ecart: centimes(valeurApres - valeurAvant),
+        sites,
+      };
+      if (input.apercu) {
+        await client.query('ROLLBACK');
+        return resultat;
+      }
+
+      await client.query('UPDATE stock_par_location SET cmp = $2 WHERE produit_id = $1', [id, cout]);
+      // Lot 15-C : l'écart de valeur de chaque site est un mouvement « reevaluation ».
+      await noterReevaluations(
+        client,
+        id,
+        `Coût corrigé à ${formatMontantFcfa(cout)}${input.motif ? ` : ${input.motif}` : ''}`,
+        p.reference
+      );
+      await client.query('UPDATE produits SET prix_achat = $2, modifie_par = $3 WHERE id = $1', [id, cout, userId ?? null]);
+      await AuditService.trace(client, {
+        userId,
+        action: 'corriger_cout',
+        table: 'produits',
+        recordId: Number(p.id),
+        documentNumero: p.reference,
+        montant: resultat.ecart,
+        motif: input.motif,
+        avant: {
+          prix_achat: Number(p.prix_achat ?? 0),
+          valeur_stock: valeurAvant,
+          sites: sites.map((l) => ({ location_id: l.location_id, quantite: l.quantite, cmp: l.cout_avant })),
+        },
+        apres: {
+          prix_achat: cout,
+          valeur_stock: valeurApres,
+          sites: sites.map((l) => ({ location_id: l.location_id, quantite: l.quantite, cmp: cout })),
+        },
+        req,
+      });
+      await client.query('COMMIT');
+      return resultat;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Lot 10-B (D6) : supprimer un produit qui a encore du stock faisait
+   * disparaître sa valeur sans mouvement. Refusé tant qu'un emplacement (actif
+   * ou non) en porte : on le sort d'abord (inventaire, perte).
+   */
+  async supprimer(id: number, userId?: number | null, req?: Request): Promise<boolean> {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await verrouillerStock(client, id);
+      const { rows: [p] } = await client.query(
+        'SELECT * FROM produits WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
+        [id]
+      );
+      if (!p) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+      const { rows: stock } = await client.query(
+        `SELECT sl.nom, spl.quantite
+           FROM stock_par_location spl JOIN stock_locations sl ON sl.id = spl.location_id
+          WHERE spl.produit_id = $1 AND spl.quantite > 0
+          ORDER BY spl.quantite DESC, sl.nom`,
+        [id]
+      );
+      if (stock.length > 0) {
+        const total = stock.reduce((t: number, l: any) => t + Number(l.quantite), 0);
+        const detail = stock.map((l: any) => `${l.quantite} à ${l.nom}`).join(', ');
+        throw businessError(
+          409,
+          `« ${p.nom} » a encore ${total} pièce${total > 1 ? 's' : ''} en stock (${detail}) : sortez-les par un inventaire ou une perte avant de le supprimer.`,
+          'PRODUIT_EN_STOCK'
+        );
+      }
+      await client.query('UPDATE produits SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1', [id]);
+      // Lot 26-A2 (D5) : ce qu'était le produit, pas une ligne vide.
+      await AuditService.trace(client, {
+        userId: userId ?? null,
+        action: 'delete',
+        table: 'produits',
+        recordId: id,
+        documentNumero: p.reference,
+        avant: Object.fromEntries(CHAMPS_FICHE_TRACES.map((c) => [c, p[c] ?? null])),
+        req,
+      });
+      await client.query('COMMIT');
+      return true;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   /**
@@ -322,34 +816,55 @@ export class ProduitService extends BaseService<ProduitRecord> {
    */
   async adjustStock(
     id: number,
-    quantite: number,
+    quantite: number | FixerStock,
     locationId?: number,
-    raison?: string
+    raison?: string,
+    acteurId?: number | null,
+    motifCode?: string | null,
+    req?: Request
   ): Promise<StockMovementOutcome | null> {
     return this.addStockMovement(
       id,
       'ajustement',
       quantite,
       locationId,
-      raison?.trim() || 'Ajustement manuel du stock'
+      raison?.trim() || 'Ajustement manuel du stock',
+      undefined,
+      acteurId,
+      motifCode,
+      req
     );
   }
 
   /**
-   * Get stock valuation summary - Uses stock_par_location
+   * Valorisation du stock (page « Valorisation du stock »).
+   *
+   * Lot 15-A : la valeur au coût vient de `valeur_stock_au_cout()`, la même
+   * fonction que les Rapports et l'accueil. Les emplacements désactivés ne
+   * comptent plus : la jointure `LEFT JOIN stock_locations … AND sl.actif`
+   * ne filtrait rien, leur stock entrait dans la valeur.
+   *
+   * Lot 05-C/2 : unités, valeur et marge portent sur le stock vendable ; les
+   * articles rangés dans les « Défectueux » sont donnés à part
+   * (`unites_defectueux`, `valeur_defectueux` = `valeur_stock_defectueux()`).
    */
   async getStockValuation(): Promise<any> {
     const { rows } = await pool.query(
       `SELECT
         COUNT(DISTINCT p.id) as total_produits,
         COALESCE(SUM(spl.quantite), 0) as total_unites,
-        -- Cost basis = maintained per-location valeur_stock (= quantite × cmp), trigger 076.
-        COALESCE(SUM(spl.valeur_stock), 0) as valeur_achat,
+        valeur_stock_au_cout() as valeur_achat,
         COALESCE(SUM(spl.quantite * p.prix_vente), 0) as valeur_vente,
-        COALESCE(SUM(spl.quantite * p.prix_vente), 0) - COALESCE(SUM(spl.valeur_stock), 0) as marge_potentielle
+        COALESCE(SUM(spl.quantite * p.prix_vente), 0) - valeur_stock_au_cout() as marge_potentielle,
+        (SELECT COALESCE(SUM(d.quantite), 0)
+           FROM stock_par_location d
+           JOIN stock_locations dl ON dl.id = d.location_id AND dl.actif AND dl.location_type = 'defectueux'
+           JOIN produits dp ON dp.id = d.produit_id AND dp.deleted_at IS NULL) as unites_defectueux,
+        valeur_stock_defectueux() as valeur_defectueux
        FROM produits p
-       LEFT JOIN stock_par_location spl ON p.id = spl.produit_id
-       LEFT JOIN stock_locations sl ON spl.location_id = sl.id AND sl.actif = true
+       LEFT JOIN (stock_par_location spl
+                  JOIN stock_locations sl ON sl.id = spl.location_id AND sl.actif AND ${EMPLACEMENT_VENDABLE_SQL})
+              ON spl.produit_id = p.id
        WHERE p.deleted_at IS NULL`
     );
     return rows[0];
@@ -364,12 +879,14 @@ export class ProduitService extends BaseService<ProduitRecord> {
         COALESCE(p.categorie, 'Sans catégorie') as categorie,
         COUNT(DISTINCT p.id) as nombre_produits,
         COALESCE(SUM(spl.quantite), 0) as total_unites,
-        -- Cost basis = maintained per-location valeur_stock (= quantite × cmp), trigger 076.
+        -- Même base que valeur_stock_au_cout() : la somme des catégories = le
+        -- total (stock vendable, hors « Défectueux » depuis le lot 05-C/2).
         COALESCE(SUM(spl.valeur_stock), 0) as valeur_achat,
         COALESCE(SUM(spl.quantite * p.prix_vente), 0) as valeur_vente
        FROM produits p
-       LEFT JOIN stock_par_location spl ON p.id = spl.produit_id
-       LEFT JOIN stock_locations sl ON spl.location_id = sl.id AND sl.actif = true
+       LEFT JOIN (stock_par_location spl
+                  JOIN stock_locations sl ON sl.id = spl.location_id AND sl.actif AND ${EMPLACEMENT_VENDABLE_SQL})
+              ON spl.produit_id = p.id
        WHERE p.deleted_at IS NULL
        GROUP BY p.categorie
        ORDER BY valeur_vente DESC`
@@ -380,12 +897,40 @@ export class ProduitService extends BaseService<ProduitRecord> {
   /**
    * Get stock movement history for a product
    */
-  async getStockHistory(produitId: number, limit: number = 50): Promise<any[]> {
+  /**
+   * Lot 07-C : où est le stock d'un produit — emplacements actifs qui en ont,
+   * le plus fourni d'abord. Des quantités seulement (aucun prix : le dépôt y a
+   * droit). Sert « Rupture ici, 12 à Vridi » à la vente : le stock vendable,
+   * jamais un « Défectueux » (lot 05-C/2).
+   */
+  async getStockParEmplacement(produitId: number): Promise<
+    Array<{ location_id: number; code: string; nom: string; location_type: string; quantite: number }>
+  > {
     const { rows } = await pool.query(
-      `SELECT * FROM mouvements_stock
-       WHERE produit_id = $1
-       ORDER BY date_mouvement DESC
-       LIMIT $2`,
+      `SELECT sl.id AS location_id, sl.code, sl.nom, sl.location_type, spl.quantite
+       FROM stock_par_location spl
+       JOIN stock_locations sl ON sl.id = spl.location_id AND sl.actif AND ${EMPLACEMENT_VENDABLE_SQL}
+       WHERE spl.produit_id = $1 AND spl.quantite > 0
+       ORDER BY spl.quantite DESC, sl.nom`,
+      [produitId]
+    );
+    return rows.map((r) => ({ ...r, quantite: Number(r.quantite) }));
+  }
+
+  async getStockHistory(produitId: number, limit: number = 50): Promise<any[]> {
+    // Lot 15-C : valeur, coût et auteur du mouvement (nom lu ici : pas de clé
+    // étrangère, un compte supprimé garde ses mouvements).
+    const { rows } = await pool.query(
+      `SELECT m.*,
+              m.valeur::float AS valeur, m.cout_unitaire::float AS cout_unitaire, m.cmp_apres::float AS cmp_apres,
+              sl.nom AS location_nom,
+              COALESCE(NULLIF(TRIM(u.nom_complet), ''), u.username) AS utilisateur_nom
+         FROM mouvements_stock m
+         LEFT JOIN stock_locations sl ON sl.id = m.location_id
+         LEFT JOIN utilisateurs u ON u.id = m.utilisateur_id
+        WHERE m.produit_id = $1
+        ORDER BY m.date_mouvement DESC, m.id DESC
+        LIMIT $2`,
       [produitId, limit]
     );
     return rows;
@@ -410,17 +955,21 @@ export class ProduitService extends BaseService<ProduitRecord> {
   async addStockMovement(
     produitId: number,
     type_mouvement: StockMovementType,
-    quantite: number,
+    quantite: number | FixerStock,
     locationId?: number,
     raison?: string,
-    reference_liee?: string
+    reference_liee?: string,
+    acteurId?: number | null,
+    motifCode?: string | null,
+    req?: Request
   ): Promise<StockMovementOutcome | null> {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      await declarerActeur(client, acteurId);
 
       const { rows: produitRows } = await client.query(
-        'SELECT id, nom FROM produits WHERE id = $1 AND deleted_at IS NULL',
+        'SELECT id, nom, reference FROM produits WHERE id = $1 AND deleted_at IS NULL',
         [produitId]
       );
       if (!produitRows[0]) {
@@ -450,14 +999,82 @@ export class ProduitService extends BaseService<ProduitRecord> {
         location = rows[0];
       }
 
+      // Lot 12-A : pendant un inventaire, une casse ou un écart se corrige
+      // dans le comptage — sinon la validation le retire une seconde fois.
+      if (type_mouvement === 'ajustement' || type_mouvement === 'perte') {
+        await refuserSiInventaireEnCours(client, produitId, produitRows[0].nom, location!);
+      }
+
+      // « Fixer à » : l'écart se calcule ici, sur le stock verrouillé, et non
+      // dans le navigateur avec un stock lu à l'ouverture de la fenêtre (D6).
+      let delta: number;
+      if (typeof quantite === 'number') {
+        delta = quantite;
+      } else {
+        const { rows: splRows } = await client.query(
+          `SELECT quantite FROM stock_par_location WHERE produit_id = $1 AND location_id = $2 FOR UPDATE`,
+          [produitId, location!.id]
+        );
+        const actuel = splRows[0] ? Number(splRows[0].quantite) : 0;
+        if (actuel !== quantite.stock_lu) {
+          throw businessError(
+            409,
+            `Le stock de « ${produitRows[0].nom} » à ${location!.nom} est passé de ${quantite.stock_lu} à ${actuel} depuis l’ouverture de la fenêtre : vérifiez ce nouveau stock, puis recommencez.`,
+            'STOCK_MODIFIE',
+            { stock_actuel: actuel }
+          );
+        }
+        delta = quantite.fixer_a - actuel;
+        if (delta === 0) {
+          throw businessError(
+            422,
+            `Le stock de « ${produitRows[0].nom} » à ${location!.nom} est déjà de ${actuel} : rien à changer.`,
+            'STOCK_INCHANGE'
+          );
+        }
+      }
+
+      // Lot 12-D : « Fixer à » ne connaît son sens qu'ici.
+      const refusSens = refusSensMotif(motifCode, delta);
+      if (refusSens) throw businessError(422, refusSens, 'MOTIF_INCOMPATIBLE');
+
       const movement = await applyStockMovement(client, {
         produitId,
         locationId: location!.id,
-        delta: quantite,
+        delta,
         unitCost: null,
         type: type_mouvement,
         raison: raison?.trim() || null,
         reference: reference_liee?.trim() || null,
+        motifCode: motifCode ?? null,
+      });
+
+      // Lot 26-A2 (D5) : stock avant → après à cet emplacement, motif et
+      // valeur du mouvement (posée par le trigger de 15-C), dans la transaction.
+      const { rows: [mvt] } = await client.query(
+        'SELECT valeur::float AS valeur FROM mouvements_stock WHERE id = $1',
+        [movement.mouvementId]
+      );
+      const libelleMotif = motifCode ? MOTIF_LIBELLES[motifCode as MotifMouvement] ?? motifCode : null;
+      const precision = raison?.trim() || null;
+      await AuditService.trace(client, {
+        userId: acteurId ?? null,
+        action: type_mouvement === 'perte' ? 'perte' : 'ajuster_stock',
+        table: 'produits',
+        recordId: produitId,
+        documentNumero: produitRows[0].reference,
+        montant: mvt?.valeur ?? null,
+        motif: [libelleMotif, precision].filter(Boolean).join(' : ') || null,
+        magasinId: await magasinDeLocation(client, location!.id),
+        avant: { stock: movement.stockAvant, location_id: location!.id, emplacement: location!.nom },
+        apres: {
+          stock: movement.stockApres,
+          quantite: movement.stockApres - movement.stockAvant,
+          motif_code: motifCode ?? null,
+          ...(typeof quantite === 'number' ? {} : { fixer_a: quantite.fixer_a }),
+          mouvement_id: movement.mouvementId,
+        },
+        req,
       });
 
       await client.query('COMMIT');
@@ -496,16 +1113,11 @@ export class ProduitService extends BaseService<ProduitRecord> {
     const searchTerm = query.trim();
     const location = locationId ?? null;
 
-    // With a location, `stock` is the stock AT that location (a legacy product
-    // without any stock_par_location row keeps its produits.stock, the same
-    // fallback the sales paths apply); `stock_total` is always every location.
+    // With a location, `stock` is the stock AT that location (no row = 0,
+    // lot 10-A); `stock_total` is always every active location.
     const stockSelect = `
           CASE WHEN $LOC::int IS NULL THEN p.stock
-               ELSE COALESCE(
-                 spl.quantite,
-                 CASE WHEN EXISTS (SELECT 1 FROM stock_par_location s2 WHERE s2.produit_id = p.id)
-                      THEN 0 ELSE p.stock END
-               )
+               ELSE COALESCE(spl.quantite, 0)
           END AS stock,
           p.stock AS stock_total`;
     const stockJoin = 'LEFT JOIN stock_par_location spl ON spl.produit_id = p.id AND spl.location_id = $LOC::int';
@@ -653,8 +1265,14 @@ export class ProduitService extends BaseService<ProduitRecord> {
       `SELECT COUNT(*) as count FROM (
         SELECT p.id
         FROM produits p
-        LEFT JOIN stock_par_location spl ON p.id = spl.produit_id
-        LEFT JOIN stock_locations sl ON spl.location_id = sl.id AND sl.actif = true
+        -- Même jointure que la liste (lot 15-A) : le stock d'un emplacement
+        -- désactivé ne compte pas. L'ancien LEFT JOIN … AND sl.actif gardait
+        -- la ligne de stock et l'additionnait quand même : la tuile « sous le
+        -- minimum » et la liste filtrée divergeaient. Lot 05-C/2 : le stock
+        -- vendable (un « Défectueux » ne remplit pas le rayon).
+        LEFT JOIN (stock_par_location spl
+                   JOIN stock_locations sl ON sl.id = spl.location_id AND sl.actif AND ${EMPLACEMENT_VENDABLE_SQL})
+               ON p.id = spl.produit_id
         WHERE p.deleted_at IS NULL
         GROUP BY p.id, p.stock_min
         HAVING COALESCE(SUM(spl.quantite), 0) <= p.stock_min
@@ -675,8 +1293,11 @@ export class ProduitService extends BaseService<ProduitRecord> {
               COALESCE(SUM(spl.quantite), 0)::int AS stock,
               GREATEST(p.stock_min * 2 - COALESCE(SUM(spl.quantite), 0), 1)::int AS quantite_suggeree
        FROM produits p
-       LEFT JOIN stock_par_location spl ON p.id = spl.produit_id
-       LEFT JOIN stock_locations sl ON spl.location_id = sl.id AND sl.actif = true
+       -- Le stock d'un emplacement désactivé ne compte pas (même jointure que
+       -- la liste), ni celui d'un « Défectueux » (lot 05-C/2).
+       LEFT JOIN (stock_par_location spl
+                  JOIN stock_locations sl ON sl.id = spl.location_id AND sl.actif AND ${EMPLACEMENT_VENDABLE_SQL})
+              ON p.id = spl.produit_id
        LEFT JOIN tiers t ON p.fournisseur_id = t.id
        WHERE p.deleted_at IS NULL
        GROUP BY p.id, p.reference, p.nom, p.prix_achat, p.stock_min, p.fournisseur_id, t.raison_sociale

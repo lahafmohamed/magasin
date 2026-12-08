@@ -29,7 +29,8 @@ const order = {
   numero_commande: 'CMD-2026-00006',
   fournisseur_nom: 'HP Côte d’Ivoire SA',
   date_commande: '2026-10-19',
-  statut: 'validee',
+  statut: 'envoyee',
+  derniere_reception_id: 41,
   lignes: [
     {
       id: 11,
@@ -41,6 +42,8 @@ const order = {
       prix_unitaire: '85000',
       quantite_deja_recue: 4,
       quantite_restante: 6,
+      stock_emplacement: 10,
+      cmp_emplacement: '80000',
     },
     {
       id: 12,
@@ -104,18 +107,22 @@ describe('Réception d’une commande fournisseur (U-20)', () => {
   });
 
   it('sends only the open lines and keeps the order open for a partial delivery', async () => {
-    vi.mocked(receptionService.create).mockResolvedValue({ id: 99 });
+    vi.mocked(receptionService.create).mockResolvedValue({ id: 99, numero_reception: 'REC-2026-00099' });
     renderForm();
     await waitFor(() => expect(qtyInput().value).toBe('6'));
     fireEvent.change(qtyInput(), { target: { value: '2' } });
     expect(screen.getAllByText('Partiel').length).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole('button', { name: 'Valider la réception' }));
     await waitFor(() => expect(receptionService.create).toHaveBeenCalled());
+    // Dépôt : aucun coût envoyé (E2) ; lot 17-A : la clé de la saisie et la
+    // dernière réception connue partent avec la réception.
     expect(receptionService.create).toHaveBeenCalledWith({
       commande_id: 6,
       location_id: 1,
-      lignes: [{ produit_id: 21, quantite_commandee: 10, quantite_recue: 2, cout_unitaire: 85000 }],
+      lignes: [{ produit_id: 21, quantite_commandee: 10, quantite_recue: 2 }],
       notes: undefined,
+      cle_saisie: expect.stringMatching(/^rec-/),
+      derniere_reception_id: 41,
     });
     expect(confirmMock).toHaveBeenCalledWith(
       expect.objectContaining({ description: expect.stringContaining('La commande restera ouverte pour le reliquat.') })
@@ -146,6 +153,50 @@ describe('Réception d’une commande fournisseur (U-20)', () => {
     await waitFor(() => expect(receptionService.getOrderDetails).toHaveBeenCalledTimes(2));
   });
 
+  it('re-reads the order when another reception arrived meanwhile, and resends the same key (17-A)', async () => {
+    vi.mocked(receptionService.create)
+      .mockRejectedValueOnce({
+        isAxiosError: true,
+        response: {
+          status: 409,
+          data: {
+            success: false,
+            code: 'RECEPTION_MODIFIEE',
+            error: 'Une réception de la commande CMD-2026-00006 a été enregistrée entre-temps : relisez le déjà reçu avant de valider.',
+          },
+        },
+      })
+      .mockResolvedValueOnce({ id: 100, numero_reception: 'REC-2026-00100' });
+    renderForm();
+    await waitFor(() => expect(qtyInput().value).toBe('6'));
+    fireEvent.change(qtyInput(), { target: { value: '3' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Valider la réception' }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('entre-temps')));
+    await waitFor(() => expect(receptionService.getOrderDetails).toHaveBeenCalledTimes(2));
+    // La saisie est gardée, et la même clé repart : rien n'a été écrit avec elle.
+    expect(qtyInput().value).toBe('3');
+    fireEvent.click(screen.getByRole('button', { name: 'Valider la réception' }));
+    await waitFor(() => expect(receptionService.create).toHaveBeenCalledTimes(2));
+    const [first, second] = vi.mocked(receptionService.create).mock.calls.map((c) => c[0]);
+    expect(second.cle_saisie).toBe(first.cle_saisie);
+  });
+
+  it('says so when the same entry was already recorded, without a second stock entry (17-A)', async () => {
+    vi.mocked(receptionService.create).mockResolvedValue({
+      id: 99,
+      numero_reception: 'REC-2026-00099',
+      deja_enregistree: true,
+    });
+    renderForm();
+    await waitFor(() => expect(qtyInput().value).toBe('6'));
+    fireEvent.click(screen.getByRole('button', { name: 'Valider la réception' }));
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        'Réception REC-2026-00099 déjà enregistrée : rien n’entre une seconde fois.'
+      )
+    );
+  });
+
   it('shows an error with a retry when the pending orders cannot be loaded', async () => {
     vi.mocked(receptionService.getPending).mockRejectedValue(new Error('réseau'));
     render(
@@ -165,7 +216,7 @@ describe('Réceptions : le dépôt voit des quantités, pas des montants (E2)', 
       numero_commande: 'CMD-2026-00006',
       fournisseur_nom: 'HP Côte d’Ivoire SA',
       date_commande: '2026-10-19',
-      statut: 'validee',
+      statut: 'envoyee',
       sous_total: '1034090.00',
       receptions_count: 0,
     },
@@ -179,7 +230,7 @@ describe('Réceptions : le dépôt voit des quantités, pas des montants (E2)', 
     confirmMock.mockResolvedValue(true);
     vi.mocked(receptionService.getPending).mockResolvedValue(pending);
     vi.mocked(receptionService.getOrderDetails).mockResolvedValue(order);
-    vi.mocked(receptionService.create).mockResolvedValue({ id: 99 });
+    vi.mocked(receptionService.create).mockResolvedValue({ id: 99, numero_reception: 'REC-2026-00099' });
     vi.mocked(stockLocationService.getAll).mockResolvedValue([
       { id: 1, code: 'DEP-VRD', nom: 'Dépôt Vridi', est_principal: true, actif: true },
     ]);
@@ -249,6 +300,33 @@ describe('Réceptions : le dépôt voit des quantités, pas des montants (E2)', 
     const { description } = confirmMock.mock.calls[0][0] as { description: string };
     expect(description.replace(/[\u00A0\u202F]/g, ' ')).toContain('6 unités pour 510 000 FCFA entreront dans le stock de Dépôt Vridi.');
     expect(description).toContain('Le prix de revient moyen des produits sera recalculé.');
+  });
+
+  it('lets a manager receive a free item at cost 0 and previews the average cost (17-B)', async () => {
+    auth.user.role = 'manager';
+    renderForm();
+    await waitFor(() => expect(qtyInput().value).toBe('6'));
+    const cout = document.getElementById('reception-cout-11') as HTMLInputElement;
+    expect(cout.value).toBe('85000');
+    // Coût moyen à Dépôt Vridi : 10 à 80 000 + 6 à 85 000 → 81 875.
+    expect(bodyText()).toMatch(/Coût moyen 80 000 FCFA → 81 875 FCFA/);
+    fireEvent.change(cout, { target: { value: '0' } });
+    // 10 à 80 000 + 6 offerts → 50 000.
+    await waitFor(() => expect(bodyText()).toMatch(/Coût moyen 80 000 FCFA → 50 000 FCFA/));
+    fireEvent.click(screen.getByRole('button', { name: 'Valider la réception' }));
+    await waitFor(() => expect(receptionService.create).toHaveBeenCalled());
+    const payload = vi.mocked(receptionService.create).mock.calls[0][0];
+    expect(payload.lignes).toEqual([{ produit_id: 21, quantite_commandee: 10, quantite_recue: 6, cout_unitaire: 0 }]);
+    const { description } = confirmMock.mock.calls[0][0] as { description: string };
+    expect(description.replace(/[\u00A0\u202F]/g, ' ')).toContain('6 unités pour 0 FCFA');
+  });
+
+  it('never shows the cost column to depot staff (E2)', async () => {
+    auth.user.role = 'depot_staff';
+    renderForm();
+    await waitFor(() => expect(qtyInput().value).toBe('6'));
+    expect(document.getElementById('reception-cout-11')).toBeNull();
+    expect(screen.queryByRole('columnheader', { name: 'Coût unitaire' })).toBeNull();
   });
 
   it('asks before discarding a reception that was typed into', async () => {
