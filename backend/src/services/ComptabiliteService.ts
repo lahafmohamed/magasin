@@ -92,7 +92,10 @@ export class ComptabiliteService {
                 f.date_echeance AS echeance, f.date_facture,
                 f.remaining_due::numeric AS brut,
                 COALESCE(f.date_echeance, f.date_facture::date) < CURRENT_DATE AS en_retard,
-                GREATEST(COALESCE(f.date_echeance, f.date_facture::date) - CURRENT_DATE, 0) AS jour
+                GREATEST(COALESCE(f.date_echeance, f.date_facture::date) - CURRENT_DATE, 0) AS jour,
+                -- R2-04 : l'avance couvre d'abord l'échéance réelle la plus ancienne
+                -- (deux factures en retard tombent toutes deux au jour 0).
+                COALESCE(f.date_echeance, f.date_facture::date) AS date_effet
            FROM factures f
            LEFT JOIN tiers t ON t.id = f.tiers_id
           WHERE f.statut <> 'annulee'
@@ -103,7 +106,7 @@ export class ComptabiliteService {
        p AS (
          SELECT d.*,
                 COALESCE(SUM(d.brut) OVER (
-                  PARTITION BY d.tiers_id ORDER BY d.jour, d.date_facture, d.id
+                  PARTITION BY d.tiers_id ORDER BY d.date_effet, d.date_facture, d.id
                   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS avant,
                 GREATEST(COALESCE(s.acomptes_disponibles, 0) + COALESCE(s.avoirs_disponibles, 0), 0) AS avance
            FROM dues d
@@ -113,7 +116,7 @@ export class ComptabiliteService {
               to_char(p.echeance, 'YYYY-MM-DD') AS echeance, p.jour::int AS jour, p.en_retard,
               p.brut AS montant_brut, ${DEDUCTION} AS deduit, p.brut - ${DEDUCTION} AS montant
          FROM p
-        ORDER BY p.jour, p.date_facture, p.id`,
+        ORDER BY p.jour, p.date_effet, p.date_facture, p.id`,
       [horizon]
     );
 
@@ -125,6 +128,7 @@ export class ComptabiliteService {
                 GREATEST(ff.total - COALESCE(ff.montant_paye, 0), 0)::numeric AS brut,
                 COALESCE(ff.date_echeance, ff.date_facture) < CURRENT_DATE AS en_retard,
                 GREATEST(COALESCE(ff.date_echeance, ff.date_facture) - CURRENT_DATE, 0) AS jour,
+                COALESCE(ff.date_echeance, ff.date_facture) AS date_effet,
                 ff.date_facture::timestamp AS ordre
            FROM factures_fournisseur ff
            LEFT JOIN tiers t ON t.id = ff.tiers_id
@@ -137,6 +141,7 @@ export class ComptabiliteService {
                 COALESCE(c.sous_total, 0)::numeric,
                 COALESCE(c.date_livraison_prevue < CURRENT_DATE, false),
                 GREATEST(COALESCE(c.date_livraison_prevue - CURRENT_DATE, 0), 0),
+                COALESCE(c.date_livraison_prevue, CURRENT_DATE),
                 c.date_commande
            FROM commandes_fournisseur c
            LEFT JOIN tiers t ON t.id = c.tiers_id
@@ -151,6 +156,7 @@ export class ComptabiliteService {
                 pr.date_fin, COALESCE(pr.total_net, 0)::numeric,
                 pr.date_fin < CURRENT_DATE,
                 GREATEST(pr.date_fin - CURRENT_DATE, 0),
+                pr.date_fin,
                 pr.date_fin::timestamp
            FROM payroll_runs pr
           WHERE pr.statut = 'valide'
@@ -168,7 +174,7 @@ export class ComptabiliteService {
        p AS (
          SELECT i.*,
                 CASE WHEN i.tiers_id IS NULL THEN 0 ELSE COALESCE(SUM(i.brut) OVER (
-                  PARTITION BY i.tiers_id ORDER BY i.jour, i.ordre, i.type, i.document_id
+                  PARTITION BY i.tiers_id ORDER BY i.date_effet, i.ordre, i.type, i.document_id
                   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) END AS avant,
                 CASE WHEN i.tiers_id IS NULL THEN 0 ELSE COALESCE(a.avance, 0) END AS avance
            FROM items i
@@ -178,7 +184,7 @@ export class ComptabiliteService {
               to_char(p.echeance, 'YYYY-MM-DD') AS echeance, p.jour::int AS jour, p.en_retard,
               p.brut AS montant_brut, ${DEDUCTION} AS deduit, p.brut - ${DEDUCTION} AS montant
          FROM p
-        ORDER BY p.jour, p.ordre, p.type, p.document_id`,
+        ORDER BY p.jour, p.date_effet, p.ordre, p.type, p.document_id`,
       [horizon]
     );
 

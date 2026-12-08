@@ -265,7 +265,7 @@ describe('Réceptions : le dépôt voit des quantités, pas des montants (E2)', 
     renderForm();
     await waitFor(() => expect(qtyInput().value).toBe('6'));
     // Barre d'action : des unités, aucun montant.
-    expect(screen.getByText(/6 unités/).closest('p')?.textContent ?? '').toMatch(/reliquat à recevoir|commande soldée/);
+    expect(screen.getByText(/6 unités/).closest('p')?.textContent ?? '').toMatch(/reliquat à recevoir|commande reçue en entier/);
     expect(bodyText()).not.toMatch(/FCFA/);
     fireEvent.click(screen.getByRole('button', { name: 'Valider la réception' }));
     await waitFor(() => expect(confirmMock).toHaveBeenCalled());
@@ -319,6 +319,55 @@ describe('Réceptions : le dépôt voit des quantités, pas des montants (E2)', 
     expect(payload.lignes).toEqual([{ produit_id: 21, quantite_commandee: 10, quantite_recue: 6, cout_unitaire: 0 }]);
     const { description } = confirmMock.mock.calls[0][0] as { description: string };
     expect(description.replace(/[\u00A0\u202F]/g, ' ')).toContain('6 unités pour 0 FCFA');
+  });
+
+  it('keeps the average cost of the chosen location when an older read answers last (R2-01)', async () => {
+    auth.user.role = 'manager';
+    let repondrePremiere: (v: unknown) => void = () => {};
+    // La lecture sans emplacement (montage) répond APRÈS celle de l'emplacement choisi.
+    vi.mocked(receptionService.getOrderDetails).mockImplementation((_id: number, location?: number | null) =>
+      location
+        ? Promise.resolve(order)
+        : new Promise((resolve) => {
+            repondrePremiere = resolve;
+          })
+    );
+    renderForm();
+    await waitFor(() => expect(qtyInput().value).toBe('6'));
+    expect(bodyText()).toMatch(/Coût moyen 80 000 FCFA → 81 875 FCFA/);
+    repondrePremiere({
+      ...order,
+      lignes: order.lignes.map((l) => ({ ...l, stock_emplacement: 0, cmp_emplacement: '99999' })),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(bodyText()).toMatch(/Coût moyen 80 000 FCFA → 81 875 FCFA/);
+    expect(bodyText()).not.toMatch(/99 999/);
+  });
+
+  it('reloads the chosen location when « Réessayer » follows a loading error (R2-01)', async () => {
+    auth.user.role = 'manager';
+    let enPanne = true;
+    // Sans emplacement, la commande revient avec le coût moyen d'un autre site.
+    vi.mocked(receptionService.getOrderDetails).mockImplementation((_id: number, location?: number | null) => {
+      if (enPanne) return Promise.reject(new Error('Network Error'));
+      return Promise.resolve(
+        location
+          ? order
+          : { ...order, lignes: order.lignes.map((l) => ({ ...l, stock_emplacement: 0, cmp_emplacement: '99999' })) }
+      );
+    });
+    renderForm();
+    // La lecture de l'emplacement choisi (Dépôt Vridi) échoue aussi : l'écran d'erreur reste.
+    await waitFor(() => expect(receptionService.getOrderDetails).toHaveBeenCalledWith(6, 1));
+    const reessayer = await screen.findByRole('button', { name: 'Réessayer' });
+
+    enPanne = false;
+    fireEvent.click(reessayer);
+
+    await waitFor(() => expect(qtyInput()?.value).toBe('6'));
+    expect(receptionService.getOrderDetails).toHaveBeenLastCalledWith(6, 1);
+    expect(bodyText()).toMatch(/Coût moyen 80 000 FCFA → 81 875 FCFA/);
+    expect(bodyText()).not.toMatch(/99 999/);
   });
 
   it('never shows the cost column to depot staff (E2)', async () => {

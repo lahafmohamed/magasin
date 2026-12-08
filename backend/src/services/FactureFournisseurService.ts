@@ -1,11 +1,60 @@
+import type { Pool, PoolClient } from 'pg';
 import pool from '../db/connection';
 import { BaseService } from './BaseService';
 import { AuditService } from './AuditService';
 import { logger } from '../utils/logger';
 import { checkPeriodIsOpen } from './PeriodService';
-import { businessError } from '../utils/errors';
+import { businessError, businessStatusOf } from '../utils/errors';
 import { computeLineTotals } from './PricingService';
 import { SupplierAllocationService } from './SupplierAllocationService';
+
+type Queryable = Pool | PoolClient;
+
+/** Paiement fournisseur enregistré (ou rejoué) et état de sa facture après lui. */
+export interface PaiementFournisseurResult {
+  /** Renvoi d'une même `idempotency_key` : le paiement déjà enregistré, rien n'a été écrit. */
+  idempotent: boolean;
+  id: number;
+  facture_id: number;
+  montant: number;
+  methode_paiement: string;
+  reference: string | null;
+  /** Tenus par le trigger `trg_paiement_ff_iud` (somme des paiements non supprimés). */
+  montant_paye: number;
+  reste_due: number;
+  statut: string;
+}
+
+interface PaiementFournisseurRow {
+  id: number;
+  facture_id: number;
+  montant: string;
+  methode_paiement: string;
+  reference: string | null;
+  montant_paye: string;
+  reste_due: string;
+  statut: string;
+}
+
+/** Paiement fournisseur et état de sa facture, tels qu'ils sont en base. */
+const PAIEMENT_FOURNISSEUR_SQL = `
+  SELECT pf.id, pf.facture_id, pf.montant, pf.methode_paiement, pf.reference,
+         ff.montant_paye, ff.reste_due, ff.statut
+    FROM paiements_fournisseur pf
+    JOIN factures_fournisseur ff ON ff.id = pf.facture_id`;
+
+function versResultat(row: PaiementFournisseurRow): Omit<PaiementFournisseurResult, 'idempotent'> {
+  return {
+    id: row.id,
+    facture_id: row.facture_id,
+    montant: Number(row.montant),
+    methode_paiement: row.methode_paiement,
+    reference: row.reference,
+    montant_paye: Number(row.montant_paye),
+    reste_due: Number(row.reste_due),
+    statut: row.statut,
+  };
+}
 
 export interface FactureFournisseurLigneInput {
   produit_id?: number;
@@ -404,49 +453,87 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
   }
 
   /**
-   * Record payment for supplier invoice
+   * Paiement d'une facture fournisseur (lot 1 — achats).
+   *
+   * La facture est verrouillée (`FOR UPDATE`) avant toute lecture : deux
+   * paiements simultanés passent l'un après l'autre et le second voit le
+   * premier — aucun n'est perdu, leur somme ne dépasse jamais le total.
+   * `montant_paye`, `reste_due` et `statut` sont tenus par le trigger
+   * `trg_paiement_ff_iud` (somme des paiements non supprimés) : le service ne
+   * les écrit pas, il contrôle le reste dû sur cette même somme.
+   *
+   * `idempotencyKey` (une clé par ouverture du formulaire) : un renvoi avec la
+   * même clé rend le paiement déjà enregistré sans rien écrire, même si la
+   * facture a été soldée entre-temps ; la même clé pour un autre paiement
+   * (autre facture, autre montant, autre mode) est refusée (409).
    */
-  async recordPayment(factureId: number, montant: number, methodePaiement: string, reference?: string, effectuePar?: number, req?: any): Promise<void> {
+  async recordPayment(
+    factureId: number,
+    montant: number,
+    methodePaiement: string,
+    reference?: string,
+    effectuePar?: number,
+    req?: any,
+    idempotencyKey?: string | null
+  ): Promise<PaiementFournisseurResult> {
+    const cle = idempotencyKey?.trim() || null;
+    // En centimes entiers : le montant contrôlé est exactement celui qui est écrit.
+    const montantCentimes = Math.round(Number(montant) * 100);
+    if (!Number.isFinite(montantCentimes) || montantCentimes <= 0) {
+      throw businessError(400, 'Le montant du paiement doit être positif');
+    }
+    const montantPaiement = montantCentimes / 100;
+
     const client = await pool.connect();
 
     try {
       await client.query('BEGIN');
 
-      // Get invoice total
-      const { rows: invoiceRows } = await client.query(
-        'SELECT total, montant_paye FROM factures_fournisseur WHERE id = $1',
+      // 1. Verrou de la facture, avant tout contrôle.
+      const { rows: [facture] } = await client.query(
+        'SELECT id, tiers_id, total, statut FROM factures_fournisseur WHERE id = $1 FOR UPDATE',
         [factureId]
       );
-
-      if (invoiceRows.length === 0) {
+      if (!facture) {
         throw businessError(404, 'Facture non trouvée');
       }
 
-      const invoice = invoiceRows[0];
-      const total = parseFloat(invoice.total);
-      const montantPaye = parseFloat(invoice.montant_paye);
-      const remainingDue = total - montantPaye;
-
-      if (montant <= 0) {
-        throw businessError(400, 'Le montant du paiement doit être positif');
+      // 2. Renvoi d'une clé déjà servie : lu sous le verrou, avant les
+      //    contrôles (le premier envoi a pu solder la facture).
+      if (cle) {
+        const deja = await this.paiementParCle(client, cle);
+        if (deja) {
+          const rejeu = this.rejouerPaiement(deja, factureId, montantCentimes, methodePaiement);
+          await client.query('COMMIT');
+          return rejeu;
+        }
       }
 
-      if (montant > remainingDue + 0.01) {
-        throw businessError(400, `Le montant du paiement (${montant}) dépasse le reste dû (${remainingDue})`);
+      if (facture.statut === 'annulee') {
+        throw businessError(409, "Impossible d'enregistrer un paiement sur une facture fournisseur annulée.", 'FACTURE_ANNULEE');
       }
 
-      // Get fournisseur_id for ledger entry
-      const { rows: ffRows } = await client.query(
-        'SELECT tiers_id FROM factures_fournisseur WHERE id = $1',
+      // 3. Reste dû = total − paiements non supprimés : la somme que le trigger écrira.
+      const { rows: [paye] } = await client.query(
+        `SELECT COALESCE(SUM(montant), 0) AS montant
+           FROM paiements_fournisseur
+          WHERE facture_id = $1 AND deleted_at IS NULL`,
         [factureId]
       );
-      const { tiers_id: ff_tiers_id } = ffRows[0];
+      const resteCentimes = Math.round(Number(facture.total) * 100) - Math.round(Number(paye.montant) * 100);
+      if (montantCentimes > resteCentimes) {
+        throw businessError(
+          400,
+          `Le montant du paiement (${montantPaiement}) dépasse le reste dû (${Math.max(0, resteCentimes) / 100})`
+        );
+      }
 
-      // Insert payment
-      const { rows: paiementResult } = await client.query(
-        `INSERT INTO paiements_fournisseur (facture_id, montant, methode_paiement, reference, effectue_par)
-         VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-        [factureId, montant, methodePaiement, reference || null, effectuePar || null]
+      // 4. Le paiement ; `trg_paiement_ff_iud` met la facture à jour.
+      const { rows: [paiement] } = await client.query(
+        `INSERT INTO paiements_fournisseur (facture_id, montant, methode_paiement, reference, effectue_par, idempotency_key)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id`,
+        [factureId, montantPaiement, methodePaiement, reference || null, effectuePar || null, cle]
       );
 
       // Supplier ledger: debit entry (payment reduces AP liability)
@@ -454,19 +541,10 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
         `INSERT INTO compte_fournisseur_lignes
            (tiers_id, type_operation, document_id, document_numero, montant_debit, montant_credit, notes, cree_par)
          VALUES ($1, 'paiement', $2, $3, $4, 0, $5, $6)`,
-        [ff_tiers_id, paiementResult[0].id, `PAI-FF-${paiementResult[0].id}`, montant, null, effectuePar || null]
+        [facture.tiers_id, paiement.id, `PAI-FF-${paiement.id}`, montantPaiement, null, effectuePar || null]
       );
 
-      // Update the invoice balance and status.
-      const newMontantPaye = montantPaye + montant;
-      const newReste = total - newMontantPaye;
-      const newStatut = newReste <= 0.01 ? 'payee' : newMontantPaye > 0 ? 'partiellement_payee' : 'en_attente';
-      await client.query(
-        `UPDATE factures_fournisseur
-         SET montant_paye = $1, reste_due = $2, statut = $3
-         WHERE id = $4`,
-        [newMontantPaye, Math.max(0, newReste), newStatut, factureId]
-      );
+      const enregistre = await this.paiementParId(client, paiement.id);
 
       await client.query('COMMIT');
 
@@ -476,17 +554,62 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
         table: 'paiements_fournisseur',
         recordId: factureId,
         req,
-        apres: { montant, methode_paiement: methodePaiement },
+        apres: { montant: montantPaiement, methode_paiement: methodePaiement, paiement_id: paiement.id },
       });
 
-      logger.info({ factureId, montant }, 'Supplier payment recorded');
+      logger.info({ factureId, montant: montantPaiement, paiementId: paiement.id }, 'Supplier payment recorded');
+
+      return { idempotent: false, ...enregistre };
     } catch (error) {
       await client.query('ROLLBACK');
-      logger.error({ err: error }, 'Error recording supplier payment');
+      // Filet : la même clé envoyée au même moment pour une autre facture (le
+      // verrou ne les sérialise pas) bute sur l'index unique — jamais un 500.
+      const pgError = error as { code?: string; constraint?: string };
+      if (cle && pgError?.code === '23505' && pgError?.constraint === 'uq_paiements_fourn_idempotency') {
+        const deja = await this.paiementParCle(pool, cle);
+        if (deja) return this.rejouerPaiement(deja, factureId, montantCentimes, methodePaiement);
+      }
+      if (!businessStatusOf(error)) logger.error({ err: error }, 'Error recording supplier payment');
       throw error;
     } finally {
       client.release();
     }
+  }
+
+  /** Paiement portant cette clé, supprimé compris (l'index unique les couvre aussi). */
+  private async paiementParCle(q: Queryable, cle: string): Promise<PaiementFournisseurRow | null> {
+    const { rows } = await q.query(`${PAIEMENT_FOURNISSEUR_SQL} WHERE pf.idempotency_key = $1`, [cle]);
+    return rows[0] ?? null;
+  }
+
+  private async paiementParId(q: Queryable, id: number): Promise<Omit<PaiementFournisseurResult, 'idempotent'>> {
+    const { rows } = await q.query(`${PAIEMENT_FOURNISSEUR_SQL} WHERE pf.id = $1`, [id]);
+    return versResultat(rows[0]);
+  }
+
+  /**
+   * Renvoi d'une clé : le même paiement (même facture, même montant, même
+   * mode) est rendu tel quel, rien n'est écrit ; tout autre paiement avec
+   * cette clé est refusé.
+   */
+  private rejouerPaiement(
+    deja: PaiementFournisseurRow,
+    factureId: number,
+    montantCentimes: number,
+    methodePaiement: string
+  ): PaiementFournisseurResult {
+    const memePaiement =
+      Number(deja.facture_id) === Number(factureId) &&
+      Math.round(Number(deja.montant) * 100) === montantCentimes &&
+      deja.methode_paiement === methodePaiement;
+    if (!memePaiement) {
+      throw businessError(
+        409,
+        'Cette clé de paiement a déjà servi pour un autre paiement : fermez le formulaire et vérifiez la facture avant d’en saisir un nouveau.',
+        'CLE_PAIEMENT_DEJA_UTILISEE'
+      );
+    }
+    return { idempotent: true, ...versResultat(deja) };
   }
 
   /**
@@ -512,13 +635,18 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
 
   /**
    * Get supplier invoice statistics
+   *
+   * Lot 1 (achats) : une facture annulée ne vaut rien et ne doit rien — la
+   * migration 141 annule les factures automatiques avec `montant_paye = 0`,
+   * qui gonflaient « Reste à payer » de tout leur total. `total_factures`
+   * compte toutes les factures : c'est la puce « Toutes » de la liste.
    */
   async getStats(): Promise<any> {
     const { rows } = await pool.query(
       `SELECT
         COUNT(*) as total_factures,
-        COALESCE(SUM(total), 0) as valeur_totale,
-        COALESCE(SUM(total - montant_paye), 0) as reste_du_total,
+        COALESCE(SUM(total) FILTER (WHERE statut IS DISTINCT FROM 'annulee'), 0) as valeur_totale,
+        COALESCE(SUM(total - montant_paye) FILTER (WHERE statut IS DISTINCT FROM 'annulee'), 0) as reste_du_total,
         COUNT(CASE WHEN statut = 'en_attente' THEN 1 END) as factures_en_attente,
         COUNT(CASE WHEN statut = 'payee' THEN 1 END) as factures_payees
        FROM factures_fournisseur`

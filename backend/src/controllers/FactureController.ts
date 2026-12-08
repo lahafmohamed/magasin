@@ -83,6 +83,16 @@ export class FactureController {
         cree_par: authReq.user?.id,
         req,
       });
+      // Renvoi d'une saisie déjà enregistrée (même clé, même contenu) : la
+      // facture existante, rien de plus — 200 et non 201.
+      if (result.idempotent) {
+        res.status(200).json({
+          success: true,
+          data: result,
+          message: `Facture ${result.numero_facture} déjà enregistrée`,
+        });
+        return;
+      }
       res.status(201).json({ success: true, data: result, message: 'Facture créée et stock mis à jour' });
     } catch (error: any) {
       const status = businessStatusOf(error);
@@ -141,6 +151,34 @@ export class FactureController {
       res.json({ success: true, data: vente });
     } catch (error: any) {
       consoleError('vente comptoir (clé)', error);
+      res.status(500).json({ success: false, error: 'Erreur interne du serveur' });
+    }
+  }
+
+  /**
+   * GET /factures/par-cle/:cle — la facture enregistrée sous cette clé de
+   * saisie (« Nouvelle facture »), 404 `FACTURE_ABSENTE` sinon : après une
+   * coupure, l'écran vérifie avant de dire « pas enregistrée ».
+   */
+  static async getParCle(req: Request, res: Response): Promise<void> {
+    try {
+      const cle = String(req.params.cle || '');
+      if (cle.length < 8 || cle.length > 80) {
+        res.status(400).json({ success: false, error: 'Clé de facture invalide.' });
+        return;
+      }
+      const facture = await factureService.findByCle(cle);
+      if (!facture) {
+        res.status(404).json({
+          success: false,
+          error: 'Aucune facture enregistrée sous cette clé.',
+          code: 'FACTURE_ABSENTE',
+        });
+        return;
+      }
+      res.json({ success: true, data: facture });
+    } catch (error: any) {
+      consoleError('facture (clé)', error);
       res.status(500).json({ success: false, error: 'Erreur interne du serveur' });
     }
   }

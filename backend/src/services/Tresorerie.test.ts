@@ -28,13 +28,14 @@ describe('Trésorerie prévisionnelle (lot 21-A)', () => {
   const commandeIds: number[] = [];
   const payrollIds: number[] = [];
   let acompteId: number;
+  const acompteIds: number[] = [];
 
   const jourSql = async (offset: number) =>
     (await pool.query(`SELECT to_char(CURRENT_DATE + $1::int, 'YYYY-MM-DD') AS d`, [offset])).rows[0].d as string;
 
-  async function factureClient(montant: number, echeanceOffset: number): Promise<{ id: number; numero: string }> {
+  async function factureClient(montant: number, echeanceOffset: number, tiers = clientId): Promise<{ id: number; numero: string }> {
     const f = await factureService.create({
-      tiers_id: clientId,
+      tiers_id: tiers,
       location_id: locationId,
       lignes: [{ produit_id: produitId, quantite: 1, prix_unitaire: montant }],
     } as any);
@@ -74,8 +75,8 @@ describe('Trésorerie prévisionnelle (lot 21-A)', () => {
   });
 
   afterAll(async () => {
-    await pool.query('DELETE FROM acompte_applications WHERE acompte_id = $1', [acompteId]).catch(() => {});
-    await pool.query('DELETE FROM acomptes_clients WHERE id = $1', [acompteId]).catch(() => {});
+    await pool.query('DELETE FROM acompte_applications WHERE acompte_id = ANY($1::int[])', [[acompteId, ...acompteIds]]).catch(() => {});
+    await pool.query('DELETE FROM acomptes_clients WHERE id = ANY($1::int[])', [[acompteId, ...acompteIds]]).catch(() => {});
     await TestDB.deleteInvoicesByIds(factureIds);
     await pool.query('DELETE FROM paiements_fournisseur WHERE facture_id = ANY($1::int[])', [ffIds]);
     await pool.query('DELETE FROM acompte_applications_fournisseur WHERE facture_id = ANY($1::int[])', [ffIds]);
@@ -127,6 +128,22 @@ describe('Trésorerie prévisionnelle (lot 21-A)', () => {
     expect(lignes.find((l) => l.jour === 0)).toBeUndefined();
     expect(lignes.find((l) => l.jour === 30)).toMatchObject({ montant_brut: 40000, deduit: 20000, montant: 20000 });
     expect(data.a_deduire_encaissements).toBeGreaterThanOrEqual(50000);
+  });
+
+  it('R2-04 : entre deux factures en retard, l’avance couvre d’abord l’échéance la plus ancienne', async () => {
+    const autre = await TestDB.createTestClient({ nom: `Client échéances ${suffix}` });
+    // A est facturée la première mais tombe le plus tard ; B, facturée ensuite, est due depuis plus longtemps.
+    const a = await factureClient(10000, -2, autre);
+    const b = await factureClient(10000, -10, autre);
+    const { rows: [ac] } = await pool.query(
+      `INSERT INTO acomptes_clients (tiers_id, montant, montant_restant, methode_paiement, statut, date_acompte)
+       VALUES ($1, 10000, 10000, 'espece', 'disponible', CURRENT_DATE) RETURNING id`,
+      [autre]
+    );
+    acompteIds.push(ac.id);
+    const data = await comptabiliteService.getTresoreriePrevisionnelle(30);
+    expect(data.encaissements.find((l) => l.document_id === b.id)).toBeUndefined(); // couverte en entier
+    expect(data.encaissements.find((l) => l.document_id === a.id)).toMatchObject({ jour: 0, en_retard: true, deduit: 0, montant: 10000 });
   });
 
   it('à payer : facture fournisseur à J+7 en semaine 2 ; commande en brouillon absente ; envoyée comptée une fois', async () => {

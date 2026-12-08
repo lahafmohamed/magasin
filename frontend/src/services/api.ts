@@ -658,8 +658,23 @@ export const factureService = {
     remise_globale?: number;
     remise_globale_pct?: number;
     notes?: string;
-  }): Promise<{ id: number; numero_facture: string; total: number }> => {
+    /**
+     * Une clé par saisie : un renvoi (coupure, double clic) avec la même clé et
+     * le même contenu rend la facture déjà enregistrée (`idempotent: true`) ;
+     * avec un autre contenu, 409 `CLE_FACTURE_CONFLIT` (`facture_id` dans le refus).
+     */
+    idempotency_key?: string;
+  }): Promise<FactureCreeeResult> => {
     const { data } = await api.post('/factures', facture);
+    return data;
+  },
+
+  /**
+   * La facture enregistrée sous cette clé de saisie (404 `FACTURE_ABSENTE`
+   * sinon) : « Nouvelle facture » la relit après une coupure.
+   */
+  getParCle: async (cle: string): Promise<FactureParCle> => {
+    const { data } = await api.get(`/factures/par-cle/${encodeURIComponent(cle)}`);
     return data;
   },
 
@@ -755,6 +770,24 @@ export const factureService = {
  *  - 409 `STALE_CASH_SESSION` — session de caisse ouverte depuis trop longtemps ;
  *  - 422 — montant supérieur au reste dû.
  */
+/** Réponse de `POST /factures` (201, ou 200 pour une saisie déjà enregistrée). */
+export interface FactureCreeeResult {
+  id: number;
+  numero_facture: string;
+  total: number;
+  /** Vrai quand la clé de saisie désignait une facture déjà enregistrée. */
+  idempotent?: boolean;
+}
+
+/** Réponse de `GET /factures/par-cle/:cle`. */
+export interface FactureParCle {
+  id: number;
+  numero_facture: string;
+  total: number;
+  statut: string;
+  date_facture: string | null;
+}
+
 /** Réponse de `POST /factures/comptoir`. */
 export interface VenteComptoirResult {
   /** Vrai quand la clé d'idempotence désignait une vente déjà enregistrée. */
@@ -1152,6 +1185,20 @@ export const stockTransferService = {
 
 
 // ========== FACTURES FOURNISSEUR ==========
+/** Paiement fournisseur enregistré, ou rejoué (`idempotent`) : rien n'a été payé deux fois. */
+export interface PaiementFournisseurResult {
+  idempotent: boolean;
+  id: number;
+  facture_id: number;
+  montant: number;
+  methode_paiement: string;
+  reference: string | null;
+  /** État de la facture après le paiement. */
+  montant_paye: number;
+  reste_due: number;
+  statut: string;
+}
+
 export const factureFournisseurService = {
   getAll: async (search?: string, statut?: string, fournisseur_id?: number, page = 1, limit = 20): Promise<any> => {
     const params = new URLSearchParams();
@@ -1204,8 +1251,11 @@ export const factureFournisseurService = {
     montant: number;
     methode_paiement: string;
     reference?: string;
-  }): Promise<void> => {
-    await api.post(`/factures-fournisseur/${factureId}/paiement`, payment);
+    /** Clé unique par ouverture du formulaire : un renvoi ne paie pas deux fois. */
+    idempotency_key?: string;
+  }): Promise<PaiementFournisseurResult> => {
+    const { data } = await api.post(`/factures-fournisseur/${factureId}/paiement`, payment);
+    return data;
   },
 };
 
@@ -1593,6 +1643,16 @@ export const creditNoteService = {
   getById: async (id: number): Promise<any> => {
     const { data } = await api.get(`/avoirs/${id}`);
     return data;
+  },
+
+  /**
+   * Change le statut d'un avoir (gérant, administrateur). `annule` est
+   * définitif et défait ses déductions (les factures redeviennent dues) ;
+   * refusé (409) pour un avoir remboursé, même en partie (`AVOIR_REMBOURSE`),
+   * ou imputé avant le lot 05-B (`AVOIR_DEJA_UTILISE`).
+   */
+  updateStatut: async (id: number, statut: 'valide' | 'annule'): Promise<void> => {
+    await api.patch(`/avoirs/${id}/statut`, { statut });
   },
 
   createManual: async (avoir: {

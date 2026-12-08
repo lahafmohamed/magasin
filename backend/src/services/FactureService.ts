@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import pool from '../db/connection';
 import { AuditService, magasinDeLocation } from './AuditService';
@@ -73,6 +74,57 @@ export interface CreateFactureInput {
   req?: any; // Express request for audit
   remise_globale?: number;
   remise_globale_pct?: number;
+  /**
+   * Une clé par facture saisie (écran « Nouvelle facture ») : un renvoi après
+   * une coupure ou un double clic retrouve la facture au lieu d'en créer une
+   * seconde (stock sorti deux fois, client débité deux fois).
+   */
+  idempotency_key?: string;
+}
+
+/** Réponse de `create` : `idempotent` quand la clé désignait une facture déjà enregistrée. */
+export interface FactureCreeeResult {
+  id: number;
+  numero_facture: string;
+  total: number;
+  idempotent: boolean;
+}
+
+/** Facture enregistrée sous une clé de saisie (`GET /factures/par-cle/:cle`). */
+export interface FactureParCle {
+  id: number;
+  numero_facture: string;
+  total: number;
+  statut: string;
+  date_facture: string | null;
+}
+
+/**
+ * Empreinte d'une facture saisie : client, emplacement demandé, lignes triées
+ * avec leurs remises, remise sur le total. Deux envois de la même clé avec la
+ * même empreinte sont le même geste ; une autre empreinte est une autre
+ * facture (409). Les notes n'en font pas partie : ce sont des notes internes,
+ * les corriger après une coupure renvoie la même facture. Une remise absente
+ * vaut 0 (l'écran n'envoie pas les remises nulles).
+ */
+function empreinteFacture(input: CreateFactureInput): string {
+  const lignes = (input.lignes ?? [])
+    .map((l) => [
+      Number(l.produit_id),
+      Number(l.quantite),
+      roundMoney(Number(l.prix_unitaire ?? 0)),
+      roundMoney(Number(l.remise_pct ?? 0)),
+      roundMoney(Number(l.remise_montant ?? 0)),
+    ])
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3] || a[4] - b[4]);
+  const contenu = JSON.stringify({
+    t: Number(input.tiers_id ?? input.client_id),
+    l: input.location_id ?? null,
+    lignes,
+    rg: roundMoney(Number(input.remise_globale ?? 0)),
+    rgp: roundMoney(Number(input.remise_globale_pct ?? 0)),
+  });
+  return createHash('sha256').update(contenu).digest('hex');
 }
 
 /** Product name for a user-facing message (never an internal id alone). */
@@ -362,23 +414,114 @@ export class FactureService {
 
   /**
    * Create invoice with automatic stock deduction (transactional)
+   *
+   * Avec `idempotency_key` (écran « Nouvelle facture ») : la clé est vérifiée
+   * DANS la transaction, sous un verrou par clé — un renvoi arrivé pendant que
+   * le premier envoi travaille attend ici, puis trouve la facture validée et
+   * la rend (`idempotent: true`) au lieu d'en créer une seconde. Même clé,
+   * autre contenu : 409 `CLE_FACTURE_CONFLIT`. La clé et l'empreinte vivent
+   * sur la facture (`cle_vente`, `empreinte_vente`, migration 117, comme la
+   * vente comptoir) : l'index unique est le dernier filet.
    */
-  async create(input: CreateFactureInput): Promise<{ id: number; numero_facture: string; total: number }> {
+  async create(input: CreateFactureInput): Promise<FactureCreeeResult> {
+    const cle = input.idempotency_key || null;
+    const empreinte = cle ? empreinteFacture(input) : null;
     const client = await pool.connect();
 
     try {
       await client.query('BEGIN');
+      if (cle) {
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 7))', [`facture:${cle}`]);
+        const existante = await this.lireParCle(cle, client);
+        if (existante) {
+          await client.query('ROLLBACK');
+          return this.verifierMemeFacture(existante, empreinte);
+        }
+      }
       const { result, afterCommit } = await this.createInTransaction(client, input);
+      if (cle) {
+        await client.query('UPDATE factures SET cle_vente = $2, empreinte_vente = $3 WHERE id = $1', [
+          result.id,
+          cle,
+          empreinte,
+        ]);
+      }
       await client.query('COMMIT');
       afterCommit();
-      return result;
+      return { ...result, idempotent: false };
     } catch (error) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
+      // Filet : deux envois de la même clé validés ensemble malgré le verrou.
+      if (cle && (error as { code?: string })?.code === '23505') {
+        const existante = await this.lireParCle(cle);
+        if (existante) return this.verifierMemeFacture(existante, empreinte);
+      }
       logger.error({ err: error }, 'Error creating invoice');
       throw error;
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * `GET /factures/par-cle/:cle` : la facture enregistrée sous cette clé de
+   * saisie, ou null — l'écran la relit après une coupure avant de dire « pas
+   * enregistrée ».
+   */
+  async findByCle(cle: string): Promise<FactureParCle | null> {
+    const trouvee = await this.lireParCle(cle);
+    if (!trouvee) return null;
+    const { empreinte: _empreinte, ...facture } = trouvee;
+    return facture;
+  }
+
+  /**
+   * Facture portant cette clé. Sans filtre `deleted_at` : l'index unique voit
+   * aussi les factures supprimées, la lecture doit les voir pour que le filet
+   * `23505` retrouve toujours la facture qui l'a déclenché.
+   */
+  private async lireParCle(
+    cle: string,
+    db: { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> } = pool
+  ): Promise<(FactureParCle & { empreinte: string | null }) | null> {
+    const { rows } = await db.query(
+      `SELECT id, numero_facture, total, statut, date_facture, empreinte_vente
+         FROM factures
+        WHERE cle_vente = $1
+        LIMIT 1`,
+      [cle]
+    );
+    if (rows.length === 0) return null;
+    const f = rows[0];
+    return {
+      id: Number(f.id),
+      numero_facture: f.numero_facture,
+      total: roundMoney(parseFloat(f.total)),
+      statut: f.statut,
+      date_facture: f.date_facture ? new Date(f.date_facture).toISOString() : null,
+      empreinte: f.empreinte_vente ?? null,
+    };
+  }
+
+  /** Même clé : même contenu → la facture existante ; autre contenu → 409. */
+  private verifierMemeFacture(
+    existante: FactureParCle & { empreinte: string | null },
+    empreinte: string | null
+  ): FactureCreeeResult {
+    if (existante.empreinte && empreinte && existante.empreinte !== empreinte) {
+      throw businessError(
+        409,
+        `La facture ${existante.numero_facture} (${formatMontantFcfa(existante.total)}) est déjà enregistrée sous cette saisie, avec d’autres lignes. Ouvrez-la avant de refaire une facture.`,
+        'CLE_FACTURE_CONFLIT',
+        { facture_id: existante.id, numero_facture: existante.numero_facture }
+      );
+    }
+    return {
+      id: existante.id,
+      numero_facture: existante.numero_facture,
+      total: existante.total,
+      idempotent: true,
+    };
   }
 
   /**

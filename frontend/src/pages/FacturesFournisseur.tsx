@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useSearchParamsPatch } from '@/hooks/useUrlState';
 import { AlertTriangle, FileBarChart, Plus, Trash2, Wallet } from 'lucide-react';
@@ -533,6 +533,11 @@ function NouvelleFactureDialog({
 
 // ============================================================ Paiement
 
+function nouvelleClePaiement(): string {
+  const c = typeof crypto !== 'undefined' ? crypto : undefined;
+  return c?.randomUUID ? `pf-${c.randomUUID()}` : `pf-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 function PaiementDialog({
   facture,
   open,
@@ -550,6 +555,13 @@ function PaiementDialog({
   const [reference, setReference] = useState('');
   const [error, setError] = useState<string | undefined>();
   const [submitting, setSubmitting] = useState(false);
+  // Lot 1 (achats) : une clé par ouverture, gardée après un échec — un renvoi
+  // (double clic, nouvel essai après une coupure) ne paie pas deux fois.
+  const cleRef = useRef('');
+
+  useEffect(() => {
+    if (open) cleRef.current = nouvelleClePaiement();
+  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -575,12 +587,17 @@ function PaiementDialog({
     }
     setSubmitting(true);
     try {
-      await factureFournisseurService.recordPayment(facture.id, {
+      const paiement = await factureFournisseurService.recordPayment(facture.id, {
         montant: value,
         methode_paiement: methode,
         reference: reference.trim() || undefined,
+        idempotency_key: cleRef.current,
       });
-      toast.success(`Paiement de ${formatCurrency(value)} enregistré`);
+      toast.success(
+        paiement?.idempotent
+          ? `Ce paiement de ${formatCurrency(paiement.montant)} était déjà enregistré`
+          : `Paiement de ${formatCurrency(value)} enregistré`
+      );
       onOpenChange(false);
       onDone();
     } catch (err) {

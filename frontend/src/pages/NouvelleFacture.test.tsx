@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import NouvelleFacture from './NouvelleFacture';
@@ -11,7 +11,7 @@ vi.mock('react-router-dom', async (importOriginal) => ({
 }));
 
 vi.mock('../services/api', () => ({
-  factureService: { create: vi.fn() },
+  factureService: { create: vi.fn(), getParCle: vi.fn() },
   ventesService: { getLocations: vi.fn(), searchFuzzy: vi.fn() },
   stockLocationService: { getStockLevels: vi.fn() },
   tiersService: { getComptoir: vi.fn(), getById: vi.fn(), search: vi.fn(), createClient: vi.fn() },
@@ -35,6 +35,11 @@ vi.mock('sonner', () => ({
 
 import { factureService, stockLocationService, tiersService, ventesService } from '../services/api';
 import { toast } from 'sonner';
+import { reinitialiserReseauPourTests } from '../hooks/useNetworkStatus';
+import { APRES_COUPURE } from '../utils/apresCoupure';
+
+/** Clé de saisie envoyée par l'écran : `facture-<uuid>` (≤ 80 caractères, schéma serveur). */
+const CLE_SAISIE = /^facture-[0-9a-z-]{8,72}$/;
 
 const BARCODE = '6001234500017';
 
@@ -282,6 +287,7 @@ describe('NouvelleFacture', () => {
       location_id: 1,
       lignes: [{ produit_id: 1, quantite: 1, prix_unitaire: 595000 }],
       notes: undefined,
+      idempotency_key: expect.stringMatching(CLE_SAISIE),
     });
     expect(toast.success).toHaveBeenCalledWith('Facture FAC-2026-00111 créée');
     expect(navigateMock).toHaveBeenCalledWith('/factures/100', { replace: true, state: { justCreated: true } });
@@ -441,6 +447,7 @@ describe('NouvelleFacture', () => {
         ],
         remise_globale: 10000,
         notes: undefined,
+        idempotency_key: expect.stringMatching(CLE_SAISIE),
       });
     });
 
@@ -476,6 +483,141 @@ describe('NouvelleFacture', () => {
       expect(
         await screen.findByText('Saisissez une remise en francs entiers : 0 pour aucune.', { selector: '[role="alert"]' })
       ).toBeInTheDocument();
+      expect(factureService.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('lot 1 : une saisie, une facture (clé et coupure)', () => {
+    const coupure = { code: 'ERR_NETWORK', message: 'Network Error' };
+    const absente = {
+      isAxiosError: true,
+      response: {
+        status: 404,
+        data: { success: false, error: 'Aucune facture enregistrée sous cette clé.', code: 'FACTURE_ABSENTE' },
+      },
+    };
+    const enregistree = { id: 100, numero_facture: 'FAC-2026-00111', total: 595000, statut: 'en_attente', date_facture: null };
+
+    beforeEach(() => {
+      APRES_COUPURE.delaiMs = 0;
+      APRES_COUPURE.attenteReseauMs = 50;
+      reinitialiserReseauPourTests(true);
+    });
+
+    afterEach(() => {
+      // La page est encore montée : le retour du réseau la fait se redessiner.
+      act(() => reinitialiserReseauPourTests(true));
+    });
+
+    /** Caissier : client comptoir, un ProBook scanné, « Créer la facture ». */
+    async function remplirEtCreer(user: ReturnType<typeof userEvent.setup>) {
+      renderPage('caissier');
+      await screen.findByRole('button', { name: 'Changer de client' });
+      await locationsLoaded();
+      await scan(user, BARCODE);
+      await screen.findByRole('table', { name: 'Lignes de la facture' });
+      await user.click(screen.getAllByRole('button', { name: 'Créer la facture' })[0]);
+    }
+
+    /** Clé envoyée au n-ième appel de `factureService.create`. */
+    const cleEnvoyee = (n = 0) => mocked(factureService.create).mock.calls[n][0].idempotency_key as string;
+
+    it('coupure : la facture est relue par sa clé ; enregistrée → « Facture bien enregistrée malgré la coupure » et ouverture', async () => {
+      const user = userEvent.setup({ delay: null });
+      mocked(factureService.create).mockRejectedValueOnce(coupure);
+      mocked(factureService.getParCle).mockResolvedValue(enregistree);
+      await remplirEtCreer(user);
+
+      await waitFor(() =>
+        expect(toast.success).toHaveBeenCalledWith('Facture bien enregistrée malgré la coupure : FAC-2026-00111.')
+      );
+      expect(cleEnvoyee()).toMatch(CLE_SAISIE);
+      expect(factureService.getParCle).toHaveBeenCalledWith(cleEnvoyee());
+      expect(navigateMock).toHaveBeenCalledWith('/factures/100', { replace: true, state: { justCreated: true } });
+      // Jamais de second envoi : la facture existait.
+      expect(factureService.create).toHaveBeenCalledTimes(1);
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+
+    it('coupure avant l’enregistrement : formulaire gardé, le nouvel envoi repart avec la même clé', async () => {
+      const user = userEvent.setup({ delay: null });
+      mocked(factureService.create).mockRejectedValueOnce(coupure);
+      mocked(factureService.getParCle).mockRejectedValue(absente);
+      await remplirEtCreer(user);
+
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith(
+          'Facture pas enregistrée : la connexion a coupé avant. Vos lignes sont gardées, créez-la de nouveau.'
+        )
+      );
+      expect(navigateMock).not.toHaveBeenCalled();
+      expect(screen.getByRole('table', { name: 'Lignes de la facture' })).toBeInTheDocument();
+      await waitFor(() => {
+        for (const button of screen.getAllByRole('button', { name: 'Créer la facture' })) expect(button).toBeEnabled();
+      });
+
+      await user.click(screen.getAllByRole('button', { name: 'Créer la facture' })[0]);
+      await waitFor(() => expect(factureService.create).toHaveBeenCalledTimes(2));
+      expect(cleEnvoyee(1)).toBe(cleEnvoyee(0));
+      await waitFor(() =>
+        expect(navigateMock).toHaveBeenCalledWith('/factures/100', { replace: true, state: { justCreated: true } })
+      );
+    });
+
+    it('vérification en cours : l’action dit « Vérification… » et ne repart pas', async () => {
+      const user = userEvent.setup({ delay: null });
+      let rendre: (v: typeof enregistree) => void = () => {};
+      mocked(factureService.create).mockRejectedValueOnce(coupure);
+      mocked(factureService.getParCle).mockReturnValue(new Promise((resolve) => (rendre = resolve)));
+      await remplirEtCreer(user);
+
+      expect(await screen.findByText('La connexion a coupé. Vérification…')).toBeInTheDocument();
+      for (const button of screen.getAllByRole('button', { name: /Vérification…/ })) expect(button).toBeDisabled();
+      await user.keyboard('{Control>}{Enter}{/Control}');
+      expect(factureService.create).toHaveBeenCalledTimes(1);
+
+      rendre(enregistree);
+      await waitFor(() => expect(navigateMock).toHaveBeenCalledWith('/factures/100', expect.anything()));
+    });
+
+    it('renvoi d’une saisie déjà enregistrée (200, idempotent) : la facture est ouverte, « déjà enregistrée »', async () => {
+      const user = userEvent.setup({ delay: null });
+      mocked(factureService.create).mockResolvedValue({ ...enregistree, idempotent: true });
+      await remplirEtCreer(user);
+      await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Facture FAC-2026-00111 déjà enregistrée'));
+      expect(navigateMock).toHaveBeenCalledWith('/factures/100', { replace: true, state: { justCreated: true } });
+    });
+
+    it('même saisie, autres lignes (409 CLE_FACTURE_CONFLIT) : la phrase du serveur, puis la facture enregistrée', async () => {
+      const user = userEvent.setup({ delay: null });
+      const message =
+        'La facture FAC-2026-00111 (595 000 FCFA) est déjà enregistrée sous cette saisie, avec d’autres lignes. Ouvrez-la avant de refaire une facture.';
+      mocked(factureService.create).mockRejectedValue({
+        isAxiosError: true,
+        response: {
+          status: 409,
+          data: { success: false, error: message, code: 'CLE_FACTURE_CONFLIT', facture_id: 100, numero_facture: 'FAC-2026-00111' },
+        },
+      });
+      await remplirEtCreer(user);
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith(message));
+      expect(navigateMock).toHaveBeenCalledWith('/factures/100', { replace: true });
+      expect(factureService.getParCle).not.toHaveBeenCalled();
+    });
+
+    it('hors ligne : « Créer la facture » est grisé, la raison est écrite et rien ne part', async () => {
+      const user = userEvent.setup({ delay: null });
+      reinitialiserReseauPourTests(false);
+      renderPage('caissier');
+      await screen.findByRole('button', { name: 'Changer de client' });
+      await locationsLoaded();
+      await scan(user, BARCODE);
+      await screen.findByRole('table', { name: 'Lignes de la facture' });
+
+      for (const button of screen.getAllByRole('button', { name: 'Créer la facture' })) expect(button).toBeDisabled();
+      expect(screen.getByText('Hors ligne : rien ne peut être enregistré avant le retour du réseau.')).toBeInTheDocument();
+      // Ctrl + Entrée ne passe pas non plus.
+      await user.keyboard('{Control>}{Enter}{/Control}');
       expect(factureService.create).not.toHaveBeenCalled();
     });
   });

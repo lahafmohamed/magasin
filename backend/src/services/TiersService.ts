@@ -530,10 +530,13 @@ export class TiersService extends BaseService<TiersRecord> {
         ROUND(COALESCE(SUM(m.debit - m.credit) FILTER (WHERE $3::date IS NULL OR m.date::date <= $3::date), 0), 2) AS solde_cloture
       FROM mouvements_client($1) m`;
 
+    // Lot 1 (achats) : un paiement supprimé ne compte plus — la migration 141
+    // supprime les applications d'acompte des factures qu'elle annule et rend
+    // l'acompte disponible : compté ici en plus, il l'était deux fois.
     const totauxFournQ = `
       WITH
         ff AS (SELECT COALESCE(SUM(total),0) as v FROM factures_fournisseur WHERE tiers_id=$1 AND statut!='annulee'),
-        pf AS (SELECT COALESCE(SUM(pf.montant),0) as v FROM paiements_fournisseur pf JOIN factures_fournisseur ff2 ON ff2.id=pf.facture_id WHERE ff2.tiers_id=$1),
+        pf AS (SELECT COALESCE(SUM(pf.montant),0) as v FROM paiements_fournisseur pf JOIN factures_fournisseur ff2 ON ff2.id=pf.facture_id WHERE ff2.tiers_id=$1 AND pf.deleted_at IS NULL),
         af AS (SELECT COALESCE(SUM(montant_restant),0) as v FROM acomptes_fournisseur WHERE tiers_id=$1 AND statut IN ('disponible','partiellement_utilise') AND deleted_at IS NULL)
       SELECT ff.v as total_facture_fourn, pf.v as total_paye_fourn, af.v as total_acompte_fourn,
         ROUND(ff.v - pf.v - af.v) as solde_fournisseur
@@ -555,7 +558,7 @@ export class TiersService extends BaseService<TiersRecord> {
         SELECT pf.date_paiement::timestamp, 'paiement_fourn', COALESCE(pf.reference,'PF-'||pf.id),
           'Paiement fourn.', pf.montant, 0, NULL::numeric, pf.id, NULL::integer, 'Fournisseur', 12, pf.id
         FROM paiements_fournisseur pf JOIN factures_fournisseur ff2 ON ff2.id=pf.facture_id
-        WHERE ff2.tiers_id=$1 AND pf.source != 'acompte_application'
+        WHERE ff2.tiers_id=$1 AND pf.source != 'acompte_application' AND pf.deleted_at IS NULL
 
         UNION ALL
         SELECT date_acompte::timestamp,

@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { factureFournisseurService } from '../services/FactureFournisseurService';
 import { successResponse, paginatedResponse } from '../utils/response';
-import { businessStatusOf } from '../utils/errors';
+import { respondWithError } from '../utils/errors';
 
 export class FactureFournisseurController {
   /**
@@ -109,27 +109,32 @@ export class FactureFournisseurController {
   static async recordPayment(req: Request, res: Response): Promise<void> {
     try {
       const { id } = req.params;
-      const { montant, methode_paiement, reference } = req.body;
+      const { montant, methode_paiement, reference, idempotency_key } = req.body;
 
       if (!montant || !methode_paiement) {
         res.status(400).json({ success: false, error: 'Montant et méthode de paiement sont requis' });
         return;
       }
 
-      await factureFournisseurService.recordPayment(
+      const paiement = await factureFournisseurService.recordPayment(
         parseInt(id),
         montant,
         methode_paiement,
         reference,
         req.user?.id,
-        req
+        req,
+        idempotency_key
       );
 
-      successResponse(res, null, 'Paiement enregistré avec succès');
+      // Renvoi d'une même clé (double clic, rejeu après coupure) : rien n'a été payé deux fois.
+      successResponse(
+        res,
+        paiement,
+        paiement.idempotent ? 'Ce paiement a déjà été enregistré.' : 'Paiement enregistré avec succès'
+      );
     } catch (error: any) {
-      const status = businessStatusOf(error);
-      if (!status) console.error('FactureFournisseurController:', error);
-      res.status(status ?? 500).json({ success: false, error: status ? error.message : 'Erreur serveur' });
+      // Code métier (FACTURE_ANNULEE, CLE_PAIEMENT_DEJA_UTILISEE) avec le message.
+      respondWithError(res, error, 'FactureFournisseurController.recordPayment', 'Erreur serveur');
     }
   }
 

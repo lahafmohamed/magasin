@@ -600,7 +600,8 @@ describe('Dashboard — hub dépôt', () => {
     expect(cardHeading('Stock bas au dépôt 9')).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'À faire' })).not.toBeInTheDocument();
     // L'indication de l'ancienne tuile passe au sous-titre de la carte.
-    expect(screen.getByText('Validées ou expédiées, les plus anciennes d’abord')).toBeInTheDocument();
+    // Lot 16-B : une commande à réceptionner est envoyée ou reçue en partie.
+    expect(screen.getByText('Envoyées ou reçues en partie, les plus anciennes d’abord')).toBeInTheDocument();
     // Le lien filtré de l'ancienne tuile devient le « Tout voir » de la carte : SON dépôt.
     expect(seeAll('produits en stock bas au dépôt')).toHaveAttribute('href', '/inventaire?low_stock=true&location_id=2');
     // Carte « Stock bas » : la quantité porte l'alerte, seule la rupture garde sa pastille.

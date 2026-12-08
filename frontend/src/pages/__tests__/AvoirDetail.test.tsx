@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import AvoirDetail from '../AvoirDetail';
@@ -15,11 +15,18 @@ vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }));
 
+// « Annuler l’avoir » passe par useConfirm() : la réponse est choisie par chaque test.
+const confirmSpy = vi.hoisted(() => vi.fn());
+vi.mock('@/components/ui/confirm-dialog', () => ({
+  useConfirm: () => confirmSpy,
+}));
+
 vi.mock('../../services/api', () => ({
   creditNoteService: {
     getById: vi.fn(),
     applyToFacture: vi.fn(),
     refund: vi.fn(),
+    updateStatut: vi.fn(),
     downloadPdf: vi.fn().mockResolvedValue(undefined),
   },
   factureService: { getAll: vi.fn() },
@@ -29,6 +36,8 @@ vi.mock('../../services/api', () => ({
 
 import { toast } from 'sonner';
 import { caisseService, creditNoteService, factureService } from '../../services/api';
+import { reinitialiserReseauPourTests } from '../../hooks/useNetworkStatus';
+import { APRES_COUPURE } from '../../utils/apresCoupure';
 
 const mocked = <T,>(fn: T) => fn as unknown as ReturnType<typeof vi.fn>;
 
@@ -659,5 +668,169 @@ describe('AvoirDetail — utiliser un avoir entamé (lot 05-B)', () => {
     await user.click(screen.getByRole('button', { name: 'Plus d’actions' }));
     await screen.findByRole('menuitem', { name: 'Télécharger le PDF' });
     expect(screen.queryByRole('menuitem', { name: 'Rembourser l’avoir' })).not.toBeInTheDocument();
+  });
+});
+
+describe('AvoirDetail — annuler l’avoir (lot 1 ventes)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    auth.user = { id: 2, role: 'manager' };
+    reinitialiserReseauPourTests(true);
+    APRES_COUPURE.delaiMs = 0;
+    APRES_COUPURE.attenteReseauMs = 50;
+    mocked(creditNoteService.updateStatut).mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    // La page est encore montée : le retour du réseau la fait se redessiner.
+    act(() => reinitialiserReseauPourTests(true));
+  });
+
+  /** Ouvre « Plus d’actions » et renvoie l'entrée « Annuler l’avoir », ou null. */
+  async function cancelMenuItem(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(await screen.findByRole('button', { name: 'Plus d’actions' }));
+    await screen.findByRole('menuitem', { name: 'Télécharger le PDF' });
+    return screen.queryByRole('menuitem', { name: 'Annuler l’avoir' });
+  }
+
+  it('avoir validé jamais utilisé : confirmation qui dit la perte du crédit, puis PATCH annule et fiche relue', async () => {
+    const user = userEvent.setup();
+    mocked(creditNoteService.getById)
+      .mockResolvedValueOnce(avoir())
+      .mockResolvedValue(avoir({ statut: 'annule' }));
+    confirmSpy.mockResolvedValue(true);
+    renderPage();
+
+    const item = await cancelMenuItem(user);
+    expect(item).not.toBeNull();
+    await user.click(item!);
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    const options = confirmSpy.mock.calls[0][0];
+    expect(options).toMatchObject({
+      title: 'Annuler l’avoir AVOIR-2026-00004 ?',
+      confirmLabel: 'Annuler l’avoir',
+      cancelLabel: 'Garder l’avoir',
+      destructive: true,
+    });
+    expect(sansInsecables(options.description)).toBe(
+      'Pharmacie de l’Indénié ne pourra plus utiliser les 40 000 FCFA de cet avoir. L’annulation est définitive.'
+    );
+    await waitFor(() => expect(creditNoteService.updateStatut).toHaveBeenCalledWith(4, 'annule'));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Avoir AVOIR-2026-00004 annulé'));
+    // La fiche est relue : l'avoir annulé n'offre plus ni déduction ni annulation.
+    await waitFor(() => expect(creditNoteService.getById).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Déduire d’une facture' })).not.toBeInTheDocument());
+    expect(await cancelMenuItem(user)).toBeNull();
+  });
+
+  it('avoir entamé : la confirmation dit quelle facture redevient due, le succès aussi', async () => {
+    const user = userEvent.setup();
+    mocked(creditNoteService.getById).mockResolvedValue(avoirEntame());
+    confirmSpy.mockResolvedValue(true);
+    renderPage('/avoirs/9');
+
+    await user.click((await cancelMenuItem(user))!);
+    const description = sansInsecables(confirmSpy.mock.calls[0][0].description);
+    expect(description).toBe(
+      'Ses déductions sont défaites : la facture FAC-2026-00209 (19 500 FCFA) redevient due. CompuServices SARL ne pourra plus utiliser cet avoir. L’annulation est définitive.'
+    );
+    await waitFor(() => expect(creditNoteService.updateStatut).toHaveBeenCalledWith(9, 'annule'));
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    expect(sansInsecables(mocked(toast.success).mock.calls[0][0])).toBe(
+      'Avoir AVOIR-2026-00009 annulé : la facture FAC-2026-00209 (19 500 FCFA) redevient due'
+    );
+  });
+
+  it('garder l’avoir : rien ne part', async () => {
+    const user = userEvent.setup();
+    mocked(creditNoteService.getById).mockResolvedValue(avoir());
+    confirmSpy.mockResolvedValue(false);
+    renderPage();
+    await user.click((await cancelMenuItem(user))!);
+    await waitFor(() => expect(confirmSpy).toHaveBeenCalledTimes(1));
+    expect(creditNoteService.updateStatut).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('refus du serveur : sa phrase s’affiche, jamais un succès', async () => {
+    const user = userEvent.setup();
+    mocked(creditNoteService.getById).mockResolvedValue(avoirEntame());
+    confirmSpy.mockResolvedValue(true);
+    mocked(creditNoteService.updateStatut).mockRejectedValue(
+      erreurServeur(409, 'L’avoir AVOIR-2026-00009 a déjà été utilisé : son statut ne change plus.', 'AVOIR_DEJA_UTILISE')
+    );
+    renderPage('/avoirs/9');
+    await user.click((await cancelMenuItem(user))!);
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith('L’avoir AVOIR-2026-00009 a déjà été utilisé : son statut ne change plus.')
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('pas proposé pour un avoir remboursé, imputé avant le lot 05-B, annulé, ni à un rôle que l’API refuse', async () => {
+    mocked(creditNoteService.getById).mockResolvedValue(
+      avoirEntame({ montant_rembourse: '5000', reste: 20500, remboursable: 20500 })
+    );
+    const vue = renderPage('/avoirs/9');
+    expect(await cancelMenuItem(userEvent.setup())).toBeNull();
+    vue.unmount();
+
+    // Imputé par un acompte né de l'avoir (avant le lot 05-B) : 409 AVOIR_DEJA_UTILISE certain.
+    mocked(creditNoteService.getById).mockResolvedValue(
+      avoirEntame({
+        imputations: [
+          {
+            paiement_id: 78,
+            facture_id: 209,
+            numero_facture: 'FAC-2026-00209',
+            montant: 19500,
+            date: '2026-11-02T09:00:00',
+            ancienne: true,
+          },
+        ],
+      })
+    );
+    const vueAncienne = renderPage('/avoirs/9');
+    expect(await cancelMenuItem(userEvent.setup())).toBeNull();
+    vueAncienne.unmount();
+
+    mocked(creditNoteService.getById).mockResolvedValue(avoir({ statut: 'annule' }));
+    const vue2 = renderPage();
+    expect(await cancelMenuItem(userEvent.setup())).toBeNull();
+    vue2.unmount();
+
+    auth.user = { id: 5, role: 'magasin_staff' };
+    mocked(creditNoteService.getById).mockResolvedValue(avoir());
+    renderPage();
+    expect(await cancelMenuItem(userEvent.setup())).toBeNull();
+  });
+
+  it('hors ligne : l’entrée est grisée et rien ne part', async () => {
+    const user = userEvent.setup();
+    mocked(creditNoteService.getById).mockResolvedValue(avoir());
+    confirmSpy.mockResolvedValue(true);
+    reinitialiserReseauPourTests(false);
+    renderPage();
+    const item = await cancelMenuItem(user);
+    expect(item).toHaveAttribute('aria-disabled', 'true');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(creditNoteService.updateStatut).not.toHaveBeenCalled();
+  });
+
+  it('coupure pendant l’annulation : l’avoir est relu, annulé → succès sans second envoi', async () => {
+    const user = userEvent.setup();
+    mocked(creditNoteService.getById)
+      .mockResolvedValueOnce(avoir())
+      .mockResolvedValue(avoir({ statut: 'annule' }));
+    confirmSpy.mockResolvedValue(true);
+    mocked(creditNoteService.updateStatut).mockRejectedValue({ code: 'ERR_NETWORK', message: 'Network Error' });
+    renderPage();
+    await user.click((await cancelMenuItem(user))!);
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith('Avoir AVOIR-2026-00004 bien annulé malgré la coupure')
+    );
+    expect(creditNoteService.updateStatut).toHaveBeenCalledTimes(1);
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });

@@ -213,20 +213,32 @@ function ReceptionForm({
   const [couts, setCouts] = useState<Record<string, string>>({});
   // Lot 17-A : une clé par saisie, gardée tant que la réception n'est pas enregistrée.
   const cleSaisie = useRef(nouvelleCleReception());
+  // R2-01 : numéro de la dernière lecture de la commande, et si une lecture a déjà été affichée.
+  const derniereLecture = useRef(0);
+  const lectureAppliquee = useRef(false);
 
   const loadOrder = useCallback(
     async (opts: { keepInput?: boolean; location?: string } = {}) => {
+      // Lot 17-B (R2-01) : seule la lecture la plus récente s'applique. Au
+      // montage, la lecture sans emplacement et celle de l'emplacement choisi
+      // partent presque ensemble ; si la première répondait en dernier, elle
+      // affichait le coût moyen du principal sous le nom de l'emplacement choisi.
+      const numero = ++derniereLecture.current;
+      // Rien encore à l'écran : la saisie à garder est le brouillon, pas l'état vide.
+      const garder = !!opts.keepInput && lectureAppliquee.current;
       setLoading(true);
       setError(null);
       try {
         const destination = Number(opts.location ?? '') || null;
         const detail = (await receptionService.getOrderDetails(orderId, destination)) as OrderDetail;
+        if (numero !== derniereLecture.current) return;
+        lectureAppliquee.current = true;
         setOrder(detail);
         setCouts((prev) => {
           const next: Record<string, string> = {};
           for (const l of detail.lignes) {
             const prix = toNumber(l.prix_unitaire);
-            next[l.id] = opts.keepInput && prev[l.id] !== undefined ? prev[l.id] : prix !== null ? String(prix) : '';
+            next[l.id] = garder && prev[l.id] !== undefined ? prev[l.id] : prix !== null ? String(prix) : '';
           }
           return next;
         });
@@ -234,19 +246,20 @@ function ReceptionForm({
           const next: Record<string, string> = {};
           for (const l of detail.lignes) {
             const reste = resteOf(l);
-            const kept = opts.keepInput ? prev[l.id] : draft?.quantities?.[l.id];
+            const kept = garder ? prev[l.id] : draft?.quantities?.[l.id];
             const keptN = parseQty(kept);
             // Saisie conservée tant qu'elle reste dans le plafond ; sinon le reste.
             next[l.id] = keptN !== null && keptN >= 0 && keptN <= reste ? String(keptN) : String(reste);
           }
           return next;
         });
-        if (!opts.keepInput && draft?.quantities && Object.keys(draft.quantities).length > 0) setRestored(true);
+        if (!garder && draft?.quantities && Object.keys(draft.quantities).length > 0) setRestored(true);
       } catch (err) {
+        if (numero !== derniereLecture.current) return;
         setOrder(null);
         setError(err);
       } finally {
-        setLoading(false);
+        if (numero === derniereLecture.current) setLoading(false);
       }
     },
     // Le brouillon n'est lu qu'au montage (clé par commande) : pas une dépendance.
@@ -491,7 +504,12 @@ function ReceptionForm({
         focusOnMount
       >
         <Card>
-          <QueryErrorState error={error} title="Impossible de charger la commande" onRetry={() => void loadOrder()} />
+          {/* Relire pour l'emplacement choisi (coût moyen du site, lot 17-B) en gardant la saisie (17-A). */}
+          <QueryErrorState
+            error={error}
+            title="Impossible de charger la commande"
+            onRetry={() => void loadOrder({ keepInput: true, location: locationId })}
+          />
         </Card>
       </PageShell>
     );
@@ -794,7 +812,8 @@ function ReceptionForm({
               <Money value={receivedValue} />
             </>
           )}
-          {completesOrder ? ' · commande soldée' : ' · reliquat à recevoir'}
+          {/* Lot 16-B : « soldée » veut dire close avec un reste non venu ; ici tout arrive. */}
+          {completesOrder ? ' · commande reçue en entier' : ' · reliquat à recevoir'}
         </p>
         <div className="flex flex-wrap gap-2 sm:flex-nowrap">
           <Button type="button" variant="outline" size="touch" onClick={() => void discard()} disabled={submitting}>
@@ -957,7 +976,7 @@ export default function Receptions() {
             emptyDescription={
               search.trim()
                 ? 'Vérifiez le numéro de commande ou le nom du fournisseur'
-                : 'Les commandes fournisseur validées ou expédiées apparaîtront ici'
+                : 'Les commandes fournisseur envoyées ou reçues en partie apparaîtront ici'
             }
           >
             <ResponsiveTable

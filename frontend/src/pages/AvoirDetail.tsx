@@ -43,11 +43,14 @@ import { DocumentPrint } from '@/components/ui/print-layout';
 import { PrintPreview, usePrintFormat } from '@/components/ui/print-preview';
 import { DocumentLifecycle } from '@/components/ui/document-lifecycle';
 import { PageLoading, Spinner } from '@/components/ui/loading';
+import { useConfirm } from '@/components/ui/confirm-dialog';
 import { useAuth } from '@/lib/AuthContext';
 import { useRouteAccess } from '@/hooks/useRouteAccess';
+import { useNetworkStatus } from '@/hooks/useNetworkStatus';
 import { formatCurrency, formatDate, formatDateTime, formatNumber, toNumber } from '@/utils/format';
 import { formatAvoirType } from '@/utils/avoirTypes';
-import { getErrorCode, getErrorMessage } from '@/utils/errors';
+import { getErrorCode, getErrorMessage, HORS_LIGNE_ECRITURE, issueIncertaine } from '@/utils/errors';
+import { verifierApresCoupure } from '@/utils/apresCoupure';
 import {
   PAYMENT_METHOD_OPTIONS,
   paymentMethodPhrase,
@@ -78,6 +81,25 @@ const METHOD_OPTIONS = PAYMENT_METHOD_OPTIONS.map((o) => ({ ...o, icon: METHODES
 
 const REFUND_ERROR = 'Le remboursement n’a pas pu être enregistré. Réessayez ; si le problème persiste, prévenez l’administrateur.';
 const APPLY_ERROR = 'L’avoir n’a pas pu être déduit. Réessayez ; si le problème persiste, prévenez l’administrateur.';
+const CANCEL_ERROR = 'Impossible d’annuler l’avoir. Réessayez.';
+
+/**
+ * Statuts qu'on annule (`TRANSITIONS_AVOIR` du serveur). Un avoir « utilisé »
+ * par ses seules déductions s'annule aussi : ses déductions se défont.
+ */
+const STATUTS_ANNULABLES = ['brouillon', 'valide', 'utilise'];
+
+/** « la facture FAC-1 (10 000 FCFA) » ou « les factures FAC-1 (…) et FAC-2 (…) ». */
+function facturesDeduites(imputations: AvoirImputation[]): { texte: string; plusieurs: boolean } {
+  const parFacture = new Map<string, number>();
+  for (const i of imputations) {
+    parFacture.set(i.numero_facture, (parFacture.get(i.numero_facture) ?? 0) + (toNumber(i.montant) ?? 0));
+  }
+  const morceaux = [...parFacture].map(([numero, montant]) => `${numero} (${formatCurrency(montant)})`);
+  if (morceaux.length <= 1) return { texte: `la facture ${morceaux[0] ?? ''}`.trim(), plusieurs: false };
+  const derniere = morceaux.pop();
+  return { texte: `les factures ${morceaux.join(', ')} et ${derniere}`, plusieurs: true };
+}
 
 /** Séparateur de la ligne d'en-tête : l'insécable garde « · » avec ce qui le précède, la ligne ne coupe qu'après. */
 const SEP = '\u00A0· ';
@@ -134,9 +156,12 @@ type Evenement =
 export default function AvoirDetail() {
   const { id } = useParams<{ id: string }>();
   const canOpen = useRouteAccess();
+  const confirm = useConfirm();
+  const { online } = useNetworkStatus();
   const { user } = useAuth();
   const canManage = MANAGER_ROLES.includes(user?.role ?? '');
   const [avoir, setAvoir] = useState<AvoirDetailData | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [showPrintLayout, setShowPrintLayout] = useState(false);
@@ -361,6 +386,79 @@ export default function AvoirDetail() {
     }
   };
 
+  // ===== Annulation (gérant, administrateur) =====
+  /**
+   * Annule l'avoir : définitif. Ses déductions se défont dans la même
+   * transaction (les factures redeviennent dues). Le serveur refuse un avoir
+   * remboursé, même en partie (l'action n'est alors pas proposée), ou imputé
+   * avant le lot 05-B : son message s'affiche tel quel.
+   */
+  const handleCancel = async () => {
+    if (!avoir || cancelling) return;
+    if (!online) {
+      toast.error(HORS_LIGNE_ECRITURE);
+      return;
+    }
+    const numeroAvoir = avoir.numero_avoir || `n° ${avoir.id}`;
+    const nomClient = `${avoir.client_nom ?? ''} ${avoir.client_prenom ?? ''}`.trim() || 'Le client';
+    const { total: montant, reste: restant } = montantsDe(avoir);
+    const deductions = (avoir.imputations ?? []).filter((i) => !i.ancienne);
+    const deduites = deductions.length > 0 ? facturesDeduites(deductions) : null;
+    let consequence: string;
+    if (avoir.statut === 'brouillon') {
+      consequence = `L’avoir de ${formatCurrency(montant)} ne sera jamais validé : ${nomClient} ne pourra pas s’en servir.`;
+    } else if (deduites) {
+      consequence = `Ses déductions sont défaites : ${deduites.texte} ${deduites.plusieurs ? 'redeviennent dues' : 'redevient due'}. ${nomClient} ne pourra plus utiliser cet avoir.`;
+    } else {
+      consequence = `${nomClient} ne pourra plus utiliser les ${formatCurrency(restant)} de cet avoir.`;
+    }
+    const ok = await confirm({
+      title: `Annuler l’avoir ${numeroAvoir} ?`,
+      description: `${consequence} L’annulation est définitive.`,
+      confirmLabel: 'Annuler l’avoir',
+      cancelLabel: 'Garder l’avoir',
+      destructive: true,
+    });
+    if (!ok) return;
+    const succes = deduites
+      ? `Avoir ${numeroAvoir} annulé : ${deduites.texte} ${deduites.plusieurs ? 'redeviennent dues' : 'redevient due'}`
+      : `Avoir ${numeroAvoir} annulé`;
+    setCancelling(true);
+    try {
+      await creditNoteService.updateStatut(avoir.id, 'annule');
+      toast.success(succes);
+      void loadAvoir();
+    } catch (err) {
+      if (!issueIncertaine(err)) {
+        // Refus du serveur (remboursé, ancienne imputation, période close…) : sa phrase.
+        toast.error(getErrorMessage(err, CANCEL_ERROR));
+        if (getErrorCode(err) === 'AVOIR_REMBOURSE') void loadAvoir();
+        return;
+      }
+      // Pas de réponse : l'avoir est relu avant de conclure.
+      try {
+        const verdict = await verifierApresCoupure(async () => {
+          const relu = (await creditNoteService.getById(avoir.id)) as AvoirDetailData | null;
+          return relu?.statut === 'annule' ? relu : null;
+        });
+        if (verdict.etat === 'fait') {
+          setAvoir(verdict.valeur);
+          toast.success(`Avoir ${numeroAvoir} bien annulé malgré la coupure`);
+        } else if (verdict.etat === 'pas_fait') {
+          toast.error('L’avoir n’a pas été annulé : la connexion a coupé avant. Réessayez.');
+        } else {
+          toast.error(
+            'La connexion est toujours coupée : impossible de savoir si l’avoir est annulé. Rechargez la page au retour du réseau avant de réessayer.'
+          );
+        }
+      } catch (e) {
+        toast.error(getErrorMessage(e, 'Impossible de vérifier l’avoir. Rechargez la page avant de réessayer.'));
+      }
+    } finally {
+      setCancelling(false);
+    }
+  };
+
   if (loading && !avoir) {
     return (
       <PageShell title="Avoir" backTo="/avoirs" width="wide">
@@ -548,9 +646,26 @@ export default function AvoirDetail() {
   // Une action principale (déduire), « Imprimer » à côté ; le remboursement,
   // plus rare, rejoint le PDF dans « Plus d’actions ». Il n'est proposé que
   // si l'avoir se rembourse (l'API refuse sinon).
+  // Lot 05-B : un avoir remboursé, même en partie, ne s'annule plus (409
+  // AVOIR_REMBOURSE), ni un avoir imputé avant le lot — ses déductions ne sont
+  // pas toutes des paiements « avoir », le serveur compare leur somme au
+  // montant imputé (409 AVOIR_DEJA_UTILISE). L'action n'est alors pas
+  // proposée. Hors ligne, grisée : le bandeau « Hors ligne » dit pourquoi.
+  const sommeDeductions = imputations
+    .filter((i) => !i.ancienne)
+    .reduce((somme, i) => somme + (toNumber(i.montant) ?? 0), 0);
+  const imputeAvantLot = Math.abs(sommeDeductions - impute) >= 0.01;
+  const canCancel =
+    canManage && STATUTS_ANNULABLES.includes(avoir.statut) && rembourse <= 0 && !imputeAvantLot;
   const moreActions: Array<PageHeaderMenuAction | false> = [
     { label: 'Télécharger le PDF', icon: Download, onSelect: () => void downloadPdf() },
     canRefund && { label: 'Rembourser l’avoir', icon: Banknote, onSelect: openRefund },
+    canCancel && {
+      label: 'Annuler l’avoir',
+      destructive: true,
+      disabled: cancelling || !online,
+      onSelect: () => void handleCancel(),
+    },
   ];
 
   return (

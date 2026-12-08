@@ -24,6 +24,8 @@ router.get('/top-products', FactureController.getTopProducts);
 router.get('/top-clients', FactureController.getTopClients);
 // Lot 07-A : « cette vente est-elle passée ? » après une coupure (utilisé par 29-B).
 router.get('/comptoir/:cle', authorize('admin', 'manager', 'magasin_staff', 'caissier'), FactureController.getVenteComptoir);
+// « Nouvelle facture » : cette facture est-elle passée ? (relue après une coupure).
+router.get('/par-cle/:cle', authorize('admin', 'manager', 'magasin_staff', 'caissier'), FactureController.getParCle);
 router.get('/:id', FactureController.getById);
 router.get('/:id/pdf', FactureController.generatePDF);
 router.post('/', authorize('admin', 'manager', 'magasin_staff', 'caissier'), validateBody(createFactureSchema), FactureController.create);

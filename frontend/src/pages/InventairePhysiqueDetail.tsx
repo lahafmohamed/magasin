@@ -39,7 +39,7 @@ import {
 } from '@/components/ui/dialog';
 import StatusBadge from '@/components/StatusBadge';
 import { getErrorCode, getErrorMessage, HORS_LIGNE_ECRITURE, issueIncertaine } from '@/utils/errors';
-import { useNetworkStatus } from '@/hooks/useNetworkStatus';
+import { estEnLigne, useNetworkStatus } from '@/hooks/useNetworkStatus';
 import { downloadCsv } from '@/utils/csv';
 import { MINUS, formatCurrency, formatDate, formatDateTime, formatNumber, formatSignedCurrency } from '@/utils/format';
 
@@ -48,6 +48,14 @@ const LIMIT = 50;
 const RELECTURE_MS = 10_000;
 /** Relecture de l'en-tête après une rafale de comptages. */
 const ENTETE_APRES_MS = 800;
+/**
+ * Filet de la file de scans : tant qu'elle n'est pas vide sans envoi en cours
+ * (coupure), elle est relancée à ce rythme — au cas où le retour du réseau
+ * aurait échappé à l'effet `online`. Hors ligne, la relance ne fait rien.
+ */
+const REPRISE_MS = 3_000;
+/** Scans refusés montrés ; les plus anciens sont seulement comptés. */
+const REFUS_AFFICHES = 5;
 const FILTRES: ReadonlyArray<{ value: InventaireFiltreLignes; label: string; ecarts?: boolean }> = [
   { value: 'tous', label: 'Tous' },
   { value: 'a_compter', label: 'À compter' },
@@ -241,11 +249,17 @@ function ValiderDialog({
   open,
   onOpenChange,
   onValidated,
+  scansEnFile,
 }: {
   inventaire: Inventaire;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onValidated: () => void;
+  /**
+   * Scans de cet écran pas encore enregistrés. Valider avant leur envoi les
+   * ferait refuser par un inventaire clos : autant d'articles sortis du stock.
+   */
+  scansEnFile: number;
 }) {
   const [nonComptes, setNonComptes] = useState<'ignorer' | 'zero'>('ignorer');
   const [submitting, setSubmitting] = useState(false);
@@ -264,6 +278,8 @@ function ValiderDialog({
 
   const restants = inventaire.nb_lignes - inventaire.nb_comptees;
   const rienAValider = inventaire.nb_comptees === 0 && (restants === 0 || nonComptes === 'ignorer');
+  // La file vidée, l'aperçu est recalculé : il compte les scans arrivés entre-temps.
+  const fileVide = scansEnFile === 0;
 
   useEffect(() => {
     if (!open || rienAValider) {
@@ -289,7 +305,7 @@ function ValiderDialog({
     return () => {
       ignore = true;
     };
-  }, [open, rienAValider, inventaire.id, nonComptes, reloadKey]);
+  }, [open, rienAValider, inventaire.id, nonComptes, reloadKey, fileVide]);
 
   const aRecompter = refusRecompter ?? apercu?.a_recompter ?? [];
   const ancien = joursDepuis(apercu?.plus_ancien_comptage ?? null);
@@ -411,6 +427,14 @@ function ValiderDialog({
           {rienAValider && (
             <p className="text-warning-700">Aucun produit n’est compté : il n’y a rien à valider.</p>
           )}
+
+          {!fileVide && (
+            <p className="text-warning-700">
+              {scansEnFile === 1
+                ? '1 scan n’est pas encore enregistré : attendez son envoi pour valider.'
+                : `${formatNumber(scansEnFile)} scans ne sont pas encore enregistrés : attendez leur envoi pour valider.`}
+            </p>
+          )}
         </div>
 
         <DialogFooter className="gap-2 sm:gap-0">
@@ -421,7 +445,7 @@ function ValiderDialog({
             type="button"
             size="touch"
             className="gap-2"
-            disabled={submitting || rienAValider || apercuLoading || !apercu || aRecompter.length > 0}
+            disabled={submitting || rienAValider || apercuLoading || !apercu || aRecompter.length > 0 || !fileVide}
             onClick={() => void submit()}
           >
             {submitting && <Spinner />}
@@ -437,12 +461,26 @@ function ValiderDialog({
 // Page
 // ---------------------------------------------------------------------------
 
-type ScanFeedback = { kind: 'ok' | 'erreur'; text: string } | null;
-
-/** Lot 29-B : un scan parti sans réponse, renvoyé avec la même clé au retour du réseau. */
-interface ScanEnAttente {
+/**
+ * Un passage du lecteur accepté par le champ, en attente de sa réponse. La
+ * file part dans l'ordre, un envoi à la fois : la douchette n'attend jamais le
+ * serveur, et aucun passage n'est perdu ni collé au suivant dans le champ.
+ */
+interface ScanEnFile {
+  /** L'inventaire du scan : l'écran a pu passer à un autre depuis. */
+  inventaireId: number;
   code: string;
+  /** Lots 29-B / 12-C : la clé du passage, reprise à chaque renvoi — jamais compté deux fois. */
   cle: string;
+  /** Lot 29-B : parti sans réponse (coupure), peut-être déjà compté ; renvoyé avec la même clé. */
+  incertain: boolean;
+}
+
+/** Un passage refusé par le serveur, ou arrivé hors ligne : il n'est pas compté. */
+interface ScanRefuse {
+  cle: string;
+  code: string;
+  motif: string;
 }
 
 function nouvelleCleScan(): string {
@@ -451,6 +489,12 @@ function nouvelleCleScan(): string {
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
   return `scan-${random}`;
+}
+
+function texteScan(ligne: InventaireLigne, apresCoupure: boolean): string {
+  return `${ligne.produit_nom} : ${plural(ligne.quantite_comptee ?? 0, 'compté', 'comptés')}${
+    ligne.ajoutee_a_la_feuille ? ' — ajouté à la feuille' : ''
+  }${apresCoupure ? ' (scan confirmé après la coupure)' : ''}`;
 }
 
 export default function InventairePhysiqueDetail() {
@@ -478,11 +522,17 @@ export default function InventairePhysiqueDetail() {
   const [exporting, setExporting] = useState(false);
 
   const [code, setCode] = useState('');
-  const [scanning, setScanning] = useState(false);
-  const [feedback, setFeedback] = useState<ScanFeedback>(null);
   const scanRef = useRef<HTMLInputElement>(null);
-  const [enAttente, setEnAttente] = useState<ScanEnAttente[]>([]);
-  const renvoiEnCours = useRef(false);
+  // Le dernier scan compté, et les scans refusés : ceux-ci restent jusqu'à ce
+  // que l'opérateur les efface — en rafale, le succès suivant arrive aussitôt.
+  const [confirme, setConfirme] = useState<string | null>(null);
+  const [refus, setRefus] = useState<ScanRefuse[]>([]);
+  // La file vit dans une référence, lue par le consommateur entre deux rendus ;
+  // l'état n'en garde que les comptes affichés.
+  const file = useRef<ScanEnFile[]>([]);
+  const [etatFile, setEtatFile] = useState({ aEnvoyer: 0, nonConfirmes: 0 });
+  const envoiEnCours = useRef(false);
+  const repriseMinuteur = useRef<number | null>(null);
   const { online } = useNetworkStatus();
 
   // Filtre, recherche et page vivent dans l'adresse.
@@ -671,73 +721,127 @@ export default function InventairePhysiqueDetail() {
     }
   };
 
-  const texteScan = (ligne: InventaireLigne, apresCoupure = false) =>
-    `${ligne.produit_nom} : ${plural(ligne.quantite_comptee ?? 0, 'compté', 'comptés')}${
-      ligne.ajoutee_a_la_feuille ? ' — ajouté à la feuille' : ''
-    }${apresCoupure ? ' (scan confirmé après la coupure)' : ''}`;
+  // ---- Scans en file ---------------------------------------------------
+  //
+  // Douchette : un passage toutes les fractions de seconde, un réseau parfois
+  // lent. Chaque passage vide le champ aussitôt et entre dans une file que le
+  // consommateur envoie dans l'ordre, un à la fois. Avant, un passage arrivé
+  // pendant l'envoi du précédent était ignoré ou collé à lui dans le champ :
+  // comptage trop bas, fausse démarque à la validation.
 
-  const scanner = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const value = code.trim();
-    if (!value || scanning || !online) return;
-    setScanning(true);
-    // Lot 29-B / 12-C : une clé par passage du lecteur. Renvoyé avec la même
-    // clé (coupure, renvoi du navigateur), le scan n'est compté qu'une fois.
-    const cle = nouvelleCleScan();
-    try {
-      const ligne = await inventaireService.compter(id, { code: value, quantite: 1, mode: 'ajouter', cle_client: cle });
-      setFeedback({ kind: 'ok', text: texteScan(ligne) });
-      setCode('');
-      apresComptage(ligne);
-    } catch (err) {
-      if (issueIncertaine(err)) {
-        // Pas de réponse : le scan est peut-être compté. Il part en attente et
-        // sera renvoyé avec sa clé au retour du réseau — jamais compté deux fois.
-        setEnAttente((list) => [...list, { code: value, cle }]);
-        setFeedback(null);
-        setCode('');
-      } else {
-        setFeedback({ kind: 'erreur', text: getErrorMessage(err, 'Le comptage n’a pas été enregistré. Réessayez.') });
-        scanRef.current?.select();
-      }
-    } finally {
-      setScanning(false);
-      scanRef.current?.focus();
-    }
-  };
-
-  // Réseau revenu : les scans en attente repartent, dans l'ordre, avec leur clé.
+  // Le consommateur survit aux rendus : il passe par ces références pour agir
+  // sur la page telle qu'elle est (inventaire, filtre et page affichés).
+  const apresComptageRef = useRef(apresComptage);
+  apresComptageRef.current = apresComptage;
+  const idCourant = useRef(id);
+  idCourant.current = id;
+  const monte = useRef(true);
   useEffect(() => {
-    if (!online || enAttente.length === 0 || renvoiEnCours.current) return;
-    renvoiEnCours.current = true;
-    const [premier] = enAttente;
-    void (async () => {
+    monte.current = true;
+    return () => {
+      monte.current = false;
+      if (repriseMinuteur.current !== null) window.clearTimeout(repriseMinuteur.current);
+      repriseMinuteur.current = null;
+    };
+  }, []);
+
+  const publierFile = useCallback(() => {
+    const nonConfirmes = file.current.filter((s) => s.incertain).length;
+    setEtatFile({ aEnvoyer: file.current.length - nonConfirmes, nonConfirmes });
+  }, []);
+
+  /**
+   * Envoie la file, un scan après l'autre, dans l'ordre. Un seul envoi à la
+   * fois ; hors ligne ou après un envoi resté sans réponse, la file s'arrête
+   * et repart au retour du réseau. Ne touche jamais au champ de scan ni au
+   * focus : l'opérateur continue de scanner, ou de saisir une case « Compté »,
+   * pendant qu'elle se vide. Page quittée pendant l'envoi : les scans en file
+   * partent tant que le réseau répond ; ceux qu'une coupure arrête sont abandonnés.
+   */
+  const viderFile = useCallback(
+    async function vider(): Promise<void> {
+      if (envoiEnCours.current) return;
+      envoiEnCours.current = true;
       try {
-        const ligne = await inventaireService.compter(id, {
-          code: premier.code,
-          quantite: 1,
-          mode: 'ajouter',
-          cle_client: premier.cle,
-        });
-        setFeedback({ kind: 'ok', text: texteScan(ligne, true) });
-        setEnAttente((list) => list.filter((s) => s.cle !== premier.cle));
-        apresComptage(ligne);
-      } catch (err) {
-        if (!issueIncertaine(err)) {
-          // Refus du serveur (code inconnu, inventaire clos) : le scan est perdu, on le dit.
-          setFeedback({
-            kind: 'erreur',
-            text: `Scan « ${premier.code} » non compté : ${getErrorMessage(err, 'le serveur l’a refusé.')}`,
-          });
-          setEnAttente((list) => list.filter((s) => s.cle !== premier.cle));
+        while (file.current.length > 0 && estEnLigne()) {
+          const scan = file.current[0];
+          let ligne: InventaireLigne;
+          try {
+            ligne = await inventaireService.compter(scan.inventaireId, {
+              code: scan.code,
+              quantite: 1,
+              mode: 'ajouter',
+              cle_client: scan.cle,
+            });
+          } catch (err) {
+            if (issueIncertaine(err)) {
+              // Pas de réponse : le scan est peut-être compté. Il reste en tête
+              // avec SA clé et la file s'arrête — renvoyé, il ne compte qu'une fois.
+              file.current[0] = { ...scan, incertain: true };
+              setConfirme(null);
+              publierFile();
+              break;
+            }
+            // Refus du serveur (code inconnu, inventaire clos…) : ce scan n'est
+            // pas compté. Il est nommé, et la file continue.
+            file.current.shift();
+            publierFile();
+            setRefus((liste) => [
+              ...liste,
+              { cle: scan.cle, code: scan.code, motif: getErrorMessage(err, 'Le serveur a refusé ce scan.') },
+            ]);
+            continue;
+          }
+          file.current.shift();
+          publierFile();
+          // Page quittée, ou autre inventaire affiché : le scan est compté, rien à montrer ici.
+          if (monte.current && scan.inventaireId === idCourant.current) {
+            setConfirme(texteScan(ligne, scan.incertain));
+            apresComptageRef.current(ligne);
+          }
         }
       } finally {
-        renvoiEnCours.current = false;
+        envoiEnCours.current = false;
+        // La reprise vient de l'effet `online` ; ce filet relance la file si le
+        // retour du réseau lui a échappé (coupure démentie avant le rendu).
+        if (file.current.length > 0 && monte.current && repriseMinuteur.current === null) {
+          repriseMinuteur.current = window.setTimeout(() => {
+            repriseMinuteur.current = null;
+            void vider();
+          }, REPRISE_MS);
+        }
       }
-    })();
-    // texteScan, apresComptage : stables pour cet inventaire.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [online, enAttente, id]);
+    },
+    [publierFile]
+  );
+
+  // Réseau revenu : la file repart là où elle s'était arrêtée, dans l'ordre.
+  useEffect(() => {
+    if (online) void viderFile();
+  }, [online, viderFile]);
+
+  const soumettreScan = () => {
+    const valeur = code.trim();
+    if (!valeur) return;
+    // Le champ se vide aussitôt : le passage suivant ne se colle pas à
+    // celui-ci, même si la réponse tarde.
+    setCode('');
+    scanRef.current?.focus();
+    if (!online) {
+      // Lot 29-B : rien ne s'écrit hors ligne. Le passage est refusé, nommé, et
+      // le champ reste libre au lieu d'accumuler les codes.
+      setRefus((liste) => [
+        ...liste,
+        { cle: nouvelleCleScan(), code: valeur, motif: 'Hors ligne : rescannez cet article au retour du réseau.' },
+      ]);
+      return;
+    }
+    // Lots 29-B / 12-C : une clé par passage du lecteur. Renvoyé avec la même
+    // clé (coupure, renvoi du navigateur), le scan n'est compté qu'une fois.
+    file.current.push({ inventaireId: id, code: valeur, cle: nouvelleCleScan(), incertain: false });
+    publierFile();
+    void viderFile();
+  };
 
   // ---- Actions d'en-tête ---------------------------------------------------
 
@@ -948,7 +1052,13 @@ export default function InventairePhysiqueDetail() {
       {enCours && (
         <Card>
           <CardContent inset="standalone">
-            <form onSubmit={scanner} className="space-y-2">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                soumettreScan();
+              }}
+              className="space-y-2"
+            >
               <Label htmlFor="inventaire-scan">Scanner un article</Label>
               <div className="flex gap-2">
                 <div className="relative flex-1">
@@ -963,19 +1073,21 @@ export default function InventairePhysiqueDetail() {
                     autoComplete="off"
                     value={code}
                     onChange={(e) => setCode(e.target.value)}
+                    onKeyDown={(e) => {
+                      // Entrée part d'ici, pas de l'envoi du formulaire : un navigateur
+                      // n'envoie pas un formulaire dont le bouton est désactivé (hors
+                      // ligne), et le code resterait dans le champ, collé au suivant.
+                      if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+                      e.preventDefault();
+                      soumettreScan();
+                    }}
                     placeholder="Code-barres ou référence"
                     aria-describedby="inventaire-scan-aide"
                     className="h-11 ps-9 font-mono sm:h-10"
                   />
                 </div>
-                <Button
-                  type="submit"
-                  variant="outline"
-                  size="touch"
-                  disabled={scanning || !code.trim() || !online}
-                  className="gap-2"
-                >
-                  {scanning && <Spinner />}
+                {/* Jamais désactivé pendant un envoi : le scan suivant entre dans la file. */}
+                <Button type="submit" variant="outline" size="touch" disabled={!code.trim() || !online}>
                   Compter 1
                 </Button>
               </div>
@@ -986,21 +1098,61 @@ export default function InventairePhysiqueDetail() {
                 {inventaire.comptage_aveugle && !voitEcarts && ' — comptage à l’aveugle : le stock attendu est masqué'}
               </p>
               {!online && <p className="text-sm text-warning-700">{HORS_LIGNE_ECRITURE}</p>}
-              {enAttente.length > 0 && (
+              {etatFile.nonConfirmes > 0 && (
                 <p role="status" className="text-sm text-warning-700">
-                  {plural(enAttente.length, 'scan non confirmé', 'scans non confirmés')} après une coupure :{' '}
+                  {plural(etatFile.nonConfirmes, 'scan non confirmé', 'scans non confirmés')} après une coupure :{' '}
                   {online ? 'renvoi en cours' : 'renvoi au retour du réseau'}, sans double comptage
                 </p>
               )}
-              {feedback?.kind === 'ok' && (
-                <p role="status" className="text-sm text-success-700">
-                  {feedback.text}
-                </p>
+              {(confirme || etatFile.aEnvoyer > 0) && (
+                // Le décompte partage la ligne de la confirmation : il paraît et
+                // disparaît à chaque scan sans faire sauter la feuille.
+                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                  {confirme && (
+                    <p role="status" className="text-sm text-success-700">
+                      {confirme}
+                    </p>
+                  )}
+                  {etatFile.aEnvoyer > 0 && (
+                    <p role="status" className="ms-auto text-xs text-muted-foreground">
+                      {online
+                        ? plural(etatFile.aEnvoyer, 'scan en cours…', 'scans en cours…')
+                        : `${plural(etatFile.aEnvoyer, 'scan en attente', 'scans en attente')} du réseau`}
+                    </p>
+                  )}
+                </div>
               )}
-              {feedback?.kind === 'erreur' && (
-                <p role="alert" className="text-sm text-danger-700">
-                  {feedback.text}
-                </p>
+              {refus.length > 0 && (
+                <div
+                  role="alert"
+                  className="space-y-1 rounded-md border border-danger-200 bg-danger-50 px-3 py-2 text-sm text-danger-700"
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="font-medium">{plural(refus.length, 'scan non compté', 'scans non comptés')}</p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="touch"
+                      onClick={() => {
+                        setRefus([]);
+                        // Le bouton disparaît avec la liste : le focus revient au champ de scan.
+                        scanRef.current?.focus();
+                      }}
+                    >
+                      Effacer la liste
+                    </Button>
+                  </div>
+                  <ul className="space-y-0.5">
+                    {refus.slice(-REFUS_AFFICHES).map((r) => (
+                      <li key={r.cle} className="break-words">
+                        <DocumentCode className="whitespace-normal">{r.code}</DocumentCode> : {r.motif}
+                      </li>
+                    ))}
+                  </ul>
+                  {refus.length > REFUS_AFFICHES && (
+                    <p>et {plural(refus.length - REFUS_AFFICHES, 'autre plus tôt', 'autres plus tôt')}</p>
+                  )}
+                </div>
               )}
             </form>
           </CardContent>
@@ -1135,6 +1287,7 @@ export default function InventairePhysiqueDetail() {
             void loadInventaire(true);
             void loadLignes(true);
           }}
+          scansEnFile={etatFile.aEnvoyer + etatFile.nonConfirmes}
         />
       )}
     </PageShell>

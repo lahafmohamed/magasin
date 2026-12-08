@@ -114,7 +114,7 @@ export default function Reapprovisionnement() {
       title: nbCommandes === 1 ? 'Créer 1 commande fournisseur ?' : `Créer ${nbCommandes} commandes fournisseur ?`,
       description: `${plural(selected.length, 'produit', 'produits')} pour ${formatCurrency(montantEstime)} ${
         selected.length > 1 ? 'seront commandés' : 'sera commandé'
-      } auprès de : ${fournisseurs}. Une commande est créée par fournisseur ; vous pourrez la valider ensuite.`,
+      } auprès de : ${fournisseurs}. Une commande est créée par fournisseur, en brouillon : marquez-la envoyée une fois transmise au fournisseur.`,
       confirmLabel: nbCommandes === 1 ? 'Créer la commande' : 'Créer les commandes',
     });
     if (!confirmed) return;

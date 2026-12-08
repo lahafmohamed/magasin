@@ -1529,13 +1529,13 @@ function DepotHub() {
             <QueueCard
               title="Commandes à réceptionner"
               count={pending.data ? pendingRows.length : undefined}
-              description="Validées ou expédiées, les plus anciennes d’abord"
+              description="Envoyées ou reçues en partie, les plus anciennes d’abord"
               action={<SeeAllLink to="/receptions" context="réceptions" />}
               query={pending}
               items={pendingItems}
               errorTitle="Impossible de charger les commandes à réceptionner"
               emptyTitle="Aucune commande à réceptionner"
-              emptyDescription="Les commandes fournisseur validées apparaîtront ici à leur arrivée"
+              emptyDescription="Les commandes fournisseur envoyées apparaîtront ici à leur arrivée"
             />
           )}
           {canOpen('/demandes') && (

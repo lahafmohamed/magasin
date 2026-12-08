@@ -293,6 +293,7 @@ export const createFactureSchema = z.strictObject({
     .nonnegative('La remise ne peut pas être négative.')
     .optional(),
   remise_globale_pct: remisePct.optional(),
+  idempotency_key: z.string().min(8).max(80).optional(),
 }).superRefine((data, ctx) => {
   if (data.tiers_id === undefined && data.client_id === undefined) {
     ctx.addIssue({
@@ -495,6 +496,7 @@ export const recordFactureFournisseurPaiementSchema = z.object({
   montant: z.coerce.number().positive('Montant doit être positif'),
   methode_paiement: paymentMethodEnum,
   reference: z.string().max(100).optional().or(z.literal('')),
+  idempotency_key: z.string().min(8).max(80).optional(),
 });
 
 // ============================================

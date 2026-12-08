@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useForm, useFieldArray, useWatch, Controller, type FieldErrors } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -25,6 +25,7 @@ import {
 } from '@/components/SalesFormParts';
 import { defaultLocationId, useLocationStock, useSalesLocations } from '@/components/useSalesStock';
 import { useDraft } from '@/hooks/useDraft';
+import { useNetworkStatus } from '@/hooks/useNetworkStatus';
 import { useOptionalAuth } from '@/lib/AuthContext';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -37,7 +38,15 @@ import { Money } from '@/components/ui/money';
 import { RequiredMark } from '@/components/ui/required-mark';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
-import { getErrorMessage } from '@/utils/errors';
+import {
+  getErrorCode,
+  getErrorMessage,
+  HORS_LIGNE_ECRITURE,
+  issueIncertaine,
+  VERIFICATION_EN_COURS,
+  VERIFICATION_IMPOSSIBLE,
+} from '@/utils/errors';
+import { verifierApresCoupure } from '@/utils/apresCoupure';
 import { formatPercent, toNumber } from '@/utils/format';
 import {
   computeSalesTotals,
@@ -155,6 +164,22 @@ function clientName(c: TiersPickerValue): string {
   return `${c.raison_sociale}${c.prenom ? ` ${c.prenom}` : ''}`;
 }
 
+/**
+ * Clé de la saisie (`facture-<uuid>`, 44 caractères) : un renvoi après une
+ * coupure ou un double clic retrouve la facture au lieu d'en créer une seconde.
+ */
+function nouvelleCleFacture(): string {
+  const c = globalThis.crypto as Crypto | undefined;
+  if (c?.randomUUID) return `facture-${c.randomUUID()}`;
+  return `facture-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/** Facture déjà enregistrée sous la clé, portée par le refus 409 `CLE_FACTURE_CONFLIT`. */
+function factureDuConflit(error: unknown): number | null {
+  const id = (error as { response?: { data?: { facture_id?: unknown } } } | null)?.response?.data?.facture_id;
+  return typeof id === 'number' && Number.isInteger(id) && id > 0 ? id : null;
+}
+
 export default function NouvelleFacture() {
   const navigate = useNavigate();
   const auth = useOptionalAuth();
@@ -165,6 +190,20 @@ export default function NouvelleFacture() {
   const [submitting, setSubmitting] = useState(false);
   const [clientDelai, setClientDelai] = useState<{ id: number; delai: string | null } | null>(null);
   const [lineAnnounce, setLineAnnounce] = useState('');
+  // Une clé par saisie, gardée après une erreur ou une coupure : le nouvel
+  // envoi repart avec elle, le serveur ne crée jamais deux factures.
+  const cleSaisie = useRef(nouvelleCleFacture());
+  // Après une coupure, la facture est relue par sa clé avant que l'envoi revienne.
+  const [verification, setVerification] = useState<'en_cours' | 'inconnu' | null>(null);
+  const { online } = useNetworkStatus();
+  // Une vérification qui finit après le départ de la page ne la quitte pas une seconde fois.
+  const monte = useRef(true);
+  useEffect(() => {
+    monte.current = true;
+    return () => {
+      monte.current = false;
+    };
+  }, []);
 
   const {
     control,
@@ -339,7 +378,58 @@ export default function NouvelleFacture() {
   // --- Envoi ---------------------------------------------------------------
   const onInvalid = (errs: FieldErrors<FactureFormValues>) => focusById(firstErrorId(errs, fields.length));
 
+  /**
+   * La connexion a coupé pendant l'envoi : le serveur a peut-être enregistré
+   * la facture. Elle est relue par sa clé (`GET /factures/par-cle/:cle`).
+   * Enregistrée → on l'ouvre ; absente → le formulaire est gardé, le nouvel
+   * envoi repart avec la même clé ; réseau toujours coupé → on revérifie à
+   * son retour.
+   */
+  const verifierFacture = async () => {
+    setVerification('en_cours');
+    try {
+      const verdict = await verifierApresCoupure(async () => {
+        try {
+          return await factureService.getParCle(cleSaisie.current);
+        } catch (e) {
+          if (getErrorCode(e) === 'FACTURE_ABSENTE') return null;
+          throw e;
+        }
+      });
+      if (verdict.etat === 'fait') {
+        // Le brouillon ne doit plus proposer de refaire cette facture, même
+        // si la page a été quittée pendant la vérification.
+        clear();
+        toast.success(`Facture bien enregistrée malgré la coupure : ${verdict.valeur.numero_facture}.`);
+        if (monte.current) {
+          navigate(`/factures/${verdict.valeur.id}`, { replace: true, state: { justCreated: true } });
+        }
+        return;
+      }
+      if (!monte.current) return;
+      if (verdict.etat === 'pas_fait') {
+        setVerification(null);
+        toast.error('Facture pas enregistrée : la connexion a coupé avant. Vos lignes sont gardées, créez-la de nouveau.');
+      } else {
+        setVerification('inconnu');
+      }
+    } catch (e) {
+      if (!monte.current) return;
+      setVerification(null);
+      toast.error(getErrorMessage(e, 'Impossible de vérifier la facture. Ouvrez la liste des factures avant de réessayer.'));
+    }
+  };
+
+  // Réseau revenu alors que la vérification n'avait pas pu conclure : on reprend.
+  const verifierFactureRef = useRef(verifierFacture);
+  verifierFactureRef.current = verifierFacture;
+  useEffect(() => {
+    if (online && verification === 'inconnu') void verifierFactureRef.current();
+  }, [online, verification]);
+
   const onValid = async (data: FactureFormValues) => {
+    // Hors ligne ou vérification en cours : rien ne part (le bouton est déjà grisé).
+    if (!online || verification !== null) return;
     // Le stock dépend de l'emplacement chargé en direct : vérifié ici, affiché
     // sous la quantité de chaque ligne concernée.
     const overstock = data.lignes.flatMap((l, i) => (l.quantite > l.stock_dispo ? [i] : []));
@@ -369,11 +459,43 @@ export default function NouvelleFacture() {
         })),
         ...(data.remise_globale > 0 ? { remise_globale: data.remise_globale } : {}),
         notes: data.notes.trim() || undefined,
+        idempotency_key: cleSaisie.current,
       });
+      // Lot 29-A : pas de « Facture créée » sans le numéro de la facture écrite.
+      // La clé est gardée : un nouvel envoi retrouve la facture si le serveur
+      // l'avait enregistrée.
+      if (typeof result?.id !== 'number') {
+        toast.error('Le serveur n’a pas confirmé la facture. Vérifiez la connexion puis réessayez.');
+        setSubmitting(false);
+        return;
+      }
       clear();
-      toast.success(`Facture ${result.numero_facture} créée`);
+      toast.success(
+        result.idempotent
+          ? `Facture ${result.numero_facture} déjà enregistrée`
+          : `Facture ${result.numero_facture} créée`
+      );
       navigate(`/factures/${result.id}`, { replace: true, state: { justCreated: true } });
     } catch (error) {
+      // Cette saisie a déjà donné une facture, avec d'autres lignes (modifiées
+      // après une coupure) : on ouvre la facture enregistrée. La clé n'est
+      // jamais renouvelée en silence.
+      if (getErrorCode(error) === 'CLE_FACTURE_CONFLIT') {
+        toast.error(getErrorMessage(error, 'Une facture est déjà enregistrée pour cette saisie.'));
+        const existante = factureDuConflit(error);
+        if (existante) {
+          navigate(`/factures/${existante}`, { replace: true });
+          return;
+        }
+        setSubmitting(false);
+        return;
+      }
+      // Pas de réponse ne veut pas dire « pas enregistrée » : on relit par la clé.
+      if (issueIncertaine(error)) {
+        setSubmitting(false);
+        void verifierFacture();
+        return;
+      }
       toast.error(getErrorMessage(error, 'Impossible de créer la facture. Vérifiez les lignes puis réessayez.'));
       setSubmitting(false);
     }
@@ -445,6 +567,14 @@ export default function NouvelleFacture() {
       {canSeeCost && totals.lines > 0 && (
         <MarginSummary margin={totals.margin} cost={totals.cost} marginPct={totals.marginPct} />
       )}
+      {/* Juste au-dessus de l'action : pourquoi elle est grisée. */}
+      {verification !== null ? (
+        <p role="status" className="text-sm text-warning-700">
+          {verification === 'en_cours' ? VERIFICATION_EN_COURS : VERIFICATION_IMPOSSIBLE}
+        </p>
+      ) : (
+        !online && <p className="text-sm text-warning-700">{HORS_LIGNE_ECRITURE}</p>
+      )}
     </>
   );
 
@@ -458,8 +588,9 @@ export default function NouvelleFacture() {
       summary={summary}
       total={totals.total}
       submitLabel="Créer la facture"
-      submittingLabel="Création de la facture…"
-      submitting={submitting}
+      submittingLabel={verification === 'en_cours' ? 'Vérification…' : 'Création de la facture…'}
+      submitting={submitting || verification === 'en_cours'}
+      submitDisabled={!online || verification !== null}
     >
       {/* Client */}
       <Card>

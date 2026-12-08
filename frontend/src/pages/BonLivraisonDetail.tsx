@@ -5,7 +5,9 @@ import { Download, FileCheck, FileText, Printer, Truck } from 'lucide-react';
 import { bonLivraisonService } from '@/services/api';
 import { formatCurrency, formatDate, formatNumber, formatPercent, toNumber } from '@/utils/format';
 import { lineGross } from '@/utils/salesPrice';
-import { getErrorMessage } from '@/utils/errors';
+import { getErrorMessage, HORS_LIGNE_ECRITURE, issueIncertaine } from '@/utils/errors';
+import { verifierApresCoupure } from '@/utils/apresCoupure';
+import { useNetworkStatus } from '@/hooks/useNetworkStatus';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import StatusBadge from '@/components/StatusBadge';
@@ -86,6 +88,12 @@ const qteLivree = (l: BonLigne) => toNumber(l.quantite_livree) ?? 0;
  */
 const qteSortie = (l: BonLigne) => toNumber(l.quantite_livree) ?? qteCommandee(l);
 const totalLigne = (l: BonLigne) => toNumber(l.total_ligne) ?? qteSortie(l) * (toNumber(l.prix_unitaire) ?? 0);
+/**
+ * Statuts qu'on annule (`TRANSITIONS_BL` du serveur) : à livrer (`valide`,
+ * ancien `brouillon`) et livré. Facturé et annulé ne bougent plus.
+ */
+const STATUTS_ANNULABLES = ['brouillon', 'valide', 'livre'];
+const plural = (n: number, un: string, plusieurs: string) => `${formatNumber(n)} ${n > 1 ? plusieurs : un}`;
 /** Lot 03-A : remise reprise du devis = livré × prix (au franc) − total de la ligne. */
 function remiseDeLigne(l: BonLigne): number {
   const pct = toNumber(l.remise_pct) ?? 0;
@@ -99,6 +107,7 @@ export default function BonLivraisonDetail() {
   const navigate = useNavigate();
   const confirm = useConfirm();
   const canOpen = useRouteAccess();
+  const { online } = useNetworkStatus();
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
@@ -190,6 +199,75 @@ export default function BonLivraisonDetail() {
     }
   };
 
+  /**
+   * Annuler le bon (gérant, administrateur, vendeur de la boutique — les rôles
+   * de la page). Un bon livré rend sa marchandise au stock de son emplacement ;
+   * un bon à livrer n'a rien sorti. Définitif : le serveur refuse ensuite tout
+   * changement (409), et son message s'affiche tel quel.
+   */
+  const handleCancel = async () => {
+    if (!bon) return;
+    if (!online) {
+      toast.error(HORS_LIGNE_ECRITURE);
+      return;
+    }
+    const livre = bon.statut === 'livre';
+    const unites = livre ? lignes.reduce((sum, l) => sum + (l.produit_id ? qteSortie(l) : 0), 0) : 0;
+    const stock = livre
+      ? unites > 0
+        ? `${plural(unites, 'unité revient', 'unités reviennent')} dans le stock ${bon.location_nom ? `de ${bon.location_nom}` : 'du magasin'}.`
+        : 'Aucune unité n’était sortie du stock : rien n’y revient.'
+      : 'La marchandise n’est pas sortie : le stock ne bouge pas.';
+    const devis = bon.devis_numero ? ` Le devis ${bon.devis_numero} retrouve ces quantités à livrer.` : '';
+    const ok = await confirm({
+      title: `Annuler le bon de livraison ${numero} ?`,
+      description: `${stock}${devis} L’annulation est définitive : le bon ne pourra plus être livré ni facturé.`,
+      confirmLabel: 'Annuler le bon',
+      cancelLabel: 'Garder le bon',
+      destructive: true,
+    });
+    if (!ok) return;
+    const succes = livre && unites > 0
+      ? `Bon de livraison ${numero} annulé : ${plural(unites, 'unité remise', 'unités remises')} en stock`
+      : `Bon de livraison ${numero} annulé`;
+    setActionLoading(true);
+    try {
+      await bonLivraisonService.updateStatut(bon.id, 'annule');
+      toast.success(succes);
+      const refreshed = await fetchBon().catch(() => null);
+      if (refreshed) setBon(refreshed);
+      else await load();
+    } catch (err) {
+      if (!issueIncertaine(err)) {
+        // Refus du serveur (bon facturé entre-temps, autre boutique…) : sa phrase.
+        toast.error(getErrorMessage(err, 'Impossible d’annuler le bon de livraison. Réessayez.'));
+        return;
+      }
+      // Pas de réponse : le serveur a peut-être annulé. Le bon est relu avant
+      // de conclure — un second envoi sur un bon déjà annulé serait refusé.
+      try {
+        const verdict = await verifierApresCoupure(async () => {
+          const relu = await fetchBon();
+          return relu?.statut === 'annule' ? relu : null;
+        });
+        if (verdict.etat === 'fait') {
+          setBon(verdict.valeur);
+          toast.success(`Bon de livraison ${numero} bien annulé malgré la coupure`);
+        } else if (verdict.etat === 'pas_fait') {
+          toast.error('Le bon n’a pas été annulé : la connexion a coupé avant. Réessayez.');
+        } else {
+          toast.error(
+            'La connexion est toujours coupée : impossible de savoir si le bon est annulé. Rechargez la page au retour du réseau avant de réessayer.'
+          );
+        }
+      } catch (e) {
+        toast.error(getErrorMessage(e, 'Impossible de vérifier le bon de livraison. Rechargez la page avant de réessayer.'));
+      }
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   if (loading && !bon) {
     return (
       <PageShell title="Bon de livraison" backTo="/bons-livraison" width="wide">
@@ -229,6 +307,7 @@ export default function BonLivraisonDetail() {
 
   const canMarkDelivered = bon.statut === 'valide' || bon.statut === 'brouillon';
   const canConvert = bon.statut === 'livre';
+  const canCancel = STATUTS_ANNULABLES.includes(bon.statut);
 
   // Client, date, livraison prévue et emplacement tiennent sur la ligne
   // d'en-tête : plus de carte « Informations » qui la répétait.
@@ -395,7 +474,16 @@ export default function BonLivraisonDetail() {
         </Button>
       }
       primaryAction={primaryAction}
-      moreActions={[{ label: 'Télécharger le PDF', icon: Download, onSelect: () => void downloadPdf() }]}
+      moreActions={[
+        { label: 'Télécharger le PDF', icon: Download, onSelect: () => void downloadPdf() },
+        // Hors ligne, grisée : le bandeau « Hors ligne » dit pourquoi.
+        canCancel && {
+          label: 'Annuler le bon',
+          destructive: true,
+          disabled: actionLoading || !online,
+          onSelect: () => void handleCancel(),
+        },
+      ]}
     >
       <DocumentLifecycle
         steps={[
