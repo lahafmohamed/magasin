@@ -690,5 +690,65 @@ describe('Retours', () => {
       expect(await within(dialog).findByText('Le client a changé d’avis')).toBeInTheDocument();
       expect(within(dialog).queryByRole('columnheader', { name: 'État' })).not.toBeInTheDocument();
     });
+
+    // Lot 4 : sur téléphone, une carte par ligne du retour — montant, état,
+    // lieu où la ligne est rentrée et motif restent lisibles sans défiler.
+    it('lot 4 : le détail d’un retour donne une carte par ligne, avec montant, état, lieu et motif', async () => {
+      (retourService.getById as ReturnType<typeof vi.fn>).mockResolvedValue({
+        ...mockRetours[1],
+        boutique_nom: 'Vridi',
+        lignes: [
+          {
+            id: 1,
+            produit_nom: 'Souris sans fil ergonomique',
+            produit_reference: 'SOU-01',
+            numero_facture: 'FAC-2026-00041',
+            quantite: 2,
+            prix_unitaire: 5000,
+            total_ligne: 10000,
+            raison: 'Le client a changé d’avis',
+            etat: 'revendable',
+            emplacement_nom: 'Plateau',
+          },
+          {
+            id: 2,
+            produit_nom: 'Clavier',
+            produit_reference: null,
+            numero_facture: 'FAC-2026-00041',
+            quantite: 1,
+            prix_unitaire: 30000,
+            total_ligne: 30000,
+            raison: null,
+            etat: 'defectueux',
+            emplacement_nom: 'Défectueux · Vridi',
+          },
+        ],
+      });
+      renderPage();
+      fireEvent.click((await screen.findAllByRole('button', { name: 'Voir le retour RET-2026-00002' }))[0]);
+
+      const dialog = await screen.findByRole('dialog');
+      await within(dialog).findByRole('table', { name: 'Produits du retour RET-2026-00002' });
+      const cards = within(dialog).getAllByRole('article');
+      expect(cards).toHaveLength(2);
+      const valeur = (card: HTMLElement, label: string) =>
+        within(card).getByText(label, { selector: 'dt' }).nextElementSibling as HTMLElement;
+
+      const [souris, clavier] = cards;
+      expect(within(souris).getByRole('heading', { level: 3 })).toHaveTextContent('Souris sans fil ergonomique');
+      expect(valeur(souris, 'Référence')).toHaveTextContent('SOU-01');
+      expect(valeur(souris, 'Facture')).toHaveTextContent('FAC-2026-00041');
+      expect(valeur(souris, 'Quantité')).toHaveTextContent(/^2$/);
+      expect(valeur(souris, 'Montant')).toHaveTextContent(/^10\s000\s/);
+      expect(valeur(souris, 'État')).toHaveTextContent('Bon état');
+      expect(valeur(souris, 'Rentré à')).toHaveTextContent('Plateau');
+      expect(within(souris).getByText(/^Motif : Le client a changé d’avis$/)).toBeInTheDocument();
+
+      expect(valeur(clavier, 'Montant')).toHaveTextContent(/^30\s000\s/);
+      expect(valeur(clavier, 'État')).toHaveTextContent('Défectueux');
+      // Sans référence ni motif : pas de ligne vide.
+      expect(within(clavier).queryByText('Référence', { selector: 'dt' })).not.toBeInTheDocument();
+      expect(within(clavier).queryByText(/^Motif/)).not.toBeInTheDocument();
+    });
   });
 });

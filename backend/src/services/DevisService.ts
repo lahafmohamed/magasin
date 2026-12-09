@@ -1,8 +1,8 @@
 import pool from '../db/connection';
-import { AuditService } from './AuditService';
+import { AuditService, champsChanges, magasinDeLocation } from './AuditService';
 import { logger } from '../utils/logger';
 import { businessError } from '../utils/errors';
-import { calculateTotals } from './PricingService';
+import { calculateTotals, roundMoney } from './PricingService';
 import { generateDocumentNumber } from './NumberingService';
 import { acteurDe, exigerBoutiqueDeVente, resolveSalesLocationId } from './StockMagasinService';
 import { lignesNettesDuDevis, resteALivrer } from './LivraisonDevis';
@@ -156,6 +156,94 @@ async function prixCatalogueChanges(db: Requetable, devisId: number): Promise<Pr
     prix_catalogue: Number(r.prix_catalogue),
   }));
 }
+
+/**
+ * Lot 2 : le client d'un devis existe, est client, n'est ni supprimé ni
+ * archivé (lot 19-A). Avant, un identifiant inconnu partait dans l'INSERT et
+ * la clé étrangère `devis_tiers_id_fkey` répondait un 400 au texte PostgreSQL.
+ */
+async function exigerClientDuDevis(db: Requetable, tiersId: number): Promise<void> {
+  const { rows } = await db.query(
+    `SELECT est_client, deleted_at, archive_le,
+            TRIM(CONCAT_WS(' ', raison_sociale, prenom)) AS nom
+       FROM tiers
+      WHERE id = $1`,
+    [tiersId]
+  );
+  const tiers = rows[0];
+  if (!tiers || tiers.deleted_at) {
+    throw businessError(404, 'Client introuvable : il a peut-être été supprimé. Choisissez un autre client.', 'CLIENT_INTROUVABLE');
+  }
+  const nom = tiers.nom || 'Ce contact';
+  if (tiers.archive_le) {
+    throw businessError(422, `${nom} est archivé : réactivez sa fiche avant de lui faire un devis.`, 'CLIENT_ARCHIVE');
+  }
+  if (tiers.est_client !== true) {
+    throw businessError(
+      422,
+      `${nom} n’est pas enregistré comme client : cochez « Client » sur sa fiche ou choisissez un autre contact.`,
+      'CONTACT_PAS_CLIENT'
+    );
+  }
+}
+
+/** Ligne de devis telle que le journal la garde (lot 2), comme une ligne de vente. */
+interface LigneDevisTracee {
+  produit_id: number | null;
+  reference: string | null;
+  quantite: number;
+  prix_catalogue: number | null;
+  prix_vendu: number;
+  remise_pct?: number;
+  remise_montant?: number;
+  remise: number;
+  total: number;
+}
+
+function ligneTracee(l: {
+  produit_id?: number | null;
+  reference?: string | null;
+  prix_catalogue?: number | string | null;
+  quantite: number | string;
+  prix_unitaire: number | string;
+  remise_pct?: number | string | null;
+  remise_montant?: number | string | null;
+  total: number | string;
+}): LigneDevisTracee {
+  const quantite = Number(l.quantite);
+  const total = roundMoney(Number(l.total));
+  const prixCatalogue = l.prix_catalogue == null ? null : Number(l.prix_catalogue);
+  const pct = roundMoney(Number(l.remise_pct ?? 0));
+  const montant = roundMoney(Number(l.remise_montant ?? 0));
+  // Comme la vente (lot 26-A2) : la remise est ce que le client ne paie pas
+  // par rapport au catalogue.
+  const remise = prixCatalogue == null ? 0 : roundMoney(prixCatalogue * quantite - total);
+  return {
+    produit_id: l.produit_id == null ? null : Number(l.produit_id),
+    reference: l.reference ?? null,
+    quantite,
+    prix_catalogue: prixCatalogue,
+    prix_vendu: Number(l.prix_unitaire),
+    ...(pct > 0 ? { remise_pct: pct } : {}),
+    ...(montant > 0 ? { remise_montant: montant } : {}),
+    remise: remise > 0 ? remise : 0,
+    total,
+  };
+}
+
+/** Lot 2 : champs d'un devis suivis par le journal, avant → après. */
+const CHAMPS_DEVIS_TRACES = [
+  'tiers_id',
+  'date_validite',
+  'notes',
+  'conditions',
+  'location_id',
+  'remise_globale',
+  'remise_globale_pct',
+  'sous_total',
+  'total',
+  'lignes',
+];
 
 /** Lot 02-A : devis confirmés dont une ligne a encore un reste à mettre sur un bon. */
 const FILTRE_A_LIVRER =
@@ -345,7 +433,17 @@ export class DevisService {
     // montant que le serveur écrira.
     // Lot 02-A : `reste` (ce qui peut encore partir sur un bon) et `livre` (ce
     // qui est sorti : bons livrés ou facturés), par `devis_livraison()`.
-    const nettes = new Map((await lignesNettesDuDevis(pool, id)).map((l) => [l.id, l]));
+    // Lot 2 : un ancien devis dont la remise sur le total dépasse ses lignes
+    // (enregistrée sans recalcul avant le lot) s'ouvre encore — sans le net
+    // par ligne — pour qu'on puisse corriger sa remise. Avant : 500.
+    let lignesNettes: Awaited<ReturnType<typeof lignesNettesDuDevis>> = [];
+    try {
+      lignesNettes = await lignesNettesDuDevis(pool, id);
+    } catch (err) {
+      if ((err as { code?: string })?.code !== 'REMISE_TROP_GRANDE') throw err;
+      logger.warn({ devisId: id }, 'Devis dont la remise sur le total dépasse les lignes : net par ligne non calculé');
+    }
+    const nettes = new Map(lignesNettes.map((l) => [l.id, l]));
     const { rows: sortis } = await pool.query(
       `SELECT devis_ligne_id, livre FROM devis_livraison($1::int, NULL, ARRAY['livre', 'facture'])`,
       [id]
@@ -381,8 +479,10 @@ export class DevisService {
       const effectiveLocationId = await this.resolveMagasinLocationId(client, location_id, cree_par ?? req?.user?.id);
 
       if (!lignes || lignes.length === 0) {
-        throw new Error('Le devis doit contenir au moins un produit');
+        throw businessError(400, 'Le devis doit contenir au moins un produit.', 'DEVIS_VIDE');
       }
+      // Lot 2 : un client qui existe, client, ni supprimé ni archivé (404/422).
+      await exigerClientDuDevis(client, Number(tiers_id));
 
       // Lot 01-A : la validité ne précède pas le devis (daté du jour). Avant, un
       // devis « valable jusqu'au 1er janvier 2020 » s'enregistrait puis se
@@ -416,12 +516,10 @@ export class DevisService {
         }
       }
       if (offending.length > 0) {
-        await client.query('ROLLBACK');
-        const err: any = new Error('Article non disponible à la vente — stock dépôt.');
-        err.statusCode = 422;
-        err.code = 'SALES_DEPOT_LINE';
-        err.offending_lines = offending;
-        throw err;
+        // `offending_lines` suit le message dans la réponse (respondWithError).
+        throw businessError(422, 'Article non disponible à la vente — stock dépôt.', 'SALES_DEPOT_LINE', {
+          offending_lines: offending,
+        });
       }
 
       // Generate quote number
@@ -496,12 +594,27 @@ export class DevisService {
   }
 
   /**
-   * Update quote
+   * Update quote.
+   *
+   * Lot 2 :
+   * - les totaux sont recalculés dès que les lignes OU la remise sur le total
+   *   changent — une remise seule se calcule sur les lignes enregistrées et se
+   *   refuse au-delà (422 `REMISE_TROP_GRANDE`). Avant, `remise_globale` seule
+   *   s'écrivait sans recalcul : le total restait faux et `GET /devis/:id`
+   *   tombait en 500 dès qu'elle dépassait les lignes ;
+   * - des lignes sans remise sur le total gardent celle du devis (l'écran de
+   *   modification les effaçait) ; une remise envoyée décrit toute la remise :
+   *   un montant seul remet le pourcentage à 0 ;
+   * - un client changé doit exister, être client, ni supprimé ni archivé ;
+   * - le geste est tracé dans sa transaction, avec son auteur (`acteurId`,
+   *   passé par le contrôleur depuis `req.user.id`) et les seuls champs
+   *   changés, avant → après.
    */
   async update(
     id: number,
     input: Partial<CreateDevisInput>,
-    req?: any
+    req?: any,
+    acteurId: number | null = req?.user?.id ?? null
   ): Promise<{ id: number }> {
     const client = await pool.connect();
 
@@ -511,7 +624,10 @@ export class DevisService {
       // Check if quote exists and is still editable — sous verrou : une
       // confirmation simultanée attend la fin de la modification (lot 01-A).
       const { rows: existingRows } = await client.query(
-        `SELECT id, numero_devis, statut, location_id, to_char(date_devis, 'DD/MM/YYYY') AS date_devis_fr
+        `SELECT id, numero_devis, statut, location_id, tiers_id, notes, conditions,
+                remise_globale, remise_globale_pct, sous_total, total,
+                to_char(date_validite, 'YYYY-MM-DD') AS date_validite,
+                to_char(date_devis, 'DD/MM/YYYY') AS date_devis_fr
            FROM devis
           WHERE id = $1 AND deleted_at IS NULL
           FOR UPDATE`,
@@ -545,7 +661,13 @@ export class DevisService {
       }
 
       const upd_tiers_id = input.tiers_id ?? input.client_id;
-      const { lignes, notes, conditions, location_id, remise_globale, remise_globale_pct, cree_par } = input;
+      const { lignes, notes, conditions, location_id, remise_globale, remise_globale_pct } = input;
+      // L'écran renvoie le client à chaque enregistrement : seul un changement
+      // de client est contrôlé (un client archivé depuis ne bloque pas la
+      // correction de son devis).
+      if (upd_tiers_id !== undefined && Number(upd_tiers_id) !== Number(existant.tiers_id)) {
+        await exigerClientDuDevis(client, Number(upd_tiers_id));
+      }
       // Vide : la validité ne change pas. Sinon, elle ne précède pas le devis.
       const date_validite = input.date_validite || undefined;
       if (date_validite !== undefined) {
@@ -586,15 +708,6 @@ export class DevisService {
         params.push(effectiveLocationId);
         updates.push(`location_id = $${params.length}`);
       }
-      if (remise_globale !== undefined) {
-        params.push(remise_globale);
-        updates.push(`remise_globale = $${params.length}`);
-      }
-      if (remise_globale_pct !== undefined) {
-        params.push(remise_globale_pct);
-        updates.push(`remise_globale_pct = $${params.length}`);
-      }
-
       if (updates.length > 0) {
         params.push(id);
         await client.query(
@@ -603,61 +716,119 @@ export class DevisService {
         );
       }
 
-      // Recalculate totals if lines provided
-      if (lignes && lignes.length > 0) {
-        // Delete old lines
-        await client.query("DELETE FROM document_lignes WHERE document_type = 'devis' AND document_id = $1", [id]);
+      // Lignes enregistrées, pour le journal (avant) et pour une remise seule.
+      const { rows: lignesAvant } = await client.query(
+        `SELECT dl.id, dl.produit_id, dl.description, dl.quantite, dl.prix_unitaire,
+                COALESCE(dl.remise_pct, 0) AS remise_pct, COALESCE(dl.remise_montant, 0) AS remise_montant,
+                COALESCE(dl.total_ligne, 0) AS total_ligne, p.reference, p.prix_vente AS prix_catalogue
+           FROM document_lignes dl
+           LEFT JOIN produits p ON p.id = dl.produit_id
+          WHERE dl.document_type = 'devis' AND dl.document_id = $1
+          ORDER BY dl.id`,
+        [id]
+      );
 
-        // Recalculate
-        const produitIds: (number | null)[] = [];
-        const descriptions: (string | null)[] = [];
-        const quantities: number[] = [];
-        const prices: number[] = [];
-        const remisePcts: number[] = [];
-        const remiseMontants: number[] = [];
+      const nouvellesLignes = lignes && lignes.length > 0 ? lignes : null;
+      const remiseFournie = remise_globale !== undefined || remise_globale_pct !== undefined;
+      let lignesApres = lignesAvant.map((l: any) => ligneTracee({ ...l, total: l.total_ligne }));
 
-        for (const ligne of lignes) {
-          produitIds.push(ligne.produit_id || null);
-          descriptions.push(ligne.description || null);
-          quantities.push(ligne.quantite);
-          prices.push(ligne.prix_unitaire);
-          remisePcts.push(ligne.remise_pct || 0);
-          remiseMontants.push(ligne.remise_montant || 0);
+      if (nouvellesLignes || remiseFournie) {
+        // Une remise envoyée décrit toute la remise sur le total (le pourcentage
+        // l'emporte sur le montant) ; sans elle, celle du devis est gardée.
+        const pct = remiseFournie ? Number(remise_globale_pct ?? 0) : Number(existant.remise_globale_pct ?? 0);
+        const montant = remiseFournie ? Number(remise_globale ?? 0) : Number(existant.remise_globale ?? 0);
+        const base: DevisLigneInput[] =
+          nouvellesLignes ??
+          lignesAvant.map((l: any) => ({
+            produit_id: l.produit_id ?? undefined,
+            description: l.description ?? undefined,
+            quantite: Number(l.quantite),
+            prix_unitaire: Number(l.prix_unitaire),
+            remise_pct: Number(l.remise_pct),
+            remise_montant: Number(l.remise_montant),
+          }));
+        // Refuse (422) une remise de ligne ou une remise sur le total plus
+        // grande que ce qu'elle réduit, avant toute écriture des lignes.
+        const { sousTotal, remiseGlobale, remiseGlobalePct, total, totalLignes } = calculateTotals(base, montant, pct);
+
+        if (nouvellesLignes) {
+          await client.query("DELETE FROM document_lignes WHERE document_type = 'devis' AND document_id = $1", [id]);
+          await client.query(
+            `INSERT INTO document_lignes (document_type, document_id, produit_id, description, quantite, prix_unitaire, remise_pct, remise_montant, total_ligne)
+             SELECT 'devis', $1, unnest($2::int[]), unnest($3::text[]), unnest($4::int[]), unnest($5::numeric[]), unnest($6::numeric[]), unnest($7::numeric[]), unnest($8::numeric[])`,
+            [
+              id,
+              nouvellesLignes.map((l) => l.produit_id || null),
+              nouvellesLignes.map((l) => l.description || null),
+              nouvellesLignes.map((l) => l.quantite),
+              nouvellesLignes.map((l) => l.prix_unitaire),
+              nouvellesLignes.map((l) => l.remise_pct || 0),
+              nouvellesLignes.map((l) => l.remise_montant || 0),
+              totalLignes,
+            ]
+          );
+          const { rows: produits } = await client.query(
+            'SELECT id, reference, prix_vente FROM produits WHERE id = ANY($1::int[])',
+            [nouvellesLignes.map((l) => l.produit_id).filter((p): p is number => p != null)]
+          );
+          const catalogue = new Map(produits.map((p: any) => [Number(p.id), p]));
+          lignesApres = nouvellesLignes.map((l, i) => {
+            const p = l.produit_id != null ? catalogue.get(Number(l.produit_id)) : undefined;
+            return ligneTracee({
+              ...l,
+              reference: p?.reference ?? null,
+              prix_catalogue: p?.prix_vente ?? null,
+              total: totalLignes[i],
+            });
+          });
+        } else {
+          // Remise seule : les lignes restent, leur total suit le calcul (au
+          // franc, lot 03-B) pour que Σ lignes = sous-total.
+          await client.query(
+            `UPDATE document_lignes dl
+                SET total_ligne = v.total
+               FROM unnest($1::int[], $2::numeric[]) AS v(id, total)
+              WHERE dl.id = v.id AND dl.total_ligne IS DISTINCT FROM v.total`,
+            [lignesAvant.map((l: any) => Number(l.id)), totalLignes]
+          );
+          lignesApres = lignesAvant.map((l: any, i: number) => ligneTracee({ ...l, total: totalLignes[i] }));
         }
 
-        const { sousTotal, remiseGlobale, remiseGlobalePct, total, totalLignes: totals } = calculateTotals(
-          lignes,
-          remise_globale,
-          remise_globale_pct
-        );
-
-        // Update quote totals
         await client.query(
           'UPDATE devis SET sous_total = $1, remise_globale = $2, remise_globale_pct = $3, tva = 0, total = $4, total_ht = $4, total_ttc = $4 WHERE id = $5',
           [sousTotal, remiseGlobale, remiseGlobalePct, total, id]
         );
-
-        // Insert new lines
-        await client.query(
-          `INSERT INTO document_lignes (document_type, document_id, produit_id, description, quantite, prix_unitaire, remise_pct, remise_montant, total_ligne)
-           SELECT 'devis', $1, unnest($2::int[]), unnest($3::text[]), unnest($4::int[]), unnest($5::numeric[]), unnest($6::numeric[]), unnest($7::numeric[]), unnest($8::numeric[])`,
-          [id, produitIds, descriptions, quantities, prices, remisePcts, remiseMontants, totals]
-        );
       }
 
-      await client.query('COMMIT');
-
-      // Audit log
-      if (cree_par) {
-        await AuditService.noter({
-          userId: cree_par,
+      // Lot 2 : la trace du geste, dans sa transaction (avant : jamais écrite,
+      // l'auteur était lu dans `cree_par`, que le schéma de la requête retire).
+      const { rows: [apres] } = await client.query(
+        `SELECT tiers_id, notes, conditions, location_id, remise_globale, remise_globale_pct, sous_total, total,
+                to_char(date_validite, 'YYYY-MM-DD') AS date_validite
+           FROM devis WHERE id = $1`,
+        [id]
+      );
+      const changes = champsChanges(
+        { ...existant, lignes: lignesAvant.map((l: any) => ligneTracee({ ...l, total: l.total_ligne })) },
+        { ...apres, lignes: lignesApres },
+        CHAMPS_DEVIS_TRACES
+      );
+      if (changes) {
+        await AuditService.trace(client, {
+          userId: acteurId,
           action: 'update',
           table: 'devis',
           recordId: id,
+          documentNumero: existant.numero_devis,
+          montant: Number(apres.total),
+          magasinId: await magasinDeLocation(client, apres.location_id),
           req,
-          apres: input,
+          avant: changes.avant,
+          apres: changes.apres,
         });
       }
+
+      await client.query('COMMIT');
 
       logger.info({ devisId: id }, 'Quote updated successfully');
       return { id };

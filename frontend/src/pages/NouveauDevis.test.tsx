@@ -39,6 +39,9 @@ const client = {
   est_fournisseur: false,
 };
 
+/** Valeur d'un champ, espaces insécables (groupes de milliers) normalisés. */
+const valeur = (el: HTMLElement) => (el as HTMLInputElement).value.replace(/[\u00A0\u202F]/g, ' ');
+
 function renderAt(url: string) {
   return render(
     <MemoryRouter initialEntries={[url]}>
@@ -79,15 +82,140 @@ describe('NouveauDevis', () => {
 
     await user.click(screen.getAllByRole('button', { name: 'Enregistrer le devis' })[0]);
     await waitFor(() => expect(devisService.update).toHaveBeenCalledTimes(1));
+    // Lot 2 : la remise sur le total part toujours (0 ici) — sans elle, le
+    // serveur garderait l'ancienne ; une remise ramenée à 0 doit l'effacer.
     expect(devisService.update).toHaveBeenCalledWith(7, {
       tiers_id: 5,
       location_id: 1,
       lignes: [{ produit_id: 1, quantite: 3, prix_unitaire: 580000 }],
       date_validite: '2026-11-21',
       notes: 'Livraison au siège',
+      remise_globale: 0,
+      remise_globale_pct: 0,
     });
     expect(toast.success).toHaveBeenCalledWith('Devis DEV-2026-00007 enregistré');
     expect(navigateMock).toHaveBeenCalledWith('/devis/7', { replace: true });
+  });
+
+  it('lot 2 — modification : les remises du devis sont chargées, affichées et renvoyées (avant : effacées)', async () => {
+    mocked(devisService.getById).mockResolvedValue({
+      id: 7,
+      numero_devis: 'DEV-2026-00007',
+      tiers_id: 5,
+      location_id: 1,
+      date_validite: '2026-11-21',
+      notes: '',
+      remise_globale: '6000.00',
+      remise_globale_pct: '0.00',
+      lignes: [
+        {
+          produit_id: 1,
+          produit_nom: 'HP ProBook 450 G10',
+          produit_reference: 'INF-LAP-001',
+          quantite: 2,
+          prix_unitaire: '28000.00',
+          remise_pct: '10.00',
+          remise_montant: '1000.00',
+        },
+      ],
+    });
+    const user = userEvent.setup({ delay: null });
+    renderAt('/devis/7/edit');
+
+    expect(await screen.findByRole('textbox', { name: 'Remise en % — HP ProBook 450 G10' })).toHaveValue('10');
+    expect(valeur(screen.getByRole('textbox', { name: 'Remise en FCFA — HP ProBook 450 G10' }))).toBe('1 000');
+    expect(valeur(screen.getByRole('textbox', { name: 'Remise sur le total' }))).toBe('6 000');
+    // 2 × 28 000 = 56 000 ; −10 % −1 000 = 49 400 ; −6 000 sur le total = 43 400.
+    const totaux = screen.getAllByLabelText('Total du devis')[0];
+    expect(totaux.textContent?.replace(/[\u00A0\u202F]/g, ' ')).toBe(
+      'Sous-total56 000 FCFARemises−6 600 FCFARemise sur le total−6 000 FCFATotal43 400 FCFA'
+    );
+
+    await user.click(screen.getAllByRole('button', { name: 'Enregistrer le devis' })[0]);
+    await waitFor(() => expect(devisService.update).toHaveBeenCalledTimes(1));
+    expect(devisService.update).toHaveBeenCalledWith(
+      7,
+      expect.objectContaining({
+        lignes: [{ produit_id: 1, quantite: 2, prix_unitaire: 28000, remise_pct: 10, remise_montant: 1000 }],
+        remise_globale: 6000,
+        remise_globale_pct: 0,
+      })
+    );
+  });
+
+  it('lot 2 — une remise en francs plus grande que la ligne est signalée sous la ligne, rien n’est envoyé', async () => {
+    mocked(devisService.getById).mockResolvedValue({
+      id: 7,
+      numero_devis: 'DEV-2026-00007',
+      tiers_id: 5,
+      location_id: 1,
+      notes: '',
+      lignes: [
+        { produit_id: 1, produit_nom: 'Souris', quantite: 2, prix_unitaire: '5000', remise_pct: '0', remise_montant: '8000' },
+      ],
+    });
+    const user = userEvent.setup({ delay: null });
+    renderAt('/devis/7/edit');
+
+    const quantite = await screen.findByRole('textbox', { name: 'Quantité — Souris' });
+    await user.clear(quantite);
+    await user.type(quantite, '1');
+    await user.click(screen.getAllByRole('button', { name: 'Enregistrer le devis' })[0]);
+    expect(await screen.findByText('La remise dépasse le montant de la ligne.')).toBeInTheDocument();
+    expect(devisService.update).not.toHaveBeenCalled();
+  });
+
+  it('lot 2 — un devis remisé en % garde son % ; saisir un montant le remplace', async () => {
+    mocked(devisService.getById).mockResolvedValue({
+      id: 7,
+      numero_devis: 'DEV-2026-00007',
+      tiers_id: 5,
+      location_id: 1,
+      notes: '',
+      remise_globale: '8400.00',
+      remise_globale_pct: '10.00',
+      lignes: [{ produit_id: 1, produit_nom: 'Souris', quantite: 3, prix_unitaire: '28000' }],
+    });
+    const user = userEvent.setup({ delay: null });
+    renderAt('/devis/7/edit');
+
+    const champ = await screen.findByRole('textbox', { name: 'Remise sur le total' });
+    expect(valeur(champ)).toBe('8 400');
+    expect(screen.getByText('10 % du total : saisissez un montant pour la fixer en francs')).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole('button', { name: 'Enregistrer le devis' })[0]);
+    await waitFor(() => expect(devisService.update).toHaveBeenCalledTimes(1));
+    // Le % part avec le montant qu'il donne : le serveur le recalcule sur les lignes.
+    expect(devisService.update).toHaveBeenLastCalledWith(
+      7,
+      expect.objectContaining({ remise_globale: 8400, remise_globale_pct: 10 })
+    );
+  });
+
+  it('lot 2 — saisir un montant de remise sur un devis remisé en % remet le % à 0', async () => {
+    mocked(devisService.getById).mockResolvedValue({
+      id: 7,
+      numero_devis: 'DEV-2026-00007',
+      tiers_id: 5,
+      location_id: 1,
+      notes: '',
+      remise_globale: '8400.00',
+      remise_globale_pct: '10.00',
+      lignes: [{ produit_id: 1, produit_nom: 'Souris', quantite: 3, prix_unitaire: '28000' }],
+    });
+    const user = userEvent.setup({ delay: null });
+    renderAt('/devis/7/edit');
+
+    const champ = await screen.findByRole('textbox', { name: 'Remise sur le total' });
+    await user.clear(champ);
+    await user.type(champ, '5000');
+    expect(screen.getByText('En francs, répartie sur les lignes')).toBeInTheDocument();
+    await user.click(screen.getAllByRole('button', { name: 'Enregistrer le devis' })[0]);
+    await waitFor(() => expect(devisService.update).toHaveBeenCalledTimes(1));
+    expect(devisService.update).toHaveBeenLastCalledWith(
+      7,
+      expect.objectContaining({ remise_globale: 5000, remise_globale_pct: 0 })
+    );
   });
 
   it('modification : un chargement en échec affiche l’erreur et « Réessayer », jamais un devis vide', async () => {

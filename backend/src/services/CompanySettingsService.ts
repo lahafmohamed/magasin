@@ -45,9 +45,11 @@ export class CompanySettingsService {
    */
   private async ensureTable(): Promise<void> {
     try {
+      // `logo_url` NULL explicite : le défaut de la colonne (« /logo.png », le
+      // logo livré avec le programme) n'est la marque d'aucun client.
       await pool.query(`
-        INSERT INTO company_settings (id, nom, adresse, telephone, email, devise)
-        VALUES (1, 'Mon entreprise', '', '', '', 'FCFA')
+        INSERT INTO company_settings (id, nom, adresse, telephone, email, devise, logo_url)
+        VALUES (1, 'Mon entreprise', '', '', '', 'FCFA', NULL)
         ON CONFLICT (id) DO NOTHING;
       `);
     } catch (error) {
@@ -88,7 +90,8 @@ export class CompanySettingsService {
       ai = oldSettings.ai ?? '',
       cb = oldSettings.cb ?? '',
       devise = oldSettings.devise || 'FCFA',
-      logo_url = oldSettings.logo_url ?? '/logo.png',
+      // Sans logo enregistré, aucun : plus de logo du programme imposé par défaut.
+      logo_url = oldSettings.logo_url ?? null,
       taux_conversion = oldSettings.taux_conversion ?? 1,
       modules_desactives = oldSettings.modules_desactives ?? [],
       type_activite = oldSettings.type_activite ?? 'general',

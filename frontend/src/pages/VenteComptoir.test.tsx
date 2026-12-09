@@ -343,4 +343,95 @@ describe('VenteComptoir', () => {
     const cleEnvoyee = mocked(factureService.createVenteComptoir).mock.calls[0][0].idempotency_key;
     expect(mocked(factureService.getVenteComptoir)).toHaveBeenCalledWith(cleEnvoyee);
   });
+  it('lot 4 : boutons −, + et « Retirer » en cible tactile de 44 px (36 px au-delà de 640 px)', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await scan(user, BARCODE);
+    await screen.findByText('T-shirt bleu M');
+    for (const name of [
+      'Diminuer la quantité — T-shirt bleu M',
+      'Augmenter la quantité — T-shirt bleu M',
+      'Retirer T-shirt bleu M de la vente',
+    ]) {
+      const bouton = screen.getByRole('button', { name });
+      expect(bouton).toHaveClass('h-11', 'w-11', 'sm:h-9', 'sm:w-9');
+      // Une classe h-9 de la page l'emporterait sur la cible de 44 px.
+      expect(bouton.className.split(/\s+/)).not.toContain('h-9');
+    }
+  });
+
+  it('lot 4 : paiement mobile, la référence facultative part avec le paiement et s’efface en repassant aux espèces', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await scan(user, BARCODE);
+    await screen.findByText('T-shirt bleu M');
+    // Espèces : pas de référence à saisir.
+    expect(screen.queryByLabelText(/^Référence/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('radio', { name: 'Wave' }));
+    const reference = screen.getByLabelText(/^Référence/);
+    expect(reference).toHaveAccessibleDescription('Numéro de la transaction Wave, imprimé sur le ticket');
+    expect(reference).toHaveAttribute('maxLength', '100');
+    await user.type(reference, '  WV-778  ');
+
+    // L'opérateur se corrige : la référence reste.
+    await user.click(screen.getByRole('radio', { name: 'Orange Money' }));
+    expect(screen.getByLabelText(/^Référence/)).toHaveValue('  WV-778  ');
+    // Retour aux espèces puis à Wave : plus rien.
+    await user.click(screen.getByRole('radio', { name: 'Espèces' }));
+    expect(screen.queryByLabelText(/^Référence/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: 'Wave' }));
+    expect(screen.getByLabelText(/^Référence/)).toHaveValue('');
+
+    await user.type(screen.getByLabelText(/^Référence/), ' WV-779 ');
+    await user.click(screen.getByRole('button', { name: /Encaisser/ }));
+    await waitFor(() => expect(factureService.createVenteComptoir).toHaveBeenCalledTimes(1));
+    expect(mocked(factureService.createVenteComptoir).mock.calls[0][0]).toMatchObject({
+      paiements: [{ methode_paiement: 'wave', reference: 'WV-779' }],
+      especes_recues: undefined,
+    });
+  });
+
+  it('lot 4 : sans référence saisie, le paiement mobile n’en envoie pas (schéma strict)', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await scan(user, BARCODE);
+    await screen.findByText('T-shirt bleu M');
+    await user.click(screen.getByRole('radio', { name: 'MTN Money' }));
+    await user.type(screen.getByLabelText(/^Référence/), '   ');
+    await user.click(screen.getByRole('button', { name: /Encaisser/ }));
+    await waitFor(() => expect(factureService.createVenteComptoir).toHaveBeenCalledTimes(1));
+    expect(mocked(factureService.createVenteComptoir).mock.calls[0][0].paiements).toEqual([
+      { methode_paiement: 'mtn_money' },
+    ]);
+  });
+
+  it('lot 4 : réponse idempotente, la monnaie se lit sur les espèces enregistrées par le serveur', async () => {
+    mocked(factureService.createVenteComptoir).mockResolvedValueOnce({
+      idempotent: true,
+      facture_id: 122,
+      numero_facture: 'FAC-2026-00122',
+      total: 2500,
+      paiements: [{ paiement_id: 7, methode_paiement: 'espece', montant: 2500 }],
+      especes_recues: 10000,
+      monnaie_rendue: 7500,
+      message: 'Vente FAC-2026-00122 déjà enregistrée : 2 500 FCFA. Monnaie à rendre : 7 500 FCFA.',
+    });
+    const user = userEvent.setup();
+    renderPage();
+    await scan(user, BARCODE);
+    await screen.findByText('T-shirt bleu M');
+    // Après une coupure, le caissier a retapé un autre montant reçu.
+    await user.type(screen.getByLabelText('Espèces reçues'), '20000');
+    await user.click(screen.getByRole('button', { name: /Encaisser/ }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Vente enregistrée' });
+    expect(plain(dialog.textContent)).toContain('7 500 FCFA');
+    expect(plain(dialog.textContent)).toContain('sur 10 000 FCFA reçus');
+    expect(plain(dialog.textContent)).not.toContain('20 000');
+    await user.click(within(dialog).getByRole('button', { name: 'Imprimer le ticket' }));
+    expect(printTicket).toHaveBeenCalledWith(122, { especesRecues: 10000, monnaieRendue: 7500 });
+    // Fermeture de la fenêtre : cible tactile de 44 px sur téléphone.
+    expect(within(dialog).getByRole('button', { name: 'Fermer' })).toHaveClass('h-11', 'w-11', 'sm:h-9', 'sm:w-9');
+  });
 });

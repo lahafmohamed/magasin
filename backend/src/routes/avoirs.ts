@@ -8,17 +8,22 @@ const router = Router();
 
 router.use(authenticate);
 
+// Lot 24-A1 : les avoirs sont un écran des responsables (`managers` de
+// `frontend/src/config/routeAccess.ts`) : l'API refuse aussi leur lecture au
+// vendeur, au caissier, au dépôt et au lecteur.
+const MANAGERS = ['admin', 'manager'];
+
 // GET /api/avoirs - Get all credit notes
-router.get('/', CreditNoteController.getAll);
+router.get('/', authorize(MANAGERS), CreditNoteController.getAll);
 
 // GET /api/avoirs/stats - Totaux par statut (déclaré avant /:id, sinon capturé comme un id)
-router.get('/stats', CreditNoteController.getStats);
+router.get('/stats', authorize(MANAGERS), CreditNoteController.getStats);
 
 // GET /api/avoirs/:id - Get credit note by ID
-router.get('/:id', CreditNoteController.getById);
+router.get('/:id', authorize(MANAGERS), CreditNoteController.getById);
 
 // GET /api/avoirs/:id/pdf - Generate PDF
-router.get('/:id/pdf', CreditNoteController.generatePDF);
+router.get('/:id/pdf', authorize(MANAGERS), CreditNoteController.generatePDF);
 
 // POST /api/avoirs/from-retour - Create from return (admin, manager only)
 router.post('/from-retour', authorize(['admin', 'manager']), validateBody(createAvoirFromRetourSchema), CreditNoteController.createFromRetour);

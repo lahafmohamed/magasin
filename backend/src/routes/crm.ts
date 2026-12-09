@@ -12,12 +12,17 @@ import { respondWithError } from '../utils/errors';
 
 const router = Router();
 router.use(authenticate);
+// Lot 24-A1 : le suivi client (Relances, fiche contact) est un écran des
+// responsables (`managers` de `frontend/src/config/routeAccess.ts`) : l'API
+// refuse aussi la lecture au vendeur, au caissier, au dépôt et au lecteur.
+const MANAGERS = ['admin', 'manager'];
+const canRead = authorize(MANAGERS);
 // Mutating CRM operations are restricted to admin/manager
-const canWrite = authorize('admin', 'manager');
+const canWrite = authorize(MANAGERS);
 
 // ========== INTERACTIONS ==========
 
-router.get('/interactions', async (req: Request, res: Response) => {
+router.get('/interactions', canRead, async (req: Request, res: Response) => {
   try {
     const data = await crmService.getAllInteractions({
       tiers_id: req.query.tiers_id ? parseInt(req.query.tiers_id as string) : undefined,
@@ -33,7 +38,7 @@ router.get('/interactions', async (req: Request, res: Response) => {
   }
 });
 
-router.get('/interactions/:tiersId', async (req: Request, res: Response) => {
+router.get('/interactions/:tiersId', canRead, async (req: Request, res: Response) => {
   try {
     const data = await crmService.getInteractions(parseInt(req.params.tiersId));
     res.json({ success: true, data });
@@ -81,7 +86,7 @@ router.delete('/interactions/:id', canWrite, async (req: Request, res: Response)
 
 // ========== TÂCHES ==========
 
-router.get('/taches', async (req: Request, res: Response) => {
+router.get('/taches', canRead, async (req: Request, res: Response) => {
   try {
     const data = await crmService.getTaches({
       tiers_id: req.query.tiers_id ? parseInt(req.query.tiers_id as string) : undefined,
@@ -135,7 +140,7 @@ router.delete('/taches/:id', canWrite, async (req: Request, res: Response) => {
 
 // ========== RAPPELS ==========
 
-router.get('/rappels', async (_req: Request, res: Response) => {
+router.get('/rappels', canRead, async (_req: Request, res: Response) => {
   try {
     const rappels = await crmService.getRappelsEnAttente();
     res.json({ success: true, data: rappels });

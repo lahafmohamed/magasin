@@ -77,8 +77,11 @@ const SheetContent = React.forwardRef<
       >
         <FocusReturnCapture opener={focusReturn.opener} />
         {children}
+        {/* Cible tactile de 44 px sous 640 px, 36 px au-delà, comme la fenêtre
+            modale : à 4 px du bord sur téléphone, elle s'arrête à 48 px, la
+            marge droite (`pr-12` et plus) des en-têtes de tiroir. */}
         {showClose && (
-          <DialogPrimitive.Close className="absolute right-2 top-2 inline-flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground ring-offset-background transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none sm:right-3 sm:top-3">
+          <DialogPrimitive.Close className="absolute right-1 top-1 inline-flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground ring-offset-background transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none sm:right-3 sm:top-3 sm:h-9 sm:w-9">
             <X className="h-4 w-4" aria-hidden="true" />
             <span className="sr-only">Fermer</span>
           </DialogPrimitive.Close>

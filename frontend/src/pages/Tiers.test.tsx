@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { toast } from 'sonner';
 import TiersPage from './Tiers';
 import { tiersService } from '../services/api';
 import type { Tiers } from '../types';
+import { formatNumber } from '@/utils/format';
 
 vi.mock('../services/api', () => ({
   tiersService: {
@@ -38,6 +39,7 @@ vi.mock('sonner', () => ({
   toast: {
     success: vi.fn(),
     error: vi.fn(),
+    warning: vi.fn(),
   },
 }));
 
@@ -424,5 +426,192 @@ describe('Archiver un contact (lot 19-A)', () => {
     await waitFor(() =>
       expect(tiersService.getAll).toHaveBeenLastCalledWith(expect.objectContaining({ archives: false }))
     );
+  });
+});
+
+// Lot 4 : recherche, type, archivés, tri et page vivent dans l'adresse — le
+// retour depuis une fiche contact retrouve la liste telle qu'on l'a laissée.
+describe('Liste des contacts dans l’adresse (lot 4)', () => {
+  function LocationProbe() {
+    return <output data-testid="adresse">{useLocation().search}</output>;
+  }
+
+  function renderAt(url: string) {
+    return render(
+      <MemoryRouter initialEntries={[url]}>
+        <Routes>
+          <Route
+            path="/tiers"
+            element={
+              <>
+                <TiersPage />
+                <LocationProbe />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+  }
+
+  const adresse = () => new URLSearchParams(screen.getByTestId('adresse').textContent ?? '');
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    auth.role = 'manager';
+    vi.mocked(tiersService.getAll).mockResolvedValue({
+      data: [CLIENT_ROW],
+      pagination: { total: 45, totalPages: 3 },
+    } as ListResponse);
+  });
+
+  it('reprend recherche, type, archivés, tri et page depuis l’adresse, sans revenir en page 1', async () => {
+    renderAt('/tiers?q=TRAOR&role=client&archives=1&sort=code&order=desc&page=2');
+    await screen.findByRole('table', { name: 'Liste des contacts' });
+
+    expect(tiersService.getAll).toHaveBeenCalledWith({
+      search: 'TRAOR',
+      role: 'client',
+      archives: true,
+      page: 2,
+      limit: 20,
+      sort: 'code',
+      order: 'desc',
+    });
+    expect(screen.getByRole('searchbox', { name: 'Rechercher un contact' })).toHaveValue('TRAOR');
+    expect(screen.getByRole('button', { name: 'Clients' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Archivés' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('columnheader', { name: 'Code' })).toHaveAttribute('aria-sort', 'descending');
+
+    // La recherche débouncée ne réécrit rien au montage : la page 2 reste.
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    expect(tiersService.getAll).toHaveBeenCalledTimes(1);
+    expect(adresse().get('page')).toBe('2');
+  });
+
+  it('écrit chaque changement dans l’adresse et revient en page 1', async () => {
+    const user = userEvent.setup();
+    renderAt('/tiers?page=3');
+    await screen.findByRole('table', { name: 'Liste des contacts' });
+    expect(tiersService.getAll).toHaveBeenLastCalledWith(expect.objectContaining({ page: 3 }));
+
+    await user.type(screen.getByRole('searchbox', { name: 'Rechercher un contact' }), 'Traoré');
+    await waitFor(() => expect(adresse().get('q')).toBe('Traoré'));
+    expect(adresse().get('page')).toBeNull();
+    await waitFor(() =>
+      expect(tiersService.getAll).toHaveBeenLastCalledWith(expect.objectContaining({ search: 'Traoré', page: 1 }))
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Page suivante' }));
+    await waitFor(() => expect(adresse().get('page')).toBe('2'));
+    await user.click(screen.getByRole('button', { name: 'Fournisseurs' }));
+    await waitFor(() => expect(adresse().get('role')).toBe('fournisseur'));
+    expect(adresse().get('page')).toBeNull();
+    expect(adresse().get('q')).toBe('Traoré');
+
+    await user.click(screen.getByRole('button', { name: 'Page suivante' }));
+    await waitFor(() => expect(adresse().get('page')).toBe('2'));
+    await user.click(screen.getByRole('button', { name: 'Code' }));
+    await waitFor(() => expect(adresse().get('sort')).toBe('code'));
+    expect(adresse().get('order')).toBe('asc');
+    expect(adresse().get('page')).toBeNull();
+    await waitFor(() =>
+      expect(tiersService.getAll).toHaveBeenLastCalledWith({
+        search: 'Traoré',
+        role: 'fournisseur',
+        archives: false,
+        page: 1,
+        limit: 20,
+        sort: 'code',
+        order: 'asc',
+      })
+    );
+  });
+
+  it('« Effacer les filtres » vide recherche, type, archivés et page en une fois, et garde le tri', async () => {
+    const user = userEvent.setup();
+    renderAt('/tiers?q=TRAOR&role=client&archives=1&sort=code&page=2');
+    await screen.findByRole('table', { name: 'Liste des contacts' });
+
+    await user.click(screen.getByRole('button', { name: 'Effacer les filtres' }));
+    await waitFor(() => expect(adresse().toString()).toBe('sort=code'));
+    expect(screen.getByRole('searchbox', { name: 'Rechercher un contact' })).toHaveValue('');
+    await waitFor(() =>
+      expect(tiersService.getAll).toHaveBeenLastCalledWith(
+        expect.objectContaining({ search: '', role: 'all', archives: false, page: 1, sort: 'code' })
+      )
+    );
+  });
+
+  it('une page qui n’existe plus mène à la dernière, pas à une liste vide', async () => {
+    vi.mocked(tiersService.getAll).mockImplementation(
+      async (options) =>
+        ({
+          data: options?.page === 2 ? [CLIENT_ROW] : [],
+          pagination: { total: 25, totalPages: 2 },
+        }) as ListResponse
+    );
+    renderAt('/tiers?page=5');
+
+    await screen.findByRole('table', { name: 'Liste des contacts' });
+    expect(adresse().get('page')).toBe('2');
+    expect(tiersService.getAll).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2 }));
+    expect(screen.queryByText('Aucun contact pour le moment')).not.toBeInTheDocument();
+  });
+
+  it('une adresse saisie à la main n’envoie que des valeurs connues', async () => {
+    renderAt('/tiers?role=pirate&sort=mot_de_passe&order=n%27importe&page=abc');
+    await screen.findByRole('table', { name: 'Liste des contacts' });
+    expect(tiersService.getAll).toHaveBeenCalledWith(
+      expect.objectContaining({ role: 'all', page: 1, sort: 'raison_sociale', order: 'asc' })
+    );
+  });
+
+  describe('export Excel', () => {
+    const pageExport = (page: number, n: number) =>
+      Array.from({ length: n }, (_, i) => ({ ...CLIENT_ROW, id: (page - 1) * 100 + i + 1 }));
+
+    it('au-delà de 3 000 contacts, dit que le fichier est limité', async () => {
+      const user = userEvent.setup();
+      vi.mocked(tiersService.getAll).mockImplementation(
+        async (options) =>
+          (options?.limit === 100
+            ? { data: pageExport(options.page ?? 1, 100), pagination: { total: 3456, totalPages: 35 } }
+            : { data: [CLIENT_ROW], pagination: { total: 3456, totalPages: 173 } }) as ListResponse
+      );
+      renderAt('/tiers');
+      await screen.findByRole('table', { name: 'Liste des contacts' });
+
+      await user.click(screen.getByRole('button', { name: /Exporter en Excel/ }));
+      await waitFor(() =>
+        expect(toast.warning).toHaveBeenCalledWith(
+          `Export limité à ${formatNumber(3000)} contacts sur ${formatNumber(3456)} : affinez la recherche ou le type de contact pour exporter le reste.`
+        )
+      );
+      const pagesLues = vi.mocked(tiersService.getAll).mock.calls.filter(([o]) => o?.limit === 100);
+      expect(pagesLues).toHaveLength(30);
+    });
+
+    it('un export complet ne prévient de rien', async () => {
+      const user = userEvent.setup();
+      vi.mocked(tiersService.getAll).mockImplementation(
+        async (options) =>
+          (options?.limit === 100
+            ? {
+                data: pageExport(options.page ?? 1, options.page === 2 ? 50 : 100),
+                pagination: { total: 150, totalPages: 2 },
+              }
+            : { data: [CLIENT_ROW], pagination: { total: 150, totalPages: 8 } }) as ListResponse
+      );
+      renderAt('/tiers');
+      await screen.findByRole('table', { name: 'Liste des contacts' });
+
+      await user.click(screen.getByRole('button', { name: /Exporter en Excel/ }));
+      await waitFor(() =>
+        expect(vi.mocked(tiersService.getAll).mock.calls.filter(([o]) => o?.limit === 100)).toHaveLength(2)
+      );
+      await waitFor(() => expect(screen.getByRole('button', { name: /Exporter en Excel/ })).toBeEnabled());
+      expect(toast.warning).not.toHaveBeenCalled();
+    });
   });
 });

@@ -66,6 +66,9 @@ type FactureDetailData = Omit<FactureComplete, 'lignes'> & {
   lignes?: LigneFacture[];
   date_echeance?: string | null;
   location_id?: number | null;
+  /** Vente comptoir (migration 117) : espèces remises et monnaie rendue, en NUMERIC. */
+  especes_recues?: number | string | null;
+  monnaie_rendue?: number | string | null;
 };
 
 interface AcompteDisponible {
@@ -486,10 +489,15 @@ export default function FactureDetail() {
     }
   };
 
-  // Ticket 80 mm (vente comptoir) : réimpression pour un client qui l'a perdu.
+  // Ticket 80 mm (vente comptoir) : réimpression pour un client qui l'a perdu,
+  // avec les espèces reçues et la monnaie rendue enregistrées à la vente.
   const imprimerTicket = async () => {
+    const especesRecues = toNumber(facture.especes_recues ?? null);
     try {
-      await printTicket(facture.id);
+      await printTicket(facture.id, {
+        especesRecues,
+        monnaieRendue: especesRecues !== null ? toNumber(facture.monnaie_rendue ?? null) : null,
+      });
     } catch (err) {
       toast.error(getErrorMessage(err, 'Impossible d’imprimer le ticket. Réessayez.'));
     }
@@ -498,9 +506,10 @@ export default function FactureDetail() {
   const moreActions: Array<PageHeaderMenuAction | false> = [
     { label: 'Télécharger le PDF', icon: Download, onSelect: () => void downloadPdf() },
     !isCancelled && { label: 'Imprimer le ticket de caisse', onSelect: () => void imprimerTicket() },
-    montantPaye > 0 &&
-      !isCancelled &&
-      // Lot 05-A/1 : rien à créditer de plus sur une facture déjà entièrement créditée.
+    // Lot 05-B : un avoir sur une facture impayée se déduit de ce qu'elle doit,
+    // il n'attend plus un premier paiement. Lot 05-A/1 : rien à créditer de plus
+    // sur une facture déjà entièrement créditée.
+    !isCancelled &&
       (toNumber(facture.reste_creditable ?? null) ?? 1) > 0 &&
       canOpen('/avoirs/nouveau') && {
         label: 'Créer un avoir',

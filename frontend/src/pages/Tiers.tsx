@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { Archive, ArchiveRestore, Download, MoreHorizontal, Pencil, Plus, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { tiersService } from '../services/api';
@@ -36,6 +36,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { TiersRoleBadge, TIERS_ROLE_LABEL } from '@/components/TiersRoleBadge';
 import { useExportExcel } from '../hooks/useExportExcel';
+import { useSearchParamsPatch } from '@/hooks/useUrlState';
 import { getErrorMessage } from '@/utils/errors';
 import { formatCurrency, formatDate, formatNumber, toNumber } from '@/utils/format';
 import { balanceDirection } from '@/utils/ledger';
@@ -74,6 +75,8 @@ const PAGE_SIZE = 20;
 /** L'export parcourt la liste filtrée par pages de 100 (maximum du serveur). */
 const EXPORT_PAGE_SIZE = 100;
 const EXPORT_MAX_PAGES = 30;
+/** Pause de frappe avant que la recherche parte dans l'adresse (et au serveur). */
+const SEARCH_DEBOUNCE_MS = 300;
 
 const ROLE_FILTERS: ReadonlyArray<{ value: RoleFilter; label: string }> = [
   { value: 'all', label: 'Tous' },
@@ -81,6 +84,28 @@ const ROLE_FILTERS: ReadonlyArray<{ value: RoleFilter; label: string }> = [
   { value: 'fournisseur', label: 'Fournisseurs' },
   { value: 'mixte', label: 'Clients et fournisseurs' },
 ];
+
+const SORT_KEYS: ReadonlyArray<TiersSortKey> = ['code', 'raison_sociale', 'solde_client_actuel', 'solde_fournisseur_actuel'];
+/** Tri par défaut (absent de l'adresse) : par nom, de A à Z. */
+const DEFAULT_SORT: SortState<TiersSortKey> = { key: 'raison_sociale', dir: 'asc' };
+
+/*
+ * Lot 4 : recherche, type, archivés, tri et page vivent dans l'adresse
+ * (`q`, `role`, `archives`, `sort`, `order`, `page`) — revenir d'une fiche
+ * contact par « Précédent » retrouve la liste telle qu'on l'a laissée. Une
+ * adresse saisie à la main n'envoie jamais n'importe quoi au serveur.
+ */
+function roleFromUrl(raw: string | null): RoleFilter {
+  return raw === 'client' || raw === 'fournisseur' || raw === 'mixte' ? raw : 'all';
+}
+function sortKeyFromUrl(raw: string | null): TiersSortKey {
+  return SORT_KEYS.find((k) => k === raw) ?? DEFAULT_SORT.key;
+}
+/** Entier ≥ 1 lu dans l'adresse (`?page=abc`, `?page=0` → 1). */
+function pageFromUrl(raw: string | null): number {
+  const n = Number(raw);
+  return raw !== null && Number.isInteger(n) && n >= 1 ? n : 1;
+}
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -165,17 +190,29 @@ export default function TiersPage() {
   const canArchive = hasRole('admin', 'manager');
   const { exportToExcel } = useExportExcel();
 
+  // Lot 4 : l'adresse porte la vue. Une action = UNE écriture (`patchParams`),
+  // qui revient en page 1 quand elle change ce que la liste contient.
+  const [params] = useSearchParams();
+  const patchParams = useSearchParamsPatch();
+  const committedSearch = (params.get('q') ?? '').trim();
+  const role = roleFromUrl(params.get('role'));
+  const archives = params.get('archives') === '1';
+  const page = pageFromUrl(params.get('page'));
+  const sortKey = sortKeyFromUrl(params.get('sort'));
+  const sortDir: SortState['dir'] = params.get('order') === 'desc' ? 'desc' : 'asc';
+  const sort = useMemo<SortState<TiersSortKey>>(() => ({ key: sortKey, dir: sortDir }), [sortKey, sortDir]);
+
   const [tiers, setTiers] = useState<ContactRow[]>([]);
-  const [search, setSearch] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [role, setRole] = useState<RoleFilter>('all');
-  const [archives, setArchives] = useState(false);
+  // Texte du champ : validé dans l'adresse après une pause de frappe.
+  const [search, setSearch] = useState(committedSearch);
+  // Dernière recherche écrite par ce champ : distingue notre propre écriture
+  // d'un changement venu d'ailleurs (retour arrière, lien), à refléter dans le
+  // champ — et évite de ramener en page 1 au montage (`?page=3` gardé).
+  const ownSearch = useRef(committedSearch);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
-  const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
   const [totalPages, setTotalPages] = useState(0);
-  const [sort, setSort] = useState<SortState<TiersSortKey> | null>({ key: 'raison_sociale', dir: 'asc' });
   const [exporting, setExporting] = useState(false);
   const requestSeq = useRef(0);
 
@@ -185,34 +222,54 @@ export default function TiersPage() {
   const [formErrors, setFormErrors] = useState<ContactFormErrors>({});
   const [formData, setFormData] = useState(BLANK_FORM);
 
-  // Recherche débouncée ; revenir en page 1 dans le même rendu (pas de double chargement).
+  // Recherche changée ailleurs (retour arrière, lien) : le champ la reprend.
+  useEffect(() => {
+    if (committedSearch === ownSearch.current) return;
+    ownSearch.current = committedSearch;
+    setSearch(committedSearch);
+  }, [committedSearch]);
+
+  // Recherche débouncée : écrite dans l'adresse avec le retour en page 1.
   useEffect(() => {
     const t = setTimeout(() => {
-      setDebouncedSearch(search.trim());
-      setPage(1);
-    }, 300);
+      const next = search.trim();
+      if (next === ownSearch.current) return;
+      ownSearch.current = next;
+      patchParams({ q: next, page: null });
+    }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(t);
-  }, [search]);
+  }, [search, patchParams]);
+
+  const setPage = useCallback((next: number) => patchParams({ page: next > 1 ? next : null }), [patchParams]);
 
   const loadTiers = useCallback(async () => {
     const seq = ++requestSeq.current;
+    let pageRemplacee = false;
     setLoading(true);
     setError(null);
     try {
       const res = (await tiersService.getAll({
-        search: debouncedSearch,
+        search: committedSearch,
         role,
         archives,
         page,
         limit: PAGE_SIZE,
-        sort: sort?.key,
-        order: sort?.dir,
+        sort: sortKey,
+        order: sortDir,
       })) as ContactsPage | ContactRow[];
       if (seq !== requestSeq.current) return;
       const rows = Array.isArray(res) ? res : res?.data ?? [];
+      const pages = Array.isArray(res) ? 1 : res?.pagination?.totalPages ?? 1;
+      // Une page qui n'existe plus (lien ancien, contacts archivés depuis) : la
+      // dernière page plutôt qu'une liste vide qui dirait « aucun contact ».
+      if (page > 1 && page > pages) {
+        pageRemplacee = true;
+        setPage(pages);
+        return;
+      }
       setTiers(rows);
       setTotal(Array.isArray(res) ? rows.length : res?.pagination?.total ?? rows.length);
-      setTotalPages(Array.isArray(res) ? 1 : res?.pagination?.totalPages ?? 1);
+      setTotalPages(pages);
     } catch (err) {
       if (seq !== requestSeq.current) return;
       // Erreur gardée en état : la page dit « Impossible de charger » + « Réessayer »,
@@ -220,53 +277,51 @@ export default function TiersPage() {
       setError(err);
       setTiers([]);
     } finally {
-      if (seq === requestSeq.current) setLoading(false);
+      // Page remplacée : le chargement suivant (nouvelle page) garde l'indicateur.
+      if (seq === requestSeq.current && !pageRemplacee) setLoading(false);
     }
-  }, [debouncedSearch, role, archives, page, sort]);
+  }, [committedSearch, role, archives, page, sortKey, sortDir, setPage]);
 
   useEffect(() => {
     void loadTiers();
   }, [loadTiers]);
 
-  const changeRole = (value: RoleFilter) => {
-    setRole(value);
-    setPage(1);
-  };
+  const changeRole = (value: RoleFilter) => patchParams({ role: value === 'all' ? null : value, page: null });
 
-  const changeArchives = (value: boolean) => {
-    setArchives(value);
-    setPage(1);
-  };
+  const changeArchives = (value: boolean) => patchParams({ archives: value ? '1' : null, page: null });
 
+  /** Recherche, type, archivés et page remis à zéro en une écriture ; le tri reste. */
   const clearFilters = () => {
     setSearch('');
-    setDebouncedSearch('');
-    setRole('all');
-    setArchives(false);
-    setPage(1);
+    ownSearch.current = '';
+    patchParams({ q: null, role: null, archives: null, page: null });
   };
 
   const handleSort = (key: TiersSortKey) => {
-    setSort((s) => toggleSort(s, key));
-    setPage(1);
+    const next = toggleSort(sort, key);
+    const isDefault = next.key === DEFAULT_SORT.key && next.dir === DEFAULT_SORT.dir;
+    patchParams({ sort: isDefault ? null : next.key, order: isDefault ? null : next.dir, page: null });
   };
 
   const handleExport = async () => {
     setExporting(true);
     try {
       const all: ContactRow[] = [];
+      let totalServeur: number | null = null;
       for (let p = 1; p <= EXPORT_MAX_PAGES; p++) {
         const res = (await tiersService.getAll({
-          search: debouncedSearch,
+          search: committedSearch,
           role,
           archives,
           page: p,
           limit: EXPORT_PAGE_SIZE,
-          sort: sort?.key,
-          order: sort?.dir,
+          sort: sortKey,
+          order: sortDir,
         })) as ContactsPage | ContactRow[];
         const rows = Array.isArray(res) ? res : res?.data ?? [];
         all.push(...rows);
+        const serveur = Array.isArray(res) ? undefined : res?.pagination?.total;
+        if (typeof serveur === 'number') totalServeur = serveur;
         const pages = Array.isArray(res) ? 1 : res?.pagination?.totalPages ?? 1;
         if (p >= pages || rows.length === 0) break;
       }
@@ -297,6 +352,15 @@ export default function TiersPage() {
         ],
         'contacts'
       );
+      // Lot 4 : au-delà du plafond, le fichier s'arrête — le dire plutôt que
+      // laisser croire qu'il contient tous les contacts de la liste.
+      const totalListe = Math.max(totalServeur ?? all.length, all.length);
+      if (all.length > 0 && all.length < totalListe) {
+        toast.warning(
+          `Export limité à ${formatNumber(all.length)} contacts sur ${formatNumber(totalListe)} : ` +
+            'affinez la recherche ou le type de contact pour exporter le reste.'
+        );
+      }
     } catch (err) {
       toast.error(getErrorMessage(err, 'Impossible d’exporter les contacts. Réessayez.'));
     } finally {
@@ -430,7 +494,7 @@ export default function TiersPage() {
     }
   };
 
-  const hasFilters = !!debouncedSearch || role !== 'all' || archives;
+  const hasFilters = !!committedSearch || role !== 'all' || archives;
   const unite = (n: number) => `${n > 1 ? 'contacts' : 'contact'}${archives ? (n > 1 ? ' archivés' : ' archivé') : ''}`;
   const status = loading || error ? '' : total === 0 ? `Aucun ${unite(1)}` : `${formatNumber(total)} ${unite(total)}`;
 
@@ -475,14 +539,14 @@ export default function TiersPage() {
     </>
   );
 
-  const emptyTitle = debouncedSearch
-    ? `Aucun ${unite(1)} ne correspond à «\u00A0${debouncedSearch}\u00A0»`
+  const emptyTitle = committedSearch
+    ? `Aucun ${unite(1)} ne correspond à «\u00A0${committedSearch}\u00A0»`
     : archives
       ? 'Aucun contact archivé'
       : role !== 'all'
         ? 'Aucun contact de ce type'
         : 'Aucun contact pour le moment';
-  const emptyDescription = debouncedSearch
+  const emptyDescription = committedSearch
     ? 'Cherchez par nom, téléphone, NIF ou code'
     : archives
       ? 'Un contact archivé sort des listes et des recherches : il se retrouve ici'
@@ -491,7 +555,7 @@ export default function TiersPage() {
         : 'Ajoutez vos clients et fournisseurs pour les facturer et suivre leur solde';
   const emptyAction = hasFilters ? (
     <Button variant="outline" onClick={clearFilters} className="gap-1.5">
-      <X className="h-4 w-4" aria-hidden="true" /> {debouncedSearch ? 'Effacer la recherche' : 'Afficher tous les contacts'}
+      <X className="h-4 w-4" aria-hidden="true" /> {committedSearch ? 'Effacer la recherche' : 'Afficher tous les contacts'}
     </Button>
   ) : (
     <Button onClick={openCreate} className="gap-1.5">

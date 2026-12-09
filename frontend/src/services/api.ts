@@ -1416,6 +1416,17 @@ export interface ResultatStatutDevis {
   credit?: Record<string, number>;
 }
 
+/** Ligne de devis envoyée au serveur (lot 2 : avec ses remises). */
+export interface DevisLignePayload {
+  produit_id: number;
+  quantite: number;
+  prix_unitaire: number;
+  /** Remise en %, appliquée d'abord. */
+  remise_pct?: number;
+  /** Remise en montant (FCFA), appliquée après le pourcentage. */
+  remise_montant?: number;
+}
+
 export const devisService = {
   getAll: async (
     search?: string,
@@ -1444,11 +1455,17 @@ export const devisService = {
     return data;
   },
 
+  /**
+   * Lot 2 : chaque ligne porte sa remise (% puis montant) et le devis sa remise
+   * sur le total ; le serveur recalcule et refuse une remise trop grande (422).
+   */
   create: async (devis: {
     tiers_id: number;
     client_id?: number;
     location_id?: number;
-    lignes: { produit_id: number; quantite: number; prix_unitaire: number }[];
+    lignes: DevisLignePayload[];
+    remise_globale?: number;
+    remise_globale_pct?: number;
     notes?: string;
     /** Fin de validité « AAAA-MM-JJ » ; sans elle, le serveur met J+30. */
     date_validite?: string;
@@ -1475,11 +1492,18 @@ export const devisService = {
     return (data ?? { statut }) as ResultatStatutDevis;
   },
 
+  /**
+   * Lot 2 : sans `remise_globale` ni `remise_globale_pct`, le serveur garde la
+   * remise sur le total du devis ; l'une ou l'autre envoyée décrit toute la
+   * remise (un montant seul remet le pourcentage à 0).
+   */
   update: async (id: number, devis: {
     tiers_id?: number;
     client_id?: number;
     location_id?: number;
-    lignes?: { produit_id: number; quantite: number; prix_unitaire: number }[];
+    lignes?: DevisLignePayload[];
+    remise_globale?: number;
+    remise_globale_pct?: number;
     notes?: string;
     date_validite?: string;
   }): Promise<any> => {

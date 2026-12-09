@@ -17,7 +17,10 @@ router.get('/suggestions', ProduitController.getSuggestions);
 
 router.get('/', ProduitController.getAll);
 router.get('/reorder-suggestions', ProduitController.getReorderSuggestions);
-router.get('/stock-valuation', ProduitController.getStockValuation);
+// Lot 3 : la valorisation au coût est au gérant et à l'admin (page « Valorisation
+// du stock », R.managers). Le stock par catégorie reste ouvert à tous — l'Inventaire
+// et l'inventaire physique y lisent les catégories — sans ses valeurs hors gérant.
+router.get('/stock-valuation', authorize('admin', 'manager'), ProduitController.getStockValuation);
 router.get('/stock-by-category', ProduitController.getStockByCategory);
 router.get('/:id/info-achat', ProduitController.getPurchaseInfo);
 router.get('/:id', ProduitController.getById);

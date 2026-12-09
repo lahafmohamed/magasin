@@ -1,10 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import TiersDetail from './TiersDetail';
 import { ConfirmProvider } from '@/components/ui/confirm-dialog';
-import { tiersService } from '../services/api';
+import { acompteService, tiersService } from '../services/api';
 import type { Tiers } from '../types';
 import { formatDate } from '@/utils/format';
 
@@ -409,5 +409,59 @@ describe('Relevé client en PDF (lot 27-B1)', () => {
     renderAt('/tiers/8');
     await screen.findByRole('table', { name: 'Relevé de compte' });
     expect(screen.getByRole('button', { name: 'Télécharger le relevé client (PDF)' })).toBeInTheDocument();
+  });
+});
+
+describe('Rembourser un acompte (lot 2)', () => {
+  const CLIENT_SEUL = { ...COMPTE_MIXTE, tiers: { ...COMPTE_MIXTE.tiers, est_fournisseur: false } };
+  const acompte = (id: number, methode: string) => ({
+    id,
+    date_acompte: '2026-11-02',
+    methode_paiement: methode,
+    montant: '10000',
+    montant_restant: '10000',
+    statut: 'disponible',
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(tiersService.getCompte).mockResolvedValue(CLIENT_SEUL);
+  });
+
+  afterEach(() => {
+    vi.mocked(acompteService.listForClient).mockResolvedValue([]);
+  });
+
+  it('ne demande plus de numéro de session de caisse : un virement part sans caisse', async () => {
+    const user = userEvent.setup();
+    vi.mocked(acompteService.listForClient).mockResolvedValue([acompte(7, 'virement')]);
+    vi.mocked(acompteService.refund).mockResolvedValue({ acompte_id: 7 });
+    renderAt('/tiers/5');
+
+    await user.click(await screen.findByRole('button', { name: 'Rembourser l’acompte n° 7' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).queryByLabelText(/Session de caisse/)).toBeNull();
+    expect(within(dialog).queryByRole('spinbutton')).toBeNull();
+    expect(dialog).toHaveAccessibleDescription('L’argent est rendu au client par le mode choisi, sans passer par la caisse');
+
+    await user.click(within(dialog).getByRole('button', { name: 'Rembourser l’acompte' }));
+    await waitFor(() => expect(acompteService.refund).toHaveBeenCalledTimes(1));
+    const [id, payload] = vi.mocked(acompteService.refund).mock.calls[0];
+    expect(id).toBe(7);
+    expect(payload).toEqual({ montant: 10000, methode_paiement: 'virement', notes: undefined });
+    expect(payload).not.toHaveProperty('session_caisse_id');
+  });
+
+  it('en espèces, dit que l’argent sort de la caisse ouverte du magasin de l’acompte', async () => {
+    const user = userEvent.setup();
+    vi.mocked(acompteService.listForClient).mockResolvedValue([acompte(8, 'espece')]);
+    renderAt('/tiers/5');
+
+    await user.click(await screen.findByRole('button', { name: 'Rembourser l’acompte n° 8' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveAccessibleDescription(
+      'L’argent sort de la caisse ouverte du magasin de l’acompte et est rendu au client'
+    );
+    expect(within(dialog).queryByLabelText(/Session de caisse/)).toBeNull();
   });
 });

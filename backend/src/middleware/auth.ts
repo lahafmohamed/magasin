@@ -99,9 +99,13 @@ export const authenticate = async (req: AuthRequest, res: Response, next: NextFu
     // password change is required — otherwise the user is permanently locked out.
     // Match the exact method+path (not a loose suffix) so no future route ending
     // in `/change-password` can silently become an unintended bypass.
-    const isChangePasswordRequest =
-      req.method === 'PUT' && `${req.baseUrl}${req.path}` === '/api/auth/change-password';
-    if (decoded.must_change_password && !isChangePasswordRequest) {
+    const route = `${req.baseUrl}${req.path}`;
+    const isChangePasswordRequest = req.method === 'PUT' && route === '/api/auth/change-password';
+    // Se déconnecter reste permis : le jeton garde `must_change_password`
+    // après le changement, et la déconnexion qui le suit répondait 403 — la
+    // session restait active et le cookie n'était pas effacé.
+    const isLogoutRequest = req.method === 'POST' && route === '/api/auth/logout';
+    if (decoded.must_change_password && !isChangePasswordRequest && !isLogoutRequest) {
       res.status(403).json({
         success: false,
         error: 'Vous devez changer votre mot de passe avant de continuer.',

@@ -111,13 +111,14 @@ const ROLE_PERMISSIONS: Record<string, Permission[]> = {
     ],
     // Le caissier ne fait pas de demandes : l'API lui refuse le détail, l'envoi
     // et la modification (un brouillon créé ne pouvait jamais partir).
+    // Ni devis (lot 24-A1) : `POST /devis` et la lecture des devis sont au
+    // vendeur et aux responsables (`salesDocuments` de `routeAccess.ts`).
     caissier: [
         Permissions.STOCK_MAGASIN_VIEW,
         Permissions.STOCK_MAGASIN_WRITE,
         Permissions.TRANSFERT_READ,
         Permissions.TRANSFERT_RECEIVE,
         Permissions.FACTURE_CREATE,
-        Permissions.DEVIS_CREATE,
     ],
 };
 

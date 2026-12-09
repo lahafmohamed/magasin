@@ -492,6 +492,36 @@ export class ReturnService {
           [ligne.produit_id, locationId]
         );
         const stockAvant = stockBefore.length > 0 ? parseInt(stockBefore[0].quantite) : 0;
+        // Lot 2 : l'annulation reprend ce que l'approbation avait remis. Si ce
+        // stock est déjà reparti (revendu, transféré, sorti en perte), le retrait
+        // ferait passer l'emplacement sous zéro : la base le refusait en 500
+        // (23514 `stock_par_location_quantite_check`) — et, sans ligne de stock,
+        // le retrait ne touchait rien mais écrivait quand même son mouvement.
+        // La ligne est verrouillée ci-dessus : le contrôle tient jusqu'au COMMIT.
+        if (direction === -1 && stockAvant < ligne.quantite) {
+          const { rows: noms } = await client.query(
+            `SELECT (SELECT nom FROM produits WHERE id = $1) AS produit,
+                    (SELECT nom FROM stock_locations WHERE id = $2) AS lieu`,
+            [ligne.produit_id, locationId]
+          );
+          const quoi =
+            ligne.etat === 'defectueux'
+              ? 'l’article rangé au Défectueux en est déjà sorti'
+              : 'le stock remis en rayon a déjà été vendu ou sorti';
+          throw businessError(
+            409,
+            `Impossible d’annuler ce retour : ${quoi} (${noms[0]?.produit ?? 'article'} : ` +
+              `${Math.max(0, stockAvant)} en stock à ${noms[0]?.lieu ?? 'l’emplacement du retour'}, ` +
+              `${ligne.quantite} à reprendre).`,
+            'RETOUR_STOCK_SORTI',
+            {
+              produit_id: Number(ligne.produit_id),
+              location_id: Number(locationId),
+              en_stock: stockAvant,
+              a_reprendre: Number(ligne.quantite),
+            }
+          );
+        }
         if (direction === 1) {
           // Restock at the sale-time unit cost when the facture line recorded
           // it (061), else the location's current cmp (costed stock-in).

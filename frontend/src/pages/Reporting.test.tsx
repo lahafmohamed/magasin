@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import Reporting from './Reporting';
-import { reportService } from '@/services/api';
+import { reportService, stockLocationService } from '@/services/api';
 import { downloadCsv } from '@/utils/csv';
 
 const routeAccess = vi.hoisted(() => ({ ouvert: true }));
@@ -221,6 +221,54 @@ describe('Reporting', () => {
     const casse = Object.fromEntries(entetes.map((h, i) => [h, lignes[2][i]]));
     // Des nombres : Excel français les additionne (D8 de la fiche 12).
     expect(casse).toMatchObject({ Motif: 'Casse', Quantité: -3, Valeur: -4772.73, 'Coût unitaire': 1590.91 });
+  });
+
+  // Lot 4 : une créance naît d'une vente — seules les boutiques vendent ; une
+  // perte peut sortir du « Défectueux » d'une boutique — il se filtre aussi.
+  it('lot 4 : créances filtrées par boutique seulement, pertes filtrables jusqu’au « Défectueux »', async () => {
+    // jsdom n'a ni capture de pointeur ni défilement : la liste Radix en a besoin pour s'ouvrir.
+    const proto = Element.prototype as unknown as Record<string, unknown>;
+    proto.hasPointerCapture ??= () => false;
+    proto.releasePointerCapture ??= () => undefined;
+    proto.scrollIntoView ??= () => undefined;
+    const user = userEvent.setup();
+    vi.mocked(stockLocationService.getAll).mockResolvedValue([
+      { id: 1, code: 'MAG-1', nom: 'Boutique centre', location_type: 'magasin', actif: true },
+      { id: 2, code: 'DEP-1', nom: 'Dépôt central', location_type: 'depot', actif: true },
+      { id: 3, code: 'DEF-1', nom: 'Défectueux · Boutique centre', location_type: 'defectueux', actif: true },
+      { id: 4, code: 'MAG-2', nom: 'Boutique fermée', location_type: 'magasin', actif: false },
+    ]);
+    vi.mocked(reportService.getPertes).mockResolvedValue(PERTES);
+    const options = () => screen.getAllByRole('option').map((o) => o.textContent);
+    try {
+      renderPage();
+      await waitFor(() => expect(stockLocationService.getAll).toHaveBeenCalledWith({ inclureDefectueux: true }));
+
+      const creances = await screen.findByRole('combobox', { name: 'Emplacement' });
+      await waitFor(() => {
+        fireEvent.pointerDown(creances, { button: 0, ctrlKey: false, pointerType: 'mouse' });
+        expect(options()).toEqual(['Tous les emplacements', 'Boutique centre (MAG-1)']);
+      });
+      fireEvent.click(screen.getByRole('option', { name: 'Tous les emplacements' }));
+      await waitFor(() => expect(screen.queryByRole('listbox')).not.toBeInTheDocument());
+
+      await user.click(screen.getByRole('tab', { name: 'Pertes et écarts' }));
+      fireEvent.pointerDown(await screen.findByRole('combobox', { name: 'Emplacement' }), {
+        button: 0,
+        ctrlKey: false,
+        pointerType: 'mouse',
+      });
+      await waitFor(() =>
+        expect(options()).toEqual([
+          'Tous les emplacements',
+          'Boutique centre',
+          'Dépôt central',
+          'Défectueux · Boutique centre',
+        ])
+      );
+    } finally {
+      vi.mocked(stockLocationService.getAll).mockResolvedValue([]);
+    }
   });
 
   it('lot 12-F : une erreur des pertes reste dans son onglet, avec « Réessayer »', async () => {

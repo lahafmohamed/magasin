@@ -14,6 +14,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import {
+  EtatParametresImpression,
+  ParametresImpressionContext,
+  useParametresImpression,
+} from '@/components/ui/print-layout';
 
 export type PrintFormat = 'A4' | 'A5';
 
@@ -64,6 +69,11 @@ interface PrintPreviewProps {
  *
  * La feuille reste blanche à dessein — c'est un WYSIWYG de la page imprimée —
  * mais l'habillage écran suit le thème.
+ *
+ * Les paramètres de l'entreprise (en-tête, devise) sont chargés à l'ouverture :
+ * tant qu'ils ne le sont pas, la feuille laisse place au chargement ou à
+ * l'erreur (avec « Réessayer ») et « Imprimer » reste grisé. Le document les
+ * reçoit par `ParametresImpressionContext`.
  */
 export function PrintPreview({
   open,
@@ -72,6 +82,9 @@ export function PrintPreview({
   onFormatChange,
   children,
 }: PrintPreviewProps) {
+  const { parametres, recharger } = useParametresImpression(open);
+  const pret = parametres.etat === 'pret';
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {/* `print-layout` sort la feuille du flux en `position:absolute` : il faut
@@ -80,6 +93,8 @@ export function PrintPreview({
       {/* Pas de description : l'aperçu se décrit par son titre et la feuille.
           aria-describedby={undefined} évite l'avertissement Radix. */}
       <DialogContent aria-describedby={undefined} className="max-w-4xl grid-rows-[auto_1fr] overflow-hidden p-0 gap-0 print:static print:max-w-none print:transform-none print:translate-x-0 print:translate-y-0 print:overflow-visible print:border-0 print:p-0 print:shadow-none">
+        {/* `pr-12` : les 48 px du bouton « Fermer » (44 px à 4 px du bord sur
+            téléphone, 36 px à 12 px au-delà) ; « Imprimer » ne le touche pas. */}
         <DialogHeader className="flex-row items-center justify-between gap-4 space-y-0 border-b p-4 pr-12 print:hidden">
           <DialogTitle className="text-lg font-semibold">Aperçu avant impression</DialogTitle>
           <div className="flex items-center gap-3">
@@ -95,7 +110,9 @@ export function PrintPreview({
                 </SelectContent>
               </Select>
             </div>
-            <Button onClick={() => window.print()} className="gap-2">
+            {/* Grisé tant que l'en-tête n'est pas chargé : la raison s'affiche
+                à la place de la feuille. */}
+            <Button onClick={() => window.print()} disabled={!pret} className="gap-2">
               <Printer className="h-4 w-4" aria-hidden="true" />
               Imprimer
             </Button>
@@ -105,14 +122,24 @@ export function PrintPreview({
             c'est la barre d'outils qui défilerait hors de vue. La feuille défile :
             région focusable et nommée pour la faire défiler au clavier (axe
             scrollable-region-focusable). */}
-        <div
-          tabIndex={0}
-          role="region"
-          aria-label="Document à imprimer"
-          className="min-h-0 overflow-auto bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring print:overflow-visible"
-        >
-          {children}
-        </div>
+        {pret ? (
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label="Document à imprimer"
+            className="min-h-0 overflow-auto bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring print:overflow-visible"
+          >
+            <ParametresImpressionContext.Provider value={parametres.settings}>
+              {children}
+            </ParametresImpressionContext.Provider>
+          </div>
+        ) : (
+          // Hors de la feuille blanche : chargement et erreur suivent le thème
+          // (en sombre, leur texte clair disparaîtrait sur le blanc).
+          <div className="min-h-0 overflow-auto print:hidden">
+            <EtatParametresImpression parametres={parametres} onRetry={recharger} />
+          </div>
+        )}
       </DialogContent>
     </Dialog>
   );

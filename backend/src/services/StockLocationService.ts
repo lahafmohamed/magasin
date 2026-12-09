@@ -1,6 +1,7 @@
+import type { Request } from 'express';
 import pool from '../db/connection';
 import { BaseService } from './BaseService';
-import { AuditService } from './AuditService';
+import { AuditService, champsChanges, magasinDeLocation } from './AuditService';
 import { logger } from '../utils/logger';
 import { businessError } from '../utils/errors';
 
@@ -26,7 +27,23 @@ export interface CreateLocationInput {
   est_principal?: boolean;
   /** Lot 08-G / 13-B : « magasin » vend et a sa caisse, « depot » ne vend pas. */
   location_type?: 'magasin' | 'depot';
-  req?: any;
+  /**
+   * Lot 2 : l'utilisateur connecté, auteur de la trace — jamais le
+   * responsable du site (la création lui attribuait le geste).
+   */
+  acteurId?: number | null;
+  /** Source, adresse IP et navigateur de la trace — jamais dans ses valeurs. */
+  req?: Request;
+}
+
+/** Champs d'un emplacement gardés au journal, avant → après (lot 2). */
+const CHAMPS_EMPLACEMENT = ['code', 'nom', 'adresse', 'responsable_id', 'est_principal', 'location_type'] as const;
+
+/** L'auteur d'une trace : l'acteur passé par le contrôleur, sinon l'utilisateur de la requête. */
+function acteurDe(input: { acteurId?: number | null; req?: Request }): number | null {
+  if (input.acteurId !== undefined && input.acteurId !== null) return input.acteurId;
+  const id = (input.req as (Request & { user?: { id?: number } }) | undefined)?.user?.id;
+  return typeof id === 'number' ? id : null;
 }
 
 /**
@@ -121,16 +138,21 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
         [code, nom, adresse || null, responsable_id || null, est_principal || false, location_type]
       );
 
-      await client.query('COMMIT');
-
-      await AuditService.noter({
-        userId: responsable_id || (req?.user?.id),
+      // Lot 2 : la trace est écrite dans la transaction, au nom de
+      // l'utilisateur connecté — elle créditait le responsable du site.
+      await AuditService.trace(client, {
+        userId: acteurDe(input),
         action: 'create',
         table: 'stock_locations',
-        recordId: rows[0].id,
+        recordId: Number(rows[0].id),
+        documentNumero: rows[0].code,
+        // La caisse d'une boutique naît avec elle (trigger, migration 115).
+        magasinId: await magasinDeLocation(client, rows[0].id),
+        apres: Object.fromEntries(CHAMPS_EMPLACEMENT.map((c) => [c, rows[0][c] ?? null])),
         req,
-        apres: { code, nom, location_type },
       });
+
+      await client.query('COMMIT');
 
       logger.info({ locationId: rows[0].id, code }, 'Stock location created');
 
@@ -152,8 +174,9 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
     try {
       await client.query('BEGIN');
 
+      // Toute la ligne, lue sous le verrou : c'est l'« avant » du journal (lot 2).
       const { rows: existing } = await client.query(
-        'SELECT id, nom, location_type FROM stock_locations WHERE id = $1 FOR UPDATE',
+        'SELECT * FROM stock_locations WHERE id = $1 FOR UPDATE',
         [id]
       );
       if (existing.length === 0) {
@@ -187,15 +210,26 @@ export class StockLocationService extends BaseService<StockLocationRecord> {
         params
       );
 
+      // Lot 2 : les champs changés, avant → après, dans la transaction et au
+      // nom de l'utilisateur connecté. L'objet de la requête partait dans les
+      // valeurs tracées : sa référence circulaire faisait échouer l'écriture,
+      // que `noter` avalait — aucune modification d'emplacement n'était tracée.
+      const diff = champsChanges(existing[0], rows[0], [...CHAMPS_EMPLACEMENT]);
+      if (diff) {
+        await AuditService.trace(client, {
+          userId: acteurDe(input),
+          action: 'update',
+          table: 'stock_locations',
+          recordId: id,
+          documentNumero: rows[0].code,
+          magasinId: await magasinDeLocation(client, id),
+          avant: diff.avant,
+          apres: diff.apres,
+          req: input.req,
+        });
+      }
+
       await client.query('COMMIT');
-      await AuditService.noter({
-        userId: input.req?.user?.id || null,
-        action: 'update',
-        table: 'stock_locations',
-        recordId: id,
-        req: input.req,
-        apres: input,
-      });
       return rows[0];
     } catch (error) {
       await client.query('ROLLBACK');

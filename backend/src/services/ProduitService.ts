@@ -342,13 +342,23 @@ export class ProduitService extends BaseService<ProduitRecord> {
     // Handle sorting — whitelist to prevent SQL injection
     const ALLOWED_SORT = ['nom', 'reference', 'categorie', 'prix_vente', 'stock', 'created_at'];
     const rawSort = (pagination.sort || 'nom').replace(/^p\./, '');
-    const safeSortColumn = ALLOWED_SORT.includes(rawSort) ? `p.${rawSort}` : 'p.nom';
+    const sortKey = ALLOWED_SORT.includes(rawSort) ? rawSort : 'nom';
+    // Lot 2 : filtrée sur un emplacement, la colonne « Stock » est le stock de
+    // CET emplacement — le tri suit ce qui est affiché. Trier sur `p.stock`
+    // (tous emplacements) mettait en tête des « 5 stocks bas » d'une boutique
+    // ou d'un dépôt les produits les plus bas ailleurs, pas chez eux.
+    const sortExpression = sortKey === 'stock' && locationId !== undefined
+      ? 'COALESCE(SUM(spl.quantite), 0)'
+      : `p.${sortKey}`;
+    // Ordre total (nom, puis id) : à égalité de stock ou de catégorie, une page
+    // ne reprend ni ne saute un produit de la précédente (export paginé).
+    const tieBreak = sortKey === 'nom' ? 'p.id ASC' : 'p.nom ASC, p.id ASC';
     const safeSortOrder = pagination.order === 'DESC' ? 'DESC' : 'ASC';
     const safeLimit = Number.isFinite(pagination.limit) ? Math.max(1, Math.min(1000, Math.trunc(pagination.limit))) : 50;
     const safePage = Number.isFinite(pagination.page) ? Math.max(1, Math.trunc(pagination.page)) : 1;
     const safeOffset = (safePage - 1) * safeLimit;
 
-    const finalDataQuery = `${dataQuery} ORDER BY ${safeSortColumn} ${safeSortOrder} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+    const finalDataQuery = `${dataQuery} ORDER BY ${sortExpression} ${safeSortOrder}, ${tieBreak} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
 
     const [dataResult, countResult] = await Promise.all([
       pool.query(finalDataQuery, [...params, safeLimit, safeOffset]),
@@ -757,6 +767,11 @@ export class ProduitService extends BaseService<ProduitRecord> {
    * Lot 10-B (D6) : supprimer un produit qui a encore du stock faisait
    * disparaître sa valeur sans mouvement. Refusé tant qu'un emplacement (actif
    * ou non) en porte : on le sort d'abord (inventaire, perte).
+   *
+   * Lot 2 : refusé aussi (409) tant qu'il est en route dans un transfert
+   * expédié (`PRODUIT_EN_TRANSIT`) ou sur la feuille d'un inventaire en cours
+   * (`INVENTAIRE_EN_COURS`). La suppression groupée de l'écran passe ici,
+   * produit par produit.
    */
   async supprimer(id: number, userId?: number | null, req?: Request): Promise<boolean> {
     const client = await pool.connect();
@@ -785,6 +800,56 @@ export class ProduitService extends BaseService<ProduitRecord> {
           409,
           `« ${p.nom} » a encore ${total} pièce${total > 1 ? 's' : ''} en stock (${detail}) : sortez-les par un inventaire ou une perte avant de le supprimer.`,
           'PRODUIT_EN_STOCK'
+        );
+      }
+      // Lot 2 : du stock en route (transfert expédié, pas encore réceptionné)
+      // n'est dans aucun emplacement — le contrôle ci-dessus ne le voit pas.
+      // Produit supprimé, la réception ferait entrer ce stock dans un produit
+      // qui n'existe plus. Un ancien transfert « en cours » sans expédition
+      // (avant le lot 13-E) ne se réceptionne ni ne s'annule : il ne bloque pas.
+      const { rows: [enRoute] } = await client.query(
+        `SELECT st.id, st.numero_transfer,
+                SUM(COALESCE(stl.quantite_transferee, stl.quantite_demandee))::int AS quantite,
+                ls.nom AS depart, ld.nom AS arrivee
+           FROM stock_transfer_lignes stl
+           JOIN stock_transfers st ON st.id = stl.transfer_id
+           LEFT JOIN stock_locations ls ON ls.id = st.location_source_id
+           LEFT JOIN stock_locations ld ON ld.id = st.location_destination_id
+          WHERE stl.produit_id = $1 AND st.statut = 'en_cours' AND st.expedie_le IS NOT NULL
+          GROUP BY st.id, st.numero_transfer, ls.nom, ld.nom
+          ORDER BY st.id
+          LIMIT 1`,
+        [id]
+      );
+      if (enRoute) {
+        const n = Number(enRoute.quantite);
+        throw businessError(
+          409,
+          `« ${p.nom} » est en route : ${n} pièce${n > 1 ? 's' : ''} dans le transfert ${enRoute.numero_transfer}` +
+            `${enRoute.depart && enRoute.arrivee ? ` (${enRoute.depart} → ${enRoute.arrivee})` : ''}. ` +
+            'Réceptionnez ou annulez ce transfert avant de supprimer le produit.',
+          'PRODUIT_EN_TRANSIT',
+          { transfert_id: Number(enRoute.id), numero_transfer: enRoute.numero_transfer }
+        );
+      }
+      // Lot 2 : sur la feuille d'un inventaire en cours, sa validation
+      // écrirait un écart (un article retrouvé en rayon) sur un produit supprimé.
+      const { rows: [inventaire] } = await client.query(
+        `SELECT i.id, i.numero, sl.nom AS emplacement
+           FROM inventaire_lignes l
+           JOIN inventaires i ON i.id = l.inventaire_id
+           JOIN stock_locations sl ON sl.id = i.location_id
+          WHERE l.produit_id = $1 AND i.statut = 'en_cours'
+          ORDER BY i.id
+          LIMIT 1`,
+        [id]
+      );
+      if (inventaire) {
+        throw businessError(
+          409,
+          `« ${p.nom} » est sur la feuille de l’inventaire ${inventaire.numero} en cours à ${inventaire.emplacement} : validez ou annulez cet inventaire avant de supprimer le produit.`,
+          'INVENTAIRE_EN_COURS',
+          { inventaire_id: Number(inventaire.id), inventaire_numero: inventaire.numero }
         );
       }
       await client.query('UPDATE produits SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1', [id]);

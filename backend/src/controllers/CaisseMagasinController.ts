@@ -3,7 +3,40 @@ import { caisseMagasinService } from '../services/CaisseMagasinService';
 import { AuthRequest } from '../middleware/auth';
 import { PAYMENT_METHODS } from '../utils/paymentMethods';
 import { businessStatusOf } from '../utils/errors';
+import { ROLES_TOUS_EMPLACEMENTS } from '../middleware/permissions';
 import pool from '../db/connection';
+
+/** Lot 24-A1 : rôles qui lisent un historique de caisse (`cash` de `routeAccess.ts`). */
+const ROLES_HISTORIQUE_CAISSE = ['admin', 'manager', 'caissier', 'magasin_staff'];
+
+type HistoriqueCaisses = Awaited<ReturnType<typeof caisseMagasinService.getHistoriqueSessions>>;
+
+/**
+ * Historique des sessions de plusieurs caisses, paginé comme celui d'une seule
+ * (`getHistoriqueSessions` ne prend qu'une caisse) : chaque caisse donne ses
+ * `page × limit` sessions les plus récentes, la fusion garde la page demandée
+ * et additionne les totaux. Aucune caisse : une page vide.
+ */
+async function historiqueDesCaisses(
+  magasinIds: number[],
+  from: string | undefined,
+  to: string | undefined,
+  page: number,
+  limit: number
+): Promise<HistoriqueCaisses> {
+  if (magasinIds.length === 1) {
+    return caisseMagasinService.getHistoriqueSessions(magasinIds[0], from, to, page, limit);
+  }
+  const parCaisse = await Promise.all(
+    magasinIds.map((id) => caisseMagasinService.getHistoriqueSessions(id, from, to, 1, page * limit))
+  );
+  const total = parCaisse.reduce((somme, r) => somme + r.pagination.total, 0);
+  const data = parCaisse
+    .flatMap((r) => r.data)
+    .sort((a, b) => new Date(b.date_ouverture).getTime() - new Date(a.date_ouverture).getTime())
+    .slice((page - 1) * limit, page * limit);
+  return { data, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } };
+}
 
 export class CaisseMagasinController {
   /**
@@ -152,7 +185,16 @@ export class CaisseMagasinController {
   static async getHistorique(req: Request, res: Response): Promise<void> {
     try {
       const authReq = req as AuthRequest;
+      const user = authReq.user!;
       const { magasin_id, from, to, page, limit } = req.query;
+
+      // Lot 24-A1 : l'historique des caisses est au gérant et à l'admin
+      // (partout), au vendeur et au caissier (leurs boutiques seulement). Le
+      // dépôt et le lecteur n'ont pas de caisse : refusés, magasin précisé ou non.
+      if (!ROLES_HISTORIQUE_CAISSE.includes(user.role)) {
+        res.status(403).json({ success: false, error: 'Permissions insuffisantes' });
+        return;
+      }
 
       const isDay = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v));
       if ((from !== undefined && from !== '' && !isDay(from)) || (to !== undefined && to !== '' && !isDay(to))) {
@@ -163,7 +205,7 @@ export class CaisseMagasinController {
       // If magasin_id specified, check permission
       if (magasin_id) {
         const userRole = await caisseMagasinService.getUserMagasinRole(
-          authReq.user!.id, 
+          user.id,
           parseInt(magasin_id as string)
         );
         if (userRole === 'none') {
@@ -172,13 +214,29 @@ export class CaisseMagasinController {
         }
       }
 
-      const result = await caisseMagasinService.getHistoriqueSessions(
-        magasin_id ? parseInt(magasin_id as string) : undefined,
-        from as string,
-        to as string,
-        page ? parseInt(page as string) : 1,
-        limit ? parseInt(limit as string) : 20
-      );
+      const pageN = Math.max(parseInt(page as string) || 1, 1);
+      const limitN = Math.max(parseInt(limit as string) || 20, 1);
+      let result;
+      if (magasin_id || ROLES_TOUS_EMPLACEMENTS.includes(user.role)) {
+        result = await caisseMagasinService.getHistoriqueSessions(
+          magasin_id ? parseInt(magasin_id as string) : undefined,
+          from as string,
+          to as string,
+          pageN,
+          limitN
+        );
+      } else {
+        // Sans magasin précisé, le vendeur et le caissier lisent les caisses de
+        // leurs boutiques — jamais celles de toutes les boutiques.
+        const magasins = await caisseMagasinService.getMagasinsForUser(user.id, user.role);
+        result = await historiqueDesCaisses(
+          magasins.map((m) => Number(m.id)),
+          from as string,
+          to as string,
+          pageN,
+          limitN
+        );
+      }
 
       res.json({
         success: true,

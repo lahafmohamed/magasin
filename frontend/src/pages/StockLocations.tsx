@@ -512,7 +512,7 @@ function CreateLocationDialog({
               id="emplacement-code"
               value={values.code}
               onChange={(e) => setValues((v) => ({ ...v, code: e.target.value }))}
-              placeholder="Ex. : MAG-PLT"
+              placeholder="Ex. : MAG-02"
               maxLength={20}
               autoComplete="off"
               required
@@ -529,7 +529,7 @@ function CreateLocationDialog({
               id="emplacement-nom"
               value={values.nom}
               onChange={(e) => setValues((v) => ({ ...v, nom: e.target.value }))}
-              placeholder="Ex. : Magasin Plateau"
+              placeholder="Ex. : Magasin centre-ville"
               maxLength={100}
               required
               {...fieldErrorProps('emplacement-nom', errors.nom)}

@@ -49,6 +49,8 @@ export class PaiementController {
         userId,
       }));
 
+      // Même clé déjà enregistrée — renvoi, double clic ou envois simultanés
+      // (lot 2 : verrou par clé et filet de l'index unique) : 200, jamais 500.
       if (result.idempotent) {
         res.status(200).json({
           success: true,
@@ -295,8 +297,8 @@ export class PaiementController {
       res.setHeader('Content-Disposition', `attachment; filename="recu-paiement-${id}.pdf"`);
       res.send(buffer);
     } catch (error) {
-      logger.error({ err: error }, 'Erreur GET /api/paiements/:id/recu');
-      res.status(500).json({ success: false, error: 'Erreur serveur' });
+      // Lot 2 : un paiement supprimé entre-temps → 404 du service PDF, pas 500.
+      respondWithError(res, error, 'Erreur GET /api/paiements/:id/recu', 'Erreur serveur');
     }
   }
 }

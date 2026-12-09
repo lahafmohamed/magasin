@@ -22,6 +22,7 @@ import { ChoiceGroup } from '@/components/ui/choice-chips';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { DocumentCode } from '@/components/ui/document-code';
 import { EmptyState } from '@/components/ui/empty-state';
+import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Money } from '@/components/ui/money';
 import { MoneyInput } from '@/components/ui/money-input';
@@ -38,7 +39,7 @@ import { verifierApresCoupure } from '@/utils/apresCoupure';
 import { useNetworkStatus } from '@/hooks/useNetworkStatus';
 import { signalerSaisieEnCours } from '@/utils/chargementPage';
 import { formatCurrency, toNumber } from '@/utils/format';
-import { PAYMENT_METHOD_OPTIONS, type PaymentMethod } from '@/utils/paymentMethod';
+import { formatPaymentMethod, PAYMENT_METHOD_OPTIONS, type PaymentMethod } from '@/utils/paymentMethod';
 import { getValidSalePrice, lineTotal, saleDisabledReason } from '@/utils/salesPrice';
 import { insufficientStockMessage, lineFieldLabel, plural } from '@/validation/salesForms';
 import { printTicket } from '@/utils/ticket';
@@ -48,6 +49,18 @@ import { montantsProposes } from '@/utils/caisseComptoir';
 const COMPTOIR_CODE = 'PASS';
 /** Préférence du poste : l'imprimante est branchée sur ce poste, pas sur un autre. */
 const AUTO_PRINT_KEY = 'vente-comptoir:impression-auto';
+/**
+ * Paiements mobiles : leur numéro de transaction se note à la vente (facultatif)
+ * et s'imprime sur le ticket (« Wave · réf. … »).
+ */
+const MOBILE_MONEY: ReadonlySet<PaymentMethod> = new Set<PaymentMethod>([
+  'wave',
+  'orange_money',
+  'mtn_money',
+  'mobile_money',
+]);
+/** Longueur acceptée par l'API (`paiements[].reference`). */
+const REFERENCE_MAX = 100;
 
 const ID = {
   search: 'comptoir-produit-search',
@@ -55,6 +68,8 @@ const ID = {
   location: 'comptoir-location',
   client: 'comptoir-client',
   recu: 'comptoir-especes-recues',
+  reference: 'comptoir-reference',
+  referenceHint: 'comptoir-reference-aide',
   quantite: (i: number) => `comptoir-ligne-${i}-quantite`,
 };
 
@@ -118,6 +133,7 @@ export default function VenteComptoir() {
   const [changerClient, setChangerClient] = useState(false);
   const [methode, setMethode] = useState<PaymentMethod>('espece');
   const [recu, setRecu] = useState('');
+  const [reference, setReference] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [vente, setVente] = useState<VenteTerminee | null>(null);
   const [printing, setPrinting] = useState(false);
@@ -224,6 +240,9 @@ export default function VenteComptoir() {
   const monnaie = methode === 'espece' && especesRecues !== null ? especesRecues - total : 0;
   const recuInsuffisant = methode === 'espece' && recuNum !== null && recuNum < total;
   const especesBloquees = methode === 'espece' && caisse.status === 'fermee';
+  const paiementMobile = MOBILE_MONEY.has(methode);
+  // Envoyée seulement pour un paiement mobile, et jamais vide (schéma strict).
+  const referencePaiement = paiementMobile ? reference.trim() : '';
 
   // Lot 07-C : une quantité au-delà du stock du magasin bloque l'encaissement
   // (l'API refuserait). Pendant le rechargement du stock (changement de
@@ -244,6 +263,7 @@ export default function VenteComptoir() {
   const nouvelleVente = () => {
     setLignes([]);
     setRecu('');
+    setReference('');
     setMethode('espece');
     setClient(comptoir);
     setChangerClient(false);
@@ -329,7 +349,9 @@ export default function VenteComptoir() {
         tiers_id: client && client.code !== COMPTOIR_CODE ? client.id : undefined,
         location_id: locationId ?? undefined,
         lignes: lignes.map((l) => ({ produit_id: l.produit_id, quantite: l.quantite, prix_unitaire: l.prix })),
-        paiements: [{ methode_paiement: methode }],
+        paiements: [
+          { methode_paiement: methode, ...(referencePaiement ? { reference: referencePaiement } : {}) },
+        ],
         especes_recues: methode === 'espece' ? especesRecues ?? undefined : undefined,
         idempotency_key: idempotencyKey.current,
       });
@@ -340,7 +362,17 @@ export default function VenteComptoir() {
         toast.error('Le serveur n’a pas confirmé la vente. Vérifiez la connexion puis réessayez.');
         return;
       }
-      const terminee: VenteTerminee = { result, especesRecues: methode === 'espece' ? especesRecues : null };
+      // Lot 07-A : un renvoi de la même vente rend celle qui est enregistrée.
+      // Les espèces reçues n'entrent pas dans l'empreinte du panier : celles
+      // retapées depuis la coupure ne sont pas celles de la vente, dont la
+      // monnaie est calculée sur les espèces enregistrées.
+      const especesVente =
+        result.idempotent && result.especes_recues != null
+          ? result.especes_recues
+          : methode === 'espece'
+            ? especesRecues
+            : null;
+      const terminee: VenteTerminee = { result, especesRecues: especesVente };
       setVente(terminee);
       setAnnounce(result.message);
       if (autoPrint) void imprimer(terminee);
@@ -453,12 +485,13 @@ export default function VenteComptoir() {
                           </p>
                         )}
                       </div>
+                      {/* Cibles tactiles de 44 px sous 640 px (`icon-touch`), 36 px au-delà ;
+                          le champ suit la même hauteur pour que la ligne reste alignée. */}
                       <div className="flex items-center gap-1">
                         <Button
                           type="button"
                           variant="outline"
-                          size="icon"
-                          className="h-9 w-9"
+                          size="icon-touch"
                           aria-label={lineFieldLabel('Diminuer la quantité', l.nom)}
                           disabled={!(l.quantite > 1)}
                           onClick={() => setQuantite(i, Math.max(1, l.quantite - 1))}
@@ -472,13 +505,12 @@ export default function VenteComptoir() {
                           onValueChange={(v) => setQuantite(i, v)}
                           aria-label={lineFieldLabel('Quantité', l.nom)}
                           aria-invalid={!(Number.isInteger(l.quantite) && l.quantite > 0) ? true : undefined}
-                          className="h-9 w-14 px-2 text-center"
+                          className="h-11 w-14 px-2 text-center sm:h-9"
                         />
                         <Button
                           type="button"
                           variant="outline"
-                          size="icon"
-                          className="h-9 w-9"
+                          size="icon-touch"
                           aria-label={lineFieldLabel('Augmenter la quantité', l.nom)}
                           onClick={() => setQuantite(i, (Number.isFinite(l.quantite) ? l.quantite : 0) + 1)}
                         >
@@ -492,8 +524,8 @@ export default function VenteComptoir() {
                       <Button
                         type="button"
                         variant="ghost"
-                        size="icon"
-                        className="h-9 w-9 text-muted-foreground hover:bg-danger-50 hover:text-danger-700"
+                        size="icon-touch"
+                        className="text-muted-foreground hover:bg-danger-50 hover:text-danger-700"
                         aria-label={`Retirer ${l.nom} de la vente`}
                         title="Retirer de la vente"
                         onClick={() => retirer(i)}
@@ -562,12 +594,42 @@ export default function VenteComptoir() {
               onValueChange={(m) => {
                 setMethode(m);
                 if (m !== 'espece') setRecu('');
+                // Gardée d'un mode mobile à l'autre (le caissier corrige l'opérateur),
+                // effacée ailleurs : un champ caché n'envoie rien.
+                if (!MOBILE_MONEY.has(m)) setReference('');
               }}
               options={PAYMENT_METHOD_OPTIONS.filter((o) => o.value !== 'cheque' && o.value !== 'virement')}
               layout="grid-2"
               shape="tile"
               size="touch"
             />
+
+            {paiementMobile && (
+              <div className="space-y-2">
+                <Label htmlFor={ID.reference}>
+                  Référence <span className="font-normal text-muted-foreground">(facultatif)</span>
+                </Label>
+                <Input
+                  id={ID.reference}
+                  value={reference}
+                  onChange={(e) => setReference(e.target.value)}
+                  maxLength={REFERENCE_MAX}
+                  autoComplete="off"
+                  spellCheck={false}
+                  aria-describedby={ID.referenceHint}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void encaisser();
+                    }
+                  }}
+                  className="h-11"
+                />
+                <p id={ID.referenceHint} className="text-xs text-muted-foreground">
+                  Numéro de la transaction {formatPaymentMethod(methode)}, imprimé sur le ticket
+                </p>
+              </div>
+            )}
 
             {especesBloquees && (
               <InlineNotice tone="warning">

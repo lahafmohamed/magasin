@@ -4,25 +4,47 @@ import { stockTransferService } from '../services/StockTransferService';
 import { successResponse, paginatedResponse } from '../utils/response';
 import { respondWithError } from '../utils/errors';
 
+/** Plus grande page de transferts servie d'un coup. */
+const LIMITE_MAX = 200;
+
+/** Un entier lu dans la requête, sinon la valeur par défaut. */
+function entierDe(valeur: unknown, defaut: number): number {
+  const n = Number.parseInt(String(valeur ?? ''), 10);
+  return Number.isFinite(n) ? n : defaut;
+}
+
+/**
+ * Lot 2 : page ≥ 1 et limite entre 1 et 200, lues une fois pour la requête et
+ * pour la réponse — `limit=-1` ou `page=-1` finissaient en 500 (LIMIT ou
+ * OFFSET négatif).
+ */
+export function bornerPagination(query: { page?: unknown; limit?: unknown }): { page: number; limit: number } {
+  return {
+    page: Math.max(1, entierDe(query.page, 1)),
+    limit: Math.min(LIMITE_MAX, Math.max(1, entierDe(query.limit, 20))),
+  };
+}
+
 export class StockTransferController {
   /**
    * Get all stock transfers
    */
   static async getAll(req: AuthRequest, res: Response): Promise<void> {
     try {
-      const { search, statut, page, limit } = req.query;
+      const { search, statut } = req.query;
+      const { page, limit } = bornerPagination(req.query);
 
       const transfers = await stockTransferService.getAll(
         {
           search: search as string,
           statut: statut as string,
-          page: parseInt(page as string) || 1,
-          limit: parseInt(limit as string) || 20,
+          page,
+          limit,
         },
         req.user ? { id: req.user.id, role: req.user.role } : null
       );
 
-      paginatedResponse(res, transfers.data, transfers.total, parseInt(page as string) || 1, parseInt(limit as string) || 20, 'Transferts récupérés avec succès');
+      paginatedResponse(res, transfers.data, transfers.total, page, limit, 'Transferts récupérés avec succès');
     } catch (error: any) {
       console.error('StockTransferController:', error);
       res.status(500).json({ success: false, error: 'Erreur serveur' });

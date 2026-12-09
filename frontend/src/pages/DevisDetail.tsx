@@ -5,7 +5,8 @@ import { Download, FileCheck, FilePlus, FileText, Printer, Truck } from 'lucide-
 import { devisService, type PrixChangeDevis, type ResultatStatutDevis } from '@/services/api';
 import { formatDate, formatNumber, formatPercent, toNumber } from '@/utils/format';
 import { arrondiFranc, lineGross } from '@/utils/salesPrice';
-import { getErrorCode, getErrorMessage } from '@/utils/errors';
+import { getErrorCode, getErrorMessage, HORS_LIGNE_ECRITURE } from '@/utils/errors';
+import { useNetworkStatus } from '@/hooks/useNetworkStatus';
 import { annoncerConfirmation, prixChangesDeLErreur, prixChangesDesLignes } from '@/utils/devisConfirmation';
 import { ProlongerDevisDialog } from '@/components/ProlongerDevisDialog';
 import { Button, buttonVariants } from '@/components/ui/button';
@@ -94,6 +95,9 @@ const HEADER_LINK_CLASS =
 const isEditable = (statut: string) => statut === 'brouillon' || statut === 'envoye';
 const isDeletable = (statut: string) => ['brouillon', 'envoye', 'refuse', 'annule'].includes(statut);
 
+/** Statuts qu'un geste de la fiche peut demander (`TRANSITIONS_DEVIS` du serveur). */
+type StatutDemande = 'brouillon' | 'envoye' | 'accepte' | 'refuse' | 'annule';
+
 const quantiteOf = (l: DevisLigne) => toNumber(l.quantite) ?? 0;
 const livreOf = (l: DevisLigne) => toNumber(l.livre) ?? 0;
 /** Unités sur un bon pas encore livré. */
@@ -121,6 +125,7 @@ export default function DevisDetail() {
   const { user } = useAuth();
   const canOpen = useRouteAccess();
   const isAdmin = user?.role === 'admin';
+  const { online } = useNetworkStatus();
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
@@ -161,11 +166,13 @@ export default function DevisDetail() {
     else await load();
   };
 
-  const changeStatut = async (
-    statut: 'accepte' | 'refuse' | 'annule',
-    success: (resultat: ResultatStatutDevis) => void
-  ) => {
+  const changeStatut = async (statut: StatutDemande, success: (resultat: ResultatStatutDevis) => void) => {
     if (!devis) return;
+    // Lot 2 : hors ligne, rien ne part (les boutons sont déjà grisés).
+    if (!online) {
+      toast.error(HORS_LIGNE_ECRITURE);
+      return;
+    }
     setActionLoading(true);
     try {
       const resultat = await devisService.updateStatut(devis.id, statut);
@@ -177,7 +184,11 @@ export default function DevisDetail() {
         setProlongation({ prixChanges: prixChangesDeLErreur(err) ?? prixChangesDesLignes(devis.lignes) });
         void recharger();
       } else {
+        // Lot 2 : un refus du serveur (409 `DEVIS_BL_LIVRE`, `DEVIS_BL_FACTURE`,
+        // `DEVIS_AVEC_BL`, `DEVIS_EXPIRE`…) dit pourquoi, tel quel ; la fiche
+        // est relue, car le devis ou ses bons ont changé depuis son ouverture.
         toast.error(getErrorMessage(err, 'Impossible de mettre à jour le devis. Réessayez.'));
+        if ((err as { response?: { status?: number } } | null)?.response?.status === 409) void recharger();
       }
     } finally {
       setActionLoading(false);
@@ -210,11 +221,25 @@ export default function DevisDetail() {
     await changeStatut('accepte', (resultat) => annoncerConfirmation(numero, resultat, livrerVers(devisId)));
   };
 
+  /**
+   * Lot 2 : un devis confirmé peut avoir des bons à livrer (rien n'est sorti) ;
+   * le refuser ou l'annuler les annule avec lui — la confirmation le dit.
+   * Marchandise déjà sortie : la confirmation n'annonce rien sur le stock, le
+   * serveur refuse (409) et dit quoi faire (annuler le bon, retour client).
+   */
+  const marchandiseSortie = (devis?.livraison?.livre ?? 0) > 0;
+  const bonsALivrer = !marchandiseSortie && (devis?.livraison?.sur_bons ?? 0) > 0;
+  const suiteBons = marchandiseSortie
+    ? ''
+    : bonsALivrer
+      ? ' Ses bons de livraison à livrer seront annulés avec lui ; rien n’est sorti du stock.'
+      : ' Aucun stock n’est concerné.';
+
   const handleRefuse = async () => {
     if (!devis) return;
     const ok = await confirm({
       title: `Le client a refusé le devis ${numero} ?`,
-      description: 'Le devis passera au statut Refusé et ne pourra plus être confirmé ni modifié.',
+      description: `Le devis passera au statut Refusé et ne pourra plus être confirmé ni modifié.${bonsALivrer ? suiteBons : ''}`,
       confirmLabel: 'Marquer comme refusé',
     });
     if (!ok) return;
@@ -225,7 +250,7 @@ export default function DevisDetail() {
     if (!devis) return;
     const ok = await confirm({
       title: `Annuler le devis ${numero} ?`,
-      description: 'Le devis passera au statut Annulé et ne pourra plus être confirmé ni modifié. Aucun stock n’est concerné.',
+      description: `Le devis passera au statut Annulé et ne pourra plus être confirmé ni modifié.${suiteBons}`,
       confirmLabel: 'Annuler le devis',
       cancelLabel: 'Garder le devis',
       destructive: true,
@@ -234,8 +259,38 @@ export default function DevisDetail() {
     await changeStatut('annule', () => toast.success(`Devis ${numero} annulé`));
   };
 
+  /** Lot 2 : brouillon → envoyé (réversible, sans confirmation). */
+  const handleMarkSent = async () => {
+    if (!devis) return;
+    await changeStatut('envoye', () => toast.success(`Devis ${numero} marqué comme envoyé`));
+  };
+
+  /**
+   * Lot 2 : remettre en brouillon. Depuis « Envoyé », sans conséquence ; depuis
+   * « Confirmé » (sans bon), le devis redevient modifiable et devra être
+   * confirmé de nouveau : on le demande d'abord.
+   */
+  const handleBackToDraft = async () => {
+    if (!devis) return;
+    if (devis.statut === 'accepte') {
+      const ok = await confirm({
+        title: `Remettre le devis ${numero} en brouillon ?`,
+        description:
+          'Le devis redevient modifiable. Il devra être confirmé de nouveau avant d’être livré.',
+        confirmLabel: 'Remettre en brouillon',
+        cancelLabel: 'Garder le devis confirmé',
+      });
+      if (!ok) return;
+    }
+    await changeStatut('brouillon', () => toast.success(`Devis ${numero} remis en brouillon`));
+  };
+
   const handleDelete = async () => {
     if (!devis) return;
+    if (!online) {
+      toast.error(HORS_LIGNE_ECRITURE);
+      return;
+    }
     const ok = await confirm({
       title: `Supprimer le devis ${numero} ?`,
       description: 'Le devis sera supprimé définitivement. Aucun stock ni paiement n’est concerné.',
@@ -350,7 +405,7 @@ export default function DevisDetail() {
   let primaryAction: ReactNode = undefined;
   if (editable) {
     primaryAction = (
-      <Button size="touch" onClick={() => void handleConfirm()} disabled={actionLoading} className="gap-2">
+      <Button size="touch" onClick={() => void handleConfirm()} disabled={actionLoading || !online} className="gap-2">
         <FileCheck className="h-4 w-4" aria-hidden="true" />
         Confirmer le devis
       </Button>
@@ -391,17 +446,45 @@ export default function DevisDetail() {
     }
   };
 
+  // Lot 2 : les transitions de `TRANSITIONS_DEVIS` que la fiche n'offrait pas.
+  // Un devis confirmé se refuse ou s'annule ; si de la marchandise est sortie,
+  // le serveur refuse (409 `DEVIS_BL_LIVRE` / `DEVIS_BL_FACTURE`) en disant
+  // quoi faire, et son message s'affiche tel quel. Il ne redevient brouillon
+  // que sans aucun bon (sinon 409 `DEVIS_AVEC_BL`) : l'entrée n'est pas offerte.
+  const confirme = devis.statut === 'accepte';
+  const sansBon = (livraison?.sur_bons ?? 0) === 0;
+  const peutEnvoyer = devis.statut === 'brouillon' && !devis.expire;
+  const peutRemettreEnBrouillon = devis.statut === 'envoye' || (confirme && sansBon);
+  const peutRefuserOuAnnuler = editable || confirme;
+  const ecritureBloquee = actionLoading || !online;
+  const aDesGestes = editable || peutRemettreEnBrouillon || peutRefuserOuAnnuler || (isAdmin && isDeletable(devis.statut));
+
   const moreActions: Array<PageHeaderMenuAction | false> = [
     editable && { label: 'Modifier le devis', to: `/devis/${devis.id}/edit` },
     { label: 'Télécharger le PDF', icon: Download, onSelect: () => void downloadPdf() },
-    editable && { label: 'Marquer comme refusé par le client', onSelect: () => void handleRefuse(), disabled: actionLoading },
-    editable && { label: 'Annuler le devis', destructive: true, onSelect: () => void handleCancel(), disabled: actionLoading },
+    peutEnvoyer && { label: 'Marquer comme envoyé', onSelect: () => void handleMarkSent(), disabled: ecritureBloquee },
+    peutRemettreEnBrouillon && {
+      label: 'Remettre en brouillon',
+      onSelect: () => void handleBackToDraft(),
+      disabled: ecritureBloquee,
+    },
+    peutRefuserOuAnnuler && {
+      label: 'Marquer comme refusé par le client',
+      onSelect: () => void handleRefuse(),
+      disabled: ecritureBloquee,
+    },
+    peutRefuserOuAnnuler && {
+      label: 'Annuler le devis',
+      destructive: true,
+      onSelect: () => void handleCancel(),
+      disabled: ecritureBloquee,
+    },
     isAdmin &&
       isDeletable(devis.statut) && {
         label: 'Supprimer le devis',
         destructive: true,
         onSelect: () => void handleDelete(),
-        disabled: actionLoading,
+        disabled: ecritureBloquee,
       },
   ];
 
@@ -564,6 +647,9 @@ export default function DevisDetail() {
       primaryAction={primaryAction}
       moreActions={moreActions}
     >
+      {/* Lot 2 : pourquoi les gestes sont grisés, en texte visible. */}
+      {!online && aDesGestes && <p className="text-sm text-warning-700">{HORS_LIGNE_ECRITURE}</p>}
+
       <DocumentLifecycle
         steps={[
           { label: 'Devis', numero, current: true },

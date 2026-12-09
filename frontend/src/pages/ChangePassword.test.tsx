@@ -70,4 +70,13 @@ describe('ChangePassword', () => {
     expect(changePassword).toHaveBeenCalledWith('provisoire1', 'Nouveau2026');
     expect(sessionStorage.getItem('login-notice')).toBe('mot-de-passe-modifie');
   });
+
+  // La déconnexion passe par `POST /auth/logout`, que le serveur accepte désormais
+  // malgré le changement imposé (avant : 403, session jamais révoquée).
+  it('« Se déconnecter » ferme la session sans changer le mot de passe', async () => {
+    render(<ChangePassword />);
+    fireEvent.click(screen.getByRole('button', { name: 'Se déconnecter' }));
+    await waitFor(() => expect(logout).toHaveBeenCalledTimes(1));
+    expect(changePassword).not.toHaveBeenCalled();
+  });
 });

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import Employes from './Employes';
 import { ConfirmProvider } from '@/components/ui/confirm-dialog';
@@ -77,5 +77,68 @@ describe('Employes', () => {
     expect(within(card).getByText('Caissière principale')).toBeInTheDocument();
     expect(within(card).queryByText('Poste')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Voir la fiche de Yacouba Touré' })).toBeInTheDocument();
+  });
+
+  // Lot 4 : le tableau des commissions (cinq colonnes) devient une carte par
+  // vente sur téléphone — montant de la vente, taux et commission lisibles.
+  it('lists the commissions as a table and as one phone card per sale', async () => {
+    vi.mocked(employeService.getCommissionSummary).mockResolvedValue({
+      total_ventes: 2,
+      total_montant_ventes: '350000',
+      total_commissions: '7000',
+      commissions_en_attente: 1,
+      commissions_payees: 1,
+    });
+    vi.mocked(employeService.getCommissions).mockResolvedValue([
+      {
+        id: 1,
+        facture_id: 40,
+        numero_facture: 'FAC-2026-00040',
+        date_vente: '2026-03-02',
+        montant_vente: '250000',
+        taux_commission: '2',
+        montant_commission: '5000',
+        statut: 'payee',
+      },
+      {
+        id: 2,
+        facture_id: 41,
+        numero_facture: null,
+        date_vente: '2026-03-05',
+        montant_vente: '100000',
+        taux_commission: '2',
+        montant_commission: '2000',
+        statut: 'en_attente',
+      },
+    ]);
+    renderPage();
+    const list = await screen.findByRole('table', { name: 'Liste des employés' });
+    fireEvent.click(within(list).getByRole('button', { name: 'Adjoua Yao' }));
+
+    const dialog = await screen.findByRole('dialog');
+    const table = await within(dialog).findByRole('table', { name: 'Commissions de l’année' });
+    expect(within(table).getAllByRole('columnheader').map((th) => th.textContent)).toEqual([
+      'Date',
+      'Facture',
+      'Vente',
+      'Taux',
+      'Commission',
+    ]);
+
+    // Les cartes défilent dans une région nommée, à hauteur bornée comme le tableau.
+    const region = within(dialog).getByRole('region', { name: 'Commissions de l’année' });
+    expect(region.className).toContain('max-h-96');
+    const cards = within(region).getAllByRole('article');
+    expect(cards).toHaveLength(2);
+    const first = cards[0];
+    expect(within(first).getByRole('heading', { level: 3 })).toHaveTextContent('FAC-2026-00040');
+    const valeur = (card: HTMLElement, label: string) =>
+      within(card).getByText(label, { selector: 'dt' }).nextElementSibling as HTMLElement;
+    expect(valeur(first, 'Vente')).toHaveTextContent(/^250\s000\s/);
+    expect(valeur(first, 'Taux')).toHaveTextContent(/^2\s%$/);
+    expect(valeur(first, 'Commission')).toHaveTextContent(/^5\s000\s/);
+    // Une vente sans numéro de facture garde un titre lisible.
+    expect(within(cards[1]).getByRole('heading', { level: 3 })).toHaveTextContent('Facture sans numéro');
+    expect(valeur(cards[1], 'Commission')).toHaveTextContent(/^2\s000\s/);
   });
 });

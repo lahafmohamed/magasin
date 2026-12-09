@@ -15,9 +15,13 @@ import { successResponse } from '../utils/response';
 import { AuthRequest } from '../middleware/auth';
 import { parsePagination } from '../utils/pagination';
 import { businessStatusOf } from '../utils/errors';
-import { PRODUCT_MONEY_KEYS, redactForRole, seesAmounts } from '../utils/roleRedaction';
+import { PRODUCT_MONEY_KEYS, redactForRole, redactMouvementsForRole, seesAmounts, seesCosts } from '../utils/roleRedaction';
 
-/** E2: dépôt staff see stock quantities, never purchase or sale prices. */
+/**
+ * E2: dépôt staff see stock quantities, never purchase or sale prices.
+ * Lot 3: cost, CMP, stock value and margin stay with admin and manager; the
+ * other roles keep the sale price only.
+ */
 const redact = <T>(req: Request, data: T): T =>
   redactForRole((req as AuthRequest).user?.role, data, PRODUCT_MONEY_KEYS);
 
@@ -226,11 +230,15 @@ export class ProduitController {
         res.status(400).json({ success: false, error: 'Aucun champ à mettre à jour' });
         return;
       }
-      // A role that does not see prices does not change them (E2): a form
-      // without price fields must not reset them.
-      const body = seesAmounts(authReq.user?.role)
-        ? req.body
-        : (({ prix_achat: _pa, prix_vente: _pv, ...rest }) => rest)(req.body);
+      // A role that does not see a price does not change it (E2, lot 3): a
+      // form without price fields must not reset them.
+      const role = authReq.user?.role;
+      const { prix_achat: prixAchat, prix_vente: prixVente, ...sansPrix } = req.body;
+      const body = {
+        ...sansPrix,
+        ...(seesCosts(role) && prixAchat !== undefined ? { prix_achat: prixAchat } : {}),
+        ...(seesAmounts(role) && prixVente !== undefined ? { prix_vente: prixVente } : {}),
+      };
       if (Object.keys(body).length === 0) {
         res.status(400).json({ success: false, error: 'Aucun champ à mettre à jour' });
         return;
@@ -364,6 +372,10 @@ export class ProduitController {
     res.status(500).json({ success: false, error: 'Erreur serveur' });
   }
 
+  /**
+   * Valorisation du stock : la route est réservée au gérant et à l'admin
+   * (lot 3) ; le masquage reste en défense si elle s'ouvrait à un autre rôle.
+   */
   static async getStockValuation(req: Request, res: Response): Promise<void> {
     try {
       const data = await produitService.getStockValuation();
@@ -374,6 +386,12 @@ export class ProduitController {
     }
   }
 
+  /**
+   * Stock par catégorie. Ouvert à tous : l'Inventaire et l'inventaire
+   * physique y lisent la liste des catégories, pour tous les rôles. Lot 3 :
+   * hors gérant et admin, une ligne n'a plus que la catégorie, le nombre de
+   * produits et les unités — ni valeur au coût, ni valeur de vente.
+   */
   static async getStockByCategory(req: Request, res: Response): Promise<void> {
     try {
       const data = await produitService.getStockByCategory();
@@ -408,7 +426,9 @@ export class ProduitController {
     try {
       const data = await produitService.getStockHistory(parseInt(req.params.id), parseInt(req.query.limit as string) || 50);
       // Lot 15-C : le dépôt voit les quantités, jamais la valeur d'un mouvement.
-      res.json(successResponse(redact(req, data)));
+      // Lot 3 : de même pour tout rôle hors gérant et admin, et le motif
+      // d'une réévaluation (qui écrit le coût en clair) devient un libellé.
+      res.json(successResponse(redactMouvementsForRole((req as AuthRequest).user?.role, data)));
     } catch (error) {
       loggerError('GET /api/produits/:id/mouvements', error);
       res.status(500).json({ success: false, error: 'Erreur serveur' });
@@ -544,7 +564,9 @@ export class ProduitController {
 
       // E2: dépôt staff get the supplier side only — who supplies it, when it
       // was last bought and in what quantity — never a price nor a customer.
-      if (!seesAmounts((req as AuthRequest).user?.role)) {
+      // Lot 3: so does every role but admin and manager (the route has no
+      // role guard; the screen only offers it to them).
+      if (!seesCosts((req as AuthRequest).user?.role)) {
         res.json(
           successResponse({
             default_supplier: defaultSupplier.raison_sociale
@@ -644,15 +666,10 @@ export class ProduitController {
         locationId
       );
 
-      // Le coût d'achat reste réservé au gérant et à l'administrateur (U-26) :
-      // la recherche sert aussi les formulaires de vente du caissier.
-      const role = (req as AuthRequest).user?.role;
-      const canSeeCost = role === 'admin' || role === 'manager';
-      const data = redact(req, canSeeCost
-        ? results
-        : results.map(({ prix_achat: _prixAchat, ...rest }) => rest));
-
-      res.json(successResponse(data));
+      // Le coût d'achat reste réservé au gérant et à l'administrateur (U-26,
+      // lot 3 : `redact` le retire) : la recherche sert aussi les formulaires
+      // de vente du caissier.
+      res.json(successResponse(redact(req, results)));
     } catch (error) {
       loggerError('GET /api/produits/search/fuzzy', error);
       res.status(500).json({ success: false, error: 'Erreur serveur' });

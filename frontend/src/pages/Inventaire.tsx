@@ -43,7 +43,7 @@ import { QueryErrorState } from '@/components/ui/query-state';
 import { LoadingState, Spinner } from '@/components/ui/loading';
 import { ListSkeleton, TableSkeleton } from '@/components/ui/skeleton';
 import { Pagination } from '@/components/ui/pagination';
-import { ResponsiveTable } from '@/components/ui/responsive-table';
+import { DataCard, DataCardRow, ResponsiveTable } from '@/components/ui/responsive-table';
 import { SortableHeader, type SortState } from '@/components/ui/sortable-header';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -97,6 +97,16 @@ const PURCHASE_INFO_ROLES = ['admin', 'manager'];
 
 /** Valeur du filtre « Tous les emplacements » (paramètre d'URL `location_id`). */
 const ALL_LOCATIONS = 'tous';
+
+/** Admin et gérant travaillent partout : la liste s'ouvre sur tous les emplacements. */
+const PARTOUT_ROLES = ['admin', 'manager'];
+
+/**
+ * Export CSV (lot 2) : l'API sert au plus 100 produits par page
+ * (`parsePagination`) ; l'export lit les pages une à une, jusqu'à ce plafond.
+ */
+const EXPORT_PAGE = 100;
+const EXPORT_MAX_LIGNES = 5000;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -165,7 +175,7 @@ interface StockMovement {
   reference_liee?: string | null;
   location_id: number | null;
   date_mouvement: string;
-  /** Lot 15-C : variation de valeur du site (signée) ; absente pour le dépôt. */
+  /** Lot 15-C : variation de valeur du site (signée) ; absente hors gérant et admin (lot 3). */
   valeur?: number | string | null;
   utilisateur_nom?: string | null;
   /** Lot 12-D : motif d'une correction. */
@@ -342,7 +352,8 @@ export default function Inventaire() {
   const [locations, setLocations] = useState<StockLocation[]>([]);
   const [locationsError, setLocationsError] = useState<unknown>(null);
   const [locationsReady, setLocationsReady] = useState(false);
-  const [userLocationId, setUserLocationId] = useState<string | null>(null);
+  /** Emplacement « à soi » deviné sans fiche (U-22) : magasin de la caisse, dépôt. */
+  const [guessedLocationId, setGuessedLocationId] = useState<string | null>(null);
 
   const loadLocations = useCallback(async () => {
     setLocationsError(null);
@@ -360,8 +371,9 @@ export default function Inventaire() {
       setLocations([]);
     }
 
-    // L'emplacement « à soi » : le magasin de la caisse pour le personnel de
-    // magasin, le dépôt pour le personnel dépôt. Les responsables voient tout.
+    // L'emplacement « à soi » deviné, quand la fiche n'en donne pas (ci-dessous) :
+    // le magasin de la caisse pour le personnel de magasin, le dépôt pour le
+    // personnel dépôt. Les responsables voient tout.
     let own: string | null = null;
     if (role === 'magasin_staff' || role === 'caissier') {
       try {
@@ -375,13 +387,33 @@ export default function Inventaire() {
       const depot = active.find((l) => l.location_type === 'depot');
       own = depot ? String(depot.id) : null;
     }
-    setUserLocationId(own);
+    setGuessedLocationId(own);
     setLocationsReady(true);
   }, [role]);
 
   useEffect(() => {
     void loadLocations();
   }, [loadLocations]);
+
+  /**
+   * Lot 2 : l'emplacement par défaut de la fiche utilisateur (`GET /auth/me`,
+   * lot 13-C), s'il est parmi les emplacements actifs de la liste.
+   */
+  const emplacementDefautId = user?.emplacement_defaut_id ?? null;
+  const ficheLocationId = useMemo(
+    () =>
+      emplacementDefautId !== null && locations.some((l) => Number(l.id) === Number(emplacementDefautId))
+        ? String(emplacementDefautId)
+        : null,
+    [emplacementDefautId, locations]
+  );
+  /**
+   * L'emplacement « à soi » : celui de la fiche d'abord, sinon celui deviné
+   * (U-22). Admin et gérant n'en ont pas pour la liste, qui s'ouvre sur tous
+   * les emplacements (les liens « tous emplacements confondus » du tableau de
+   * bord y mènent) ; leur emplacement par défaut sert aux saisies.
+   */
+  const userLocationId = PARTOUT_ROLES.includes(role) ? null : (ficheLocationId ?? guessedLocationId);
 
   // `location_id` : liens du tableau de bord (« Stock bas » de son magasin ou
   // du dépôt) ; `emplacement` : ancien nom du paramètre, encore lu.
@@ -431,6 +463,7 @@ export default function Inventaire() {
   const defaultWriteLocationId =
     (locationFilter && locationFilter !== ALL_LOCATIONS ? locationFilter : null) ??
     userLocationId ??
+    ficheLocationId ??
     (locations.find((l) => l.est_principal) ?? locations[0])?.id?.toString() ??
     '';
 
@@ -642,17 +675,45 @@ export default function Inventaire() {
     if (locationFilter === null) return;
     setExporting(true);
     try {
-      const response = (await produitService.getAll(
-        debouncedSearch || undefined,
-        categorieFilter === 'all' ? undefined : categorieFilter,
-        stockBasActif,
-        1,
-        1000,
-        sort.key,
-        sort.dir,
-        locationParam
-      )) as { data?: RawRecord[] } | RawRecord[];
-      const rows = (Array.isArray(response) ? response : response?.data ?? []).map(toProduct);
+      // Lot 2 : l'export demandait 1 000 lignes d'un coup ; l'API en sert 100
+      // au plus — le fichier s'arrêtait au 100e produit sans rien dire. Les
+      // pages sont lues une à une, dans l'ordre de la liste (ordre total côté
+      // serveur), jusqu'au total ou au plafond, annoncé s'il est atteint.
+      const rows: InventoryProduct[] = [];
+      const dejaLus = new Set<number>();
+      let totalServeur: number | null = null;
+      for (let pageExport = 1; rows.length < EXPORT_MAX_LIGNES; pageExport++) {
+        const response = (await produitService.getAll(
+          debouncedSearch || undefined,
+          categorieFilter === 'all' ? undefined : categorieFilter,
+          stockBasActif,
+          pageExport,
+          EXPORT_PAGE,
+          sort.key,
+          sort.dir,
+          locationParam
+        )) as
+          | { data?: RawRecord[]; pagination?: { total?: number; totalPages?: number; limit?: number } }
+          | RawRecord[];
+        const lus = (Array.isArray(response) ? response : response?.data ?? []).map(toProduct);
+        const pagination = Array.isArray(response) ? undefined : response?.pagination;
+        if (typeof pagination?.total === 'number') totalServeur = pagination.total;
+        const avant = rows.length;
+        for (const p of lus) {
+          if (dejaLus.has(p.id)) continue;
+          dejaLus.add(p.id);
+          rows.push(p);
+        }
+        const fini =
+          !pagination ||
+          lus.length < (pagination.limit ?? EXPORT_PAGE) ||
+          rows.length === avant ||
+          (totalServeur !== null && rows.length >= totalServeur) ||
+          (typeof pagination.totalPages === 'number' && pageExport >= pagination.totalPages);
+        if (fini) break;
+      }
+      rows.splice(EXPORT_MAX_LIGNES);
+      const total = Math.max(totalServeur ?? rows.length, rows.length);
       const headers = [
         'Référence',
         'Code-barres',
@@ -684,7 +745,14 @@ export default function Inventaire() {
         ];
       });
       downloadCsv(`inventaire_${new Date().toISOString().split('T')[0]}.csv`, headers, lines);
-      toast.success('Fichier CSV téléchargé');
+      if (rows.length < total) {
+        toast.warning(
+          `Fichier CSV limité à ${plural(rows.length, 'produit', 'produits')} sur ${formatNumber(total)} : ` +
+            'filtrez la liste (emplacement, catégorie, recherche) pour exporter le reste.'
+        );
+      } else {
+        toast.success(`Fichier CSV téléchargé : ${plural(rows.length, 'produit', 'produits')}`);
+      }
     } catch (err) {
       toast.error(getErrorMessage(err, 'Impossible d’exporter en CSV. Réessayez.'));
     } finally {
@@ -1293,6 +1361,7 @@ export default function Inventaire() {
         <HistoryDialog
           product={historyProduct}
           locationName={locationName}
+          canSeeCost={canSeeCost}
           onClose={() => setHistoryProduct(null)}
         />
       )}
@@ -2294,10 +2363,17 @@ function CategoryDialog({
 function HistoryDialog({
   product,
   locationName,
+  canSeeCost,
   onClose,
 }: {
   product: InventoryProduct;
   locationName: (id: number | null) => string | null;
+  /**
+   * Lot 3 : valeur d'un mouvement et motif d'une réévaluation (qui écrit le
+   * coût en clair) au gérant et à l'admin seulement — l'API les retire déjà
+   * aux autres rôles, l'écran ne les montre pas même s'ils arrivaient.
+   */
+  canSeeCost: boolean;
   onClose: () => void;
 }) {
   const [movements, setMovements] = useState<StockMovement[]>([]);
@@ -2355,6 +2431,9 @@ function HistoryDialog({
                 const quantite = Math.trunc(num(m.quantite));
                 const entrant = quantite > 0;
                 const where = locationName(m.location_id);
+                // Le libellé « Réévaluation du coût » suffit à qui ne voit pas les coûts.
+                const montrerMotif = canSeeCost || m.type_mouvement !== 'reevaluation';
+                const montrerValeur = canSeeCost && m.valeur !== undefined && m.valeur !== null;
                 return (
                   <li key={m.id} className="flex items-start justify-between gap-3 px-3 py-2.5">
                     <div className="min-w-0 space-y-0.5">
@@ -2364,7 +2443,7 @@ function HistoryDialog({
                         {where ? ` · ${where}` : ''}
                         {m.utilisateur_nom ? ` · ${m.utilisateur_nom}` : ''}
                       </p>
-                      {(m.motif_code || m.raison) && (
+                      {montrerMotif && (m.motif_code || m.raison) && (
                         <p className="break-words text-xs text-muted-foreground">
                           Motif : {[m.motif_code ? MOTIF_LABELS[m.motif_code] ?? m.motif_code : null, m.raison].filter(Boolean).join(' — ')}
                         </p>
@@ -2388,7 +2467,7 @@ function HistoryDialog({
                           Stock : {formatNumber(num(m.stock_avant))} → {formatNumber(num(m.stock_apres))}
                         </p>
                       )}
-                      {m.valeur !== undefined && m.valeur !== null && (
+                      {montrerValeur && (
                         <p className="text-xs tabular-nums text-muted-foreground">
                           Valeur : {num(m.valeur) > 0 ? '+' : num(m.valeur) < 0 ? MINUS : ''}
                           {formatCurrency(Math.abs(num(m.valeur)))}
@@ -2527,33 +2606,52 @@ function PurchaseInfoDialog({ product, onClose }: { product: InventoryProduct; o
                     description="Les réceptions et factures fournisseur de ce produit apparaîtront ici"
                   />
                 ) : (
-                  <Table aria-label="Derniers achats" containerClassName="rounded-md border">
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Date</TableHead>
-                        <TableHead>Fournisseur</TableHead>
-                        <TableHead>Document</TableHead>
-                        <TableHead numeric>Quantité</TableHead>
-                        <TableHead numeric>Prix unitaire</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {history.map((item, i) => (
-                        <TableRow key={`${item.source}-${item.numero ?? i}-${i}`}>
-                          <TableCell className="whitespace-nowrap">{formatDate(item.date)}</TableCell>
-                          <TableCell>{item.fournisseur || '—'}</TableCell>
-                          <TableCell>
-                            {item.numero ? <DocumentCode className="text-xs">{item.numero}</DocumentCode> : '—'}
-                            <span className="block text-xs text-muted-foreground">{item.source}</span>
-                          </TableCell>
-                          <TableCell numeric>{formatNumber(num(item.quantite))}</TableCell>
-                          <TableCell numeric>
-                            <Money value={item.prix_unitaire} />
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
+                  // Cinq colonnes : sur téléphone, une carte par achat (prix et
+                  // quantité lisibles sans défilement horizontal).
+                  <ResponsiveTable
+                    table={
+                      <Table aria-label="Derniers achats" containerClassName="rounded-md border">
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Date</TableHead>
+                            <TableHead>Fournisseur</TableHead>
+                            <TableHead>Document</TableHead>
+                            <TableHead numeric>Quantité</TableHead>
+                            <TableHead numeric>Prix unitaire</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {history.map((item, i) => (
+                            <TableRow key={`${item.source}-${item.numero ?? i}-${i}`}>
+                              <TableCell className="whitespace-nowrap">{formatDate(item.date)}</TableCell>
+                              <TableCell>{item.fournisseur || '—'}</TableCell>
+                              <TableCell>
+                                {item.numero ? <DocumentCode className="text-xs">{item.numero}</DocumentCode> : '—'}
+                                <span className="block text-xs text-muted-foreground">{item.source}</span>
+                              </TableCell>
+                              <TableCell numeric>{formatNumber(num(item.quantite))}</TableCell>
+                              <TableCell numeric>
+                                <Money value={item.prix_unitaire} />
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    }
+                    cards={history.map((item, i) => (
+                      <DataCard
+                        key={`${item.source}-${item.numero ?? i}-${i}`}
+                        titleAs="h3"
+                        title={item.numero ? <DocumentCode>{item.numero}</DocumentCode> : item.source}
+                      >
+                        {item.numero ? <DataCardRow label="Document" value={item.source} /> : null}
+                        <DataCardRow label="Date" value={formatDate(item.date)} />
+                        <DataCardRow label="Fournisseur" value={item.fournisseur || '—'} />
+                        <DataCardRow label="Quantité" value={formatNumber(num(item.quantite))} numeric />
+                        <DataCardRow label="Prix unitaire" value={<Money value={item.prix_unitaire} />} numeric />
+                      </DataCard>
+                    ))}
+                  />
                 )}
               </section>
 

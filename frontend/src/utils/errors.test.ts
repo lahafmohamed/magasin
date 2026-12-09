@@ -138,6 +138,54 @@ describe('getErrorMessage', () => {
   });
 });
 
+// Lot 2 : un refus 403 ou 404 qui dit pourquoi n'est plus remplacé par un libellé standard.
+describe('messages métier des 403 et 404', () => {
+  it('garde le refus d’affectation du serveur (avant : « Vous n’avez pas les droits… »)', () => {
+    const horsAffectation = 'Vous n’êtes pas affecté à Hitek Plateau : vous vendez à Hitek Cocody.';
+    expect(
+      getErrorMessage(axiosError(403, { error: horsAffectation, code: 'HORS_AFFECTATION' }), 'Impossible de créer le devis.')
+    ).toBe(horsAffectation);
+    const aucuneBoutique =
+      'Vous n’êtes affecté à aucune boutique : l’administrateur l’indique sur votre fiche (Utilisateurs).';
+    expect(getErrorMessage(axiosError(403, { error: aucuneBoutique, code: 'AUCUNE_BOUTIQUE' }))).toBe(aucuneBoutique);
+    // Sans code, un message français reste lisible tel quel.
+    expect(getErrorMessage(axiosError(403, { error: 'Vous devez changer votre mot de passe avant de continuer.' }))).toBe(
+      'Vous devez changer votre mot de passe avant de continuer.'
+    );
+  });
+
+  it('garde la pièce introuvable nommée par le serveur', () => {
+    expect(getErrorMessage(axiosError(404, { error: 'Devis introuvable' }))).toBe('Devis introuvable');
+    expect(getErrorMessage(axiosError(404, { error: 'Bon de livraison introuvable.' }))).toBe(
+      'Bon de livraison introuvable.'
+    );
+    expect(
+      getErrorMessage(
+        axiosError(404, {
+          error: 'Client introuvable : il a peut-être été supprimé. Choisissez un autre client.',
+          code: 'CLIENT_INTROUVABLE',
+        })
+      )
+    ).toBe('Client introuvable : il a peut-être été supprimé. Choisissez un autre client.');
+  });
+
+  it('garde le libellé standard quand le serveur ne dit rien d’utile', () => {
+    // Messages génériques du middleware et de la route inconnue.
+    expect(getErrorMessage(axiosError(403, { error: 'Permissions insuffisantes' }))).toBe(FORBIDDEN_MESSAGE);
+    expect(getErrorMessage(axiosError(403, { error: 'Token invalide' }))).toBe(FORBIDDEN_MESSAGE);
+    expect(getErrorMessage(axiosError(404, { error: 'Route non trouvée' }))).toBe(NOT_FOUND_MESSAGE);
+    // Anglais, même avec un code.
+    expect(getErrorMessage(axiosError(403, { error: 'Forbidden', code: 'FORBIDDEN' }))).toBe(FORBIDDEN_MESSAGE);
+    expect(getErrorMessage(axiosError(403, { error: 'Access denied for role 4' }))).toBe(FORBIDDEN_MESSAGE);
+    expect(getErrorMessage(axiosError(404, { error: 'Not found' }))).toBe(NOT_FOUND_MESSAGE);
+    // Technique : jamais affiché, jamais pris pour une contrainte d'intégrité.
+    expect(getErrorMessage(axiosError(404, { error: 'relation "devis" does not exist' }))).toBe(NOT_FOUND_MESSAGE);
+    // Pas de message du tout.
+    expect(getErrorMessage(axiosError(403, {}))).toBe(FORBIDDEN_MESSAGE);
+    expect(getErrorMessage(axiosError(404, undefined))).toBe(NOT_FOUND_MESSAGE);
+  });
+});
+
 // CP-S01 : un mot de passe mal saisi n'est pas une session expirée.
 describe('erreurs d’authentification', () => {
   it('traduit un 401 de connexion en identifiants incorrects', () => {

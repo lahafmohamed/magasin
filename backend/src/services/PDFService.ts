@@ -444,7 +444,7 @@ export class PDFService {
        FROM factures f LEFT JOIN tiers t ON f.tiers_id = t.id WHERE f.id = $1 AND f.deleted_at IS NULL`,
       [factureId]
     );
-    if (!rows[0]) throw new Error('Facture introuvable');
+    if (!rows[0]) throw businessError(404, 'Facture introuvable');
     const facture = rows[0];
 
     const lignes = await this.getDocumentLignes('facture', factureId);
@@ -458,7 +458,7 @@ export class PDFService {
        FROM devis d LEFT JOIN tiers t ON d.tiers_id = t.id WHERE d.id = $1 AND d.deleted_at IS NULL`,
       [devisId]
     );
-    if (!rows[0]) throw new Error('Devis introuvable');
+    if (!rows[0]) throw businessError(404, 'Devis introuvable');
     const doc = rows[0];
 
     const lignes = await this.getDocumentLignes('devis', devisId);
@@ -472,7 +472,7 @@ export class PDFService {
        FROM bons_livraison bl LEFT JOIN tiers t ON bl.tiers_id = t.id WHERE bl.id = $1 AND bl.deleted_at IS NULL`,
       [blId]
     );
-    if (!rows[0]) throw new Error('Bon de livraison introuvable');
+    if (!rows[0]) throw businessError(404, 'Bon de livraison introuvable');
     const doc = rows[0];
 
     const lignes = await this.getDocumentLignes('bl', blId);
@@ -487,7 +487,7 @@ export class PDFService {
        WHERE a.id = $1 AND a.deleted_at IS NULL`,
       [avoirId]
     );
-    if (!rows[0]) throw new Error('Avoir introuvable');
+    if (!rows[0]) throw businessError(404, 'Avoir introuvable');
     const doc = rows[0];
 
     const lignes = await this.getDocumentLignes('avoir', avoirId);
@@ -507,7 +507,7 @@ export class PDFService {
        WHERE c.id = $1 AND c.deleted_at IS NULL`,
       [commandeId]
     );
-    if (!rows[0]) throw new Error('Commande introuvable');
+    if (!rows[0]) throw businessError(404, 'Commande introuvable');
     const cmd = rows[0];
 
     const { rows: lignes } = await pool.query(
@@ -560,7 +560,7 @@ export class PDFService {
        WHERE p.id = $1 AND p.deleted_at IS NULL`,
       [paiementId]
     );
-    if (!rows[0]) throw new Error('Paiement introuvable');
+    if (!rows[0]) throw businessError(404, 'Paiement introuvable');
     const pay = rows[0];
 
     const METHODE_LABELS: Record<string, string> = {
@@ -580,8 +580,11 @@ export class PDFService {
       doc.fontSize(9).font('Helvetica');
       if (settings.adresse) doc.text(settings.adresse, { align: 'center' });
       if (settings.telephone) doc.text(`Tél. : ${settings.telephone}`, { align: 'center' });
-      if (settings.nif) {
-        doc.fontSize(7).text(`NIF : ${settings.nif} · RCCM : ${settings.rc || '-'}`, { align: 'center' });
+      // NIF et RCCM chacun s'il est renseigné : le RCCM ne dépend plus du NIF
+      // (il disparaissait sans NIF), et plus de « RCCM : - » sans RCCM.
+      const identifiants = formatMentionsLegalesPdf({ nif: settings.nif, rc: settings.rc });
+      if (identifiants) {
+        doc.fontSize(7).text(identifiants, { align: 'center' });
       }
       doc.moveDown(1.5);
 
@@ -659,7 +662,7 @@ export class PDFService {
        WHERE s.id = $1`,
       [payslipId]
     );
-    if (!rows[0]) throw new Error('Bulletin introuvable');
+    if (!rows[0]) throw businessError(404, 'Bulletin introuvable');
     const ps = rows[0];
     const fmt = (v: any) => formatNombrePdf(v);
 

@@ -138,14 +138,28 @@ export interface SalesDocumentStatsConfig {
   highlightKey: string;
 }
 
+/**
+ * Lot 4 : un devis annulé ou refusé n'est plus une proposition, un bon annulé
+ * ne livre rien — leur montant sort de « Montant total » et du montant du mois
+ * (sinon le mois pouvait dépasser le total). Les décomptes de pièces les
+ * gardent : ils répondent à « combien de pièces », détaillées par les puces de
+ * statut. Un bon de livraison n'a pas de statut `refuse` (CHECK) : le même
+ * filtre vaut pour les deux familles. Fragment fixe, jamais construit depuis
+ * la requête.
+ */
+const COMPTE_DANS_LES_MONTANTS = "COALESCE(statut, '') NOT IN ('annule', 'refuse')";
+
 export async function salesDocumentStats(cfg: SalesDocumentStatsConfig): Promise<any> {
   const { rows } = await pool.query(`
       SELECT
         COUNT(*)::int AS total_count,
-        COALESCE(SUM(total), 0) AS total_montant,
+        COALESCE(SUM(total) FILTER (WHERE ${COMPTE_DANS_LES_MONTANTS}), 0) AS total_montant,
         COUNT(*) FILTER (WHERE ${cfg.highlightFilter})::int AS highlight_count,
         COUNT(*) FILTER (WHERE date_trunc('month', ${cfg.dateColumn}) = date_trunc('month', CURRENT_DATE))::int AS mois_count,
-        COALESCE(SUM(total) FILTER (WHERE date_trunc('month', ${cfg.dateColumn}) = date_trunc('month', CURRENT_DATE)), 0) AS mois_montant
+        COALESCE(SUM(total) FILTER (
+          WHERE ${COMPTE_DANS_LES_MONTANTS}
+            AND date_trunc('month', ${cfg.dateColumn}) = date_trunc('month', CURRENT_DATE)
+        ), 0) AS mois_montant
       FROM ${cfg.table}
       WHERE deleted_at IS NULL
   `);

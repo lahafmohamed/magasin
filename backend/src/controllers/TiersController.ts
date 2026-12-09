@@ -8,6 +8,7 @@ import { SupplierAllocationService } from '../services/SupplierAllocationService
 import { businessStatusOf, respondWithError } from '../utils/errors';
 import { AuthRequest } from '../middleware/auth';
 import { AuditService } from '../services/AuditService';
+import { formatMontantFcfa } from '../utils/money';
 
 /** Roles that may create contacts, but only clients without credit terms (D4). */
 const CLIENT_ONLY_CREATOR_ROLES = ['caissier', 'magasin_staff'];
@@ -326,6 +327,15 @@ export class TiersController {
     }
   }
 
+  /**
+   * POST /api/tiers/:id/recompute-allocation (admin) — « Recalculer les soldes
+   * des factures » de la fiche contact. Même moteur et mêmes gardes que le
+   * recalcul global : un client dont le total payé ou le crédit d'acompte
+   * changerait (écart) n'est pas modifié sans `accepter_ecarts: true` — avant,
+   * la fiche l'acceptait d'office. Écart refusé : 409 `ECART_A_CONFIRMER`, le
+   * rapport dans `data`. `appliquer: false` simule sans rien écrire ; sans
+   * corps, le recalcul s'applique (le bouton de la fiche).
+   */
   static async recomputeAllocation(req: Request, res: Response): Promise<void> {
     try {
       const tiersId = parseInt(req.params.id);
@@ -337,30 +347,73 @@ export class TiersController {
         res.json({ success: true, data: result });
         return;
       }
+      const apply = req.body?.appliquer !== false;
+      const acceptEcart = req.body?.accepter_ecarts === true;
       // Same safe engine as the global re-spread: every payment back on its own
       // invoice (E1), and no available deposit spent as a side effect (D3).
       const report = await ClientAllocationService.reallocateClient(tiersId, {
-        apply: true,
-        acceptEcart: true,
+        apply,
+        acceptEcart,
         userId: (req as AuthRequest).user?.id ?? null,
       });
       if (report.statut === 'erreur') {
-        res.status(500).json({ success: false, error: report.erreur });
+        // Le détail est déjà journalisé par le service ; l'écran lit une phrase fixe.
+        res.status(500).json({
+          success: false,
+          error: 'Le recalcul des soldes a échoué : rien n’a été modifié. Réessayez ; si l’erreur revient, prévenez l’administrateur.',
+          code: 'RECALCUL_IMPOSSIBLE',
+        });
         return;
       }
+
+      const ecart = TiersController.decrireEcart(report);
+      if (report.statut === 'ecart' && apply && !report.applique) {
+        res.status(409).json({
+          success: false,
+          error: `Le recalcul changerait ${ecart} : rien n’a été modifié. Vérifiez les paiements et les acomptes de ce client.`,
+          code: 'ECART_A_CONFIRMER',
+          data: report,
+        });
+        return;
+      }
+
       // E1-R1: say where the surplus of a payment beyond its invoice goes.
       const reportes = ClientAllocationService.describeReports(report.paiements_reportes);
-      res.json({
-        success: true,
-        data: report,
-        message: (report.factures.length > 0
-          ? `Paiements réimputés : ${report.factures.length} facture(s) mise(s) à jour.`
-          : 'Paiements vérifiés : aucune facture ne change.') + (reportes ? ` ${reportes}` : ''),
-      });
-    } catch (err: any) {
-      console.error('TiersController:', err);
-      res.status(500).json({ success: false, error: 'Erreur serveur' });
+      const n = report.factures.length;
+      let message: string;
+      if (!apply) {
+        message = (n > 0 ? `Simulation : ${n} facture(s) changeraient.` : 'Simulation : aucune facture ne changerait.')
+          + (report.statut === 'ecart' ? ` Le recalcul changerait ${ecart}.` : '')
+          + ' Rien n’a été modifié.';
+      } else {
+        message = (n > 0 ? `Paiements réimputés : ${n} facture(s) mise(s) à jour.` : 'Paiements vérifiés : aucune facture ne change.')
+          + (report.statut === 'ecart' ? ` Écart accepté : ${ecart}.` : '');
+      }
+      res.json({ success: true, data: report, message: message + (reportes ? ` ${reportes}` : '') });
+    } catch (err: unknown) {
+      respondWithError(res, err, 'TiersController.recomputeAllocation', 'Erreur serveur');
     }
+  }
+
+  /** Ce qu'un écart changerait, en mots : total payé et crédit d'acompte, avant → après. */
+  private static decrireEcart(report: {
+    total_paye_avant: number;
+    total_paye_apres: number;
+    acomptes_disponibles_avant: number;
+    acomptes_disponibles_apres: number;
+  }): string {
+    const parties: string[] = [];
+    if (Math.abs(report.total_paye_apres - report.total_paye_avant) >= 0.005) {
+      parties.push(
+        `le total payé de ses factures (${formatMontantFcfa(report.total_paye_avant)} → ${formatMontantFcfa(report.total_paye_apres)})`
+      );
+    }
+    if (Math.abs(report.acomptes_disponibles_apres - report.acomptes_disponibles_avant) >= 0.005) {
+      parties.push(
+        `son crédit d’acompte disponible (${formatMontantFcfa(report.acomptes_disponibles_avant)} → ${formatMontantFcfa(report.acomptes_disponibles_apres)})`
+      );
+    }
+    return parties.join(' et ') || 'le total payé ou le crédit d’acompte de ce client';
   }
 
   /**

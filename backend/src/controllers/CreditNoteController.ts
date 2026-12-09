@@ -3,8 +3,17 @@ import { CreditNoteService } from '../services/CreditNoteService';
 import { pdfService } from '../services/PDFService';
 import { AuthRequest } from '../middleware/auth';
 import { businessStatusOf, rejouerSurInterblocage, respondWithError } from '../utils/errors';
+import { omitKeysDeep, seesCosts } from '../utils/roleRedaction';
 
 const creditNoteService = new CreditNoteService();
+
+/**
+ * Lot 4 : une ligne d'avoir porte la colonne du coût d'achat figé
+ * (`prix_achat_unitaire`, lot 15-B). Comme sur la facture (lot 3), il reste
+ * au gérant et à l'admin. La route ne s'ouvre aujourd'hui qu'à eux (lot
+ * 24-A1) : le masquage tient même si elle s'ouvre à un autre rôle.
+ */
+const COUT_LIGNE_KEYS = ['prix_achat_unitaire'] as const;
 
 export class CreditNoteController {
 
@@ -48,7 +57,8 @@ export class CreditNoteController {
         res.status(404).json({ success: false, error: 'Avoir non trouvé' });
         return;
       }
-      res.json({ success: true, data: avoir });
+      const role = (req as AuthRequest).user?.role;
+      res.json({ success: true, data: seesCosts(role) ? avoir : omitKeysDeep(avoir, COUT_LIGNE_KEYS) });
     } catch (error: any) {
       console.error('CreditNoteController:', error);
       res.status(500).json({ success: false, error: 'Erreur serveur' });
@@ -187,8 +197,8 @@ export class CreditNoteController {
       res.setHeader('Content-Disposition', `attachment; filename="avoir-${avoir?.numero_avoir || id}.pdf"`);
       res.send(buffer);
     } catch (error: any) {
-      console.error('CreditNoteController:', error);
-      res.status(500).json({ success: false, error: 'Erreur serveur' });
+      // Lot 2 : avoir introuvable ou supprimé → 404 du service PDF, pas 500.
+      respondWithError(res, error, 'CreditNoteController.generatePDF', 'Erreur serveur');
     }
   }
 }

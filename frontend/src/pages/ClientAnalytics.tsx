@@ -33,7 +33,10 @@ import { useReducedMotion } from '@/hooks/useReducedMotion';
 
 /** Ligne de `GET /factures/top-clients` (factures non annulées, tous exercices). */
 interface TopClientApi {
-  id?: number | null;
+  /** Identifiant du contact : le serveur l'envoie sous `tiers_id`. */
+  tiers_id?: number | string | null;
+  /** Ancien nom du champ, lu en repli. */
+  id?: number | string | null;
   nom: string | null;
   prenom: string | null;
   nombre_factures: number | string | null;
@@ -107,7 +110,8 @@ export default function ClientAnalytics() {
       const rows = (await factureService.getTopClients(TOP_LIMIT)) as TopClientApi[];
       setClients(
         (Array.isArray(rows) ? rows : []).map((c) => ({
-          id: c.id ?? null,
+          // `id` seul n'arrivait jamais : aucun nom ne menait à sa fiche.
+          id: toNumber(c.tiers_id ?? c.id),
           nom: `${c.nom ?? ''} ${c.prenom ?? ''}`.trim() || 'Client sans nom',
           nombreFactures: Math.round(toNumber(c.nombre_factures) ?? 0),
           chiffreAffaires: toNumber(c.total_depenses) ?? 0,

@@ -3,8 +3,16 @@ import { DevisService } from '../services/DevisService';
 import { pdfService } from '../services/PDFService';
 import { AuthRequest } from '../middleware/auth';
 import { respondWithError } from '../utils/errors';
+import { omitKeysDeep, seesCosts } from '../utils/roleRedaction';
 
 const devisService = new DevisService();
+
+/**
+ * Lot 4 : une ligne de devis porte la colonne du coût d'achat figé
+ * (`prix_achat_unitaire`, lot 15-B). Comme sur la facture (lot 3), il reste
+ * au gérant et à l'admin — le vendeur lit le devis sans ce coût.
+ */
+const COUT_LIGNE_KEYS = ['prix_achat_unitaire'] as const;
 
 export class DevisController {
 
@@ -36,10 +44,10 @@ export class DevisController {
         res.status(404).json({ success: false, error: 'Devis non trouvé' });
         return;
       }
-      res.json({ success: true, data: devis });
+      const role = (req as AuthRequest).user?.role;
+      res.json({ success: true, data: seesCosts(role) ? devis : omitKeysDeep(devis, COUT_LIGNE_KEYS) });
     } catch (error: any) {
-      console.error('DevisController:', error);
-      res.status(500).json({ success: false, error: 'Erreur serveur' });
+      respondWithError(res, error, 'DevisController.getById', 'Erreur serveur');
     }
   }
 
@@ -68,56 +76,23 @@ export class DevisController {
 
       res.status(201).json({ success: true, data: result });
     } catch (error: any) {
-      const msg = error?.message || 'Erreur lors de la creation du devis';
-      const status = typeof error?.statusCode === 'number'
-        ? error.statusCode
-        : (msg.includes('requis')
-            || msg.includes('Location invalide')
-            || msg.includes('depot')
-            || msg.includes('dépôt')
-            || msg.includes('devis'))
-        ? 400
-        : 500;
-      const payload: any = { success: false, error: msg };
-      // Lot 13-D1 : le code métier (HORS_AFFECTATION…) suit le message.
-      if (typeof error?.statusCode === 'number' && typeof error?.code === 'string') payload.code = error.code;
-      if (Array.isArray(error?.offending_lines)) {
-        payload.offending_lines = error.offending_lines;
-      }
-      if (status === 500) {
-        console.error('DevisController:', error);
-        payload.error = 'Erreur serveur';
-      }
-      res.status(status).json(payload);
+      // Lot 2 : une erreur métier garde son message, son code (HORS_AFFECTATION,
+      // CLIENT_INTROUVABLE…) et ses détails (`offending_lines`) ; toute autre
+      // erreur répond 500 « Erreur serveur ». Avant, un message contenant
+      // « devis » partait en 400 tel quel — dont l'erreur PostgreSQL de la clé
+      // étrangère `devis_tiers_id_fkey` pour un client inconnu.
+      respondWithError(res, error, 'DevisController.create', 'Erreur serveur');
     }
   }
 
   static async update(req: AuthRequest, res: Response): Promise<void> {
     try {
-      const result = await devisService.update(parseInt(req.params.id), req.body, req);
+      // Lot 2 : l'auteur du geste vient de la session, jamais du corps de la
+      // requête (le schéma Zod retire `cree_par` : la trace n'était jamais écrite).
+      const result = await devisService.update(parseInt(req.params.id), req.body, req, req.user?.id ?? null);
       res.json({ success: true, data: result });
     } catch (error: any) {
-      const msg = error?.message || 'Erreur lors de la mise a jour du devis';
-      const status = typeof error?.statusCode === 'number'
-        ? error.statusCode
-        : (msg.includes('Devis non trouvé')
-            || msg.includes('Cannot modify')
-            || msg.includes('Location invalide')
-            || msg.includes('depot')
-            || msg.includes('dépôt'))
-        ? 400
-        : 500;
-      const payload: any = { success: false, error: msg };
-      // Lot 13-D1 : le code métier (HORS_AFFECTATION…) suit le message.
-      if (typeof error?.statusCode === 'number' && typeof error?.code === 'string') payload.code = error.code;
-      if (Array.isArray(error?.offending_lines)) {
-        payload.offending_lines = error.offending_lines;
-      }
-      if (status === 500) {
-        console.error('DevisController:', error);
-        payload.error = 'Erreur serveur';
-      }
-      res.status(status).json(payload);
+      respondWithError(res, error, 'DevisController.update', 'Erreur serveur');
     }
   }
 
@@ -169,8 +144,8 @@ export class DevisController {
       res.setHeader('Content-Disposition', `attachment; filename="devis-${devis?.numero_devis || id}.pdf"`);
       res.send(buffer);
     } catch (error: any) {
-      console.error('DevisController:', error);
-      res.status(500).json({ success: false, error: 'Erreur serveur' });
+      // Lot 2 : devis introuvable ou supprimé → 404 du service PDF, pas 500.
+      respondWithError(res, error, 'DevisController.generatePDF', 'Erreur serveur');
     }
   }
 }

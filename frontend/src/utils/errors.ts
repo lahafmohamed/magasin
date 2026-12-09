@@ -41,6 +41,17 @@ const VALIDATION_ENVELOPE = /^(données invalides|paramètres de requête invali
 const ENGLISH =
   /\b(is|are) required\b|\bnot found\b|\binvalid (input|value|type|statut|status|id)\b|\bexpected\b.*\breceived\b|\bmust be\b|\bcannot be\b|\bshould be\b|\bunauthori[sz]ed\b|\bforbidden\b|\bfailed\b|\bmissing\b|\berror\b/i;
 
+/**
+ * Messages 403/404 standards du serveur (middleware d'authentification, route
+ * inconnue) : le libellé standard de l'écran en dit plus.
+ */
+const GENERIC_ACCESS =
+  /^(permissions? insuffisantes?|acc[eè]s (refus[ée]|interdit|non autoris[ée])|non autoris[ée]|non authentifi[ée]|(token|jeton) invalide|route non trouv[ée]e?|ressource (non trouv[ée]e?|introuvable)|non trouv[ée]e?|introuvable)\s*[.!]?$/i;
+
+/** Indice d'un message écrit en français : lettre accentuée, apostrophe typographique, guillemets ou mot courant. */
+const FRENCH_HINT =
+  /[àâäçéèêëîïôöùûüÿœæ’«»]|\b(le|la|les|un|une|des|du|de|au|aux|vous|votre|vos|est|sont|pas|ce|cette|aucun|aucune|introuvable)\b/i;
+
 /** Erreur applicative liée à une contrainte d'intégrité — message métier générique. */
 const INTEGRITY_MESSAGE =
   'Action refusée : cet élément est utilisé par d’autres documents, ou une valeur saisie n’est pas valide.';
@@ -122,6 +133,21 @@ function usableServerText(text: string | null): string | null {
   return text;
 }
 
+/**
+ * Lot 2 : sur un 403 ou un 404, le serveur dit souvent pourquoi — « Vous
+ * n’êtes pas affecté à Hitek Plateau : vous vendez à Hitek Cocody. »
+ * (`HORS_AFFECTATION`), « Devis introuvable. ». Ce message est gardé quand il
+ * est exploitable : ni technique, ni générique (« Permissions insuffisantes »,
+ * « Route non trouvée »), ni anglais, et porté par un code métier ou écrit en
+ * français. Sinon, le libellé standard du statut.
+ */
+function businessStatusText(err: MaybeAxiosError, serverRaw: string | null): string | null {
+  if (!serverRaw || TECHNICAL.test(serverRaw) || GENERIC_ACCESS.test(serverRaw)) return null;
+  const text = usableServerText(serverRaw);
+  if (!text) return null;
+  return asText(err.response?.data?.code) || FRENCH_HINT.test(text) ? text : null;
+}
+
 /** Premier message de validation par champ (`details[]` du middleware Zod), s'il est en français. */
 function firstValidationDetail(details: unknown): string | null {
   if (!Array.isArray(details)) return null;
@@ -176,10 +202,11 @@ export function getErrorMessage(error: unknown, fallback = DEFAULT_MESSAGE): str
     if (status === 429) return LOGIN_RATE_LIMIT_MESSAGE;
   }
 
-  // Statuts où le message serveur n'apporte rien de plus qu'un libellé standard.
+  // Statuts au libellé standard. 403 et 404 gardent le message métier du
+  // serveur quand il y en a un (lot 2 : refus d'affectation, pièce introuvable).
   if (status === 401) return SESSION_EXPIRED_MESSAGE;
-  if (status === 403) return FORBIDDEN_MESSAGE;
-  if (status === 404) return NOT_FOUND_MESSAGE;
+  if (status === 403) return businessStatusText(err, serverRaw) ?? FORBIDDEN_MESSAGE;
+  if (status === 404) return businessStatusText(err, serverRaw) ?? NOT_FOUND_MESSAGE;
   if (status === 429) return RATE_LIMIT_MESSAGE;
 
   if (serverRaw) {

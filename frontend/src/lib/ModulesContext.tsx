@@ -43,7 +43,10 @@ export function ModulesProvider({ children }: { children: React.ReactNode }) {
   const [modulesDesactives, setModulesDesactives] = useState<string[]>([]);
   const [brand, setBrand] = useState<CompanyBrand>(DEFAULT_BRAND);
   const [typeActivite, setTypeActivite] = useState<TypeActivite>('general');
-  const [chargement, setChargement] = useState(true);
+  // Retient pour quel userId les paramètres ont été chargés : dès que userId
+  // change (ex. connexion ou session relue), `chargement` redevient `true` dès
+  // ce rendu afin que `ModuleGuard` attende avant de monter un module masqué.
+  const [chargePour, setChargePour] = useState<number | null | undefined | 'init'>('init');
   const requete = useRef(0);
 
   const charger = useCallback(async (force = false) => {
@@ -53,7 +56,7 @@ export function ModulesProvider({ children }: { children: React.ReactNode }) {
     if (!sessionOuverte) {
       setModulesDesactives([]);
       setBrand(DEFAULT_BRAND);
-      setChargement(false);
+      setChargePour(userId);
       return;
     }
     try {
@@ -72,11 +75,13 @@ export function ModulesProvider({ children }: { children: React.ReactNode }) {
       // déjà connu est conservé.
       setModulesDesactives([]);
     } finally {
-      if (id === requete.current) setChargement(false);
+      if (id === requete.current) setChargePour(userId);
     }
   }, [userId]);
 
   useEffect(() => { void charger(); }, [charger]);
+
+  const chargement = chargePour !== userId;
 
   const value = useMemo<ModulesContextValue>(() => {
     const desactives = new Set(modulesDesactives);

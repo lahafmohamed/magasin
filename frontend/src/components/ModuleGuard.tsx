@@ -3,6 +3,7 @@ import { PackageX } from 'lucide-react';
 import { buttonVariants } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { EmptyState } from '@/components/ui/empty-state';
+import { PageLoading } from '@/components/ui/loading';
 import { PageShell } from '@/components/ui/page-shell';
 import { useModules } from '@/lib/ModulesContext';
 import { useRouteAccess } from '@/hooks/useRouteAccess';
@@ -18,11 +19,18 @@ import { cn } from '@/lib/utils';
  *
  * Ce n'est pas une barrière de sécurité : l'API reste accessible et protégée,
  * elle, par les rôles. C'est une simplification de l'interface.
+ *
+ * Lot 4 : tant que les paramètres de modules ne sont pas lus, ni la page (elle
+ * s'afficherait un instant et lancerait ses requêtes pour un module peut-être
+ * masqué) ni le refus (il clignoterait devant un module actif) — un chargement
+ * discret.
  */
 export function ModuleGuard({ children }: { children: React.ReactNode }) {
   const { pathname } = useLocation();
-  const { estCheminActif } = useModules();
+  const { estCheminActif, chargement } = useModules();
   const canOpen = useRouteAccess();
+
+  if (chargement) return <PageLoading />;
 
   if (estCheminActif(pathname)) return <>{children}</>;
 

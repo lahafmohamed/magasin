@@ -5,9 +5,12 @@ import { commandeService } from '../services/CommandeService';
 import { factureFournisseurService } from '../services/FactureFournisseurService';
 import { pdfService } from '../services/PDFService';
 import { successResponse } from '../utils/response';
-import { PURCHASE_MONEY_KEYS, redactForRole, seesAmounts } from '../utils/roleRedaction';
+import { PURCHASE_MONEY_KEYS, redactForRole, seesCosts } from '../utils/roleRedaction';
 
-/** E2: dépôt staff may follow an order's quantities, never its prices or value. */
+/**
+ * E2: dépôt staff may follow an order's quantities, never its prices or value.
+ * Lot 3: an order's prices are purchase costs — admin and manager only.
+ */
 const redact = <T>(req: Request, data: T): T =>
   redactForRole((req as AuthRequest).user?.role, data, PURCHASE_MONEY_KEYS);
 
@@ -15,14 +18,15 @@ export class CommandeController {
 
   static async getAll(req: Request, res: Response): Promise<void> {
     try {
-      // E2 : trier par montant révélerait l'ordre des montants au dépôt.
+      // E2, lot 3 : trier par montant révélerait l'ordre des montants à qui
+      // ne voit pas les coûts.
       const sort = req.query.sort as string | undefined;
       const { data, total, page, limit } = await commandeService.getAll({
         statut: req.query.statut as string | undefined,
         search: req.query.search as string | undefined,
         page: parseInt(req.query.page as string) || undefined,
         limit: parseInt(req.query.limit as string) || undefined,
-        sort: sort === 'montant' && !seesAmounts((req as AuthRequest).user?.role) ? undefined : sort,
+        sort: sort === 'montant' && !seesCosts((req as AuthRequest).user?.role) ? undefined : sort,
         order: req.query.order as string | undefined,
       });
 
@@ -143,7 +147,7 @@ export class CommandeController {
       }
 
       const match = await factureFournisseurService.computeMatch(parseInt(id));
-      const amounts = seesAmounts((req as AuthRequest).user?.role);
+      const amounts = seesCosts((req as AuthRequest).user?.role);
       // Without amounts, a price gap is not something this role can act on.
       const violations = amounts
         ? match.violations

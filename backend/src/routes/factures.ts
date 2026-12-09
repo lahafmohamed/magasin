@@ -15,27 +15,35 @@ const router = Router();
 
 router.use(authenticate);
 
+// Lot 24-A1 : le serveur refuse ce que l'écran cache. Rôles des groupes de
+// `frontend/src/config/routeAccess.ts` : les factures se lisent par ceux qui
+// vendent (`sales`) ; chiffre d'affaires, plus vendus et meilleurs clients
+// (accueil du gérant, analyse clients) par les responsables. Le dépôt
+// (quantités seulement, E2) et le lecteur n'ont aucun écran de vente.
+const SALES = ['admin', 'manager', 'magasin_staff', 'caissier'];
+const MANAGERS = ['admin', 'manager'];
+
 // Lot 23-B : période, boutiques et statuts validés ; réponse avec `summary`.
-router.get('/', validateQuery(listFacturesQuerySchema), FactureController.getAll);
-router.get('/export', validateQuery(listFacturesQuerySchema), FactureController.getAllExport);
-router.get('/stats', FactureController.getStats);
-router.get('/revenue-trends', FactureController.getRevenueTrends);
-router.get('/top-products', FactureController.getTopProducts);
-router.get('/top-clients', FactureController.getTopClients);
+router.get('/', authorize(SALES), validateQuery(listFacturesQuerySchema), FactureController.getAll);
+router.get('/export', authorize(SALES), validateQuery(listFacturesQuerySchema), FactureController.getAllExport);
+router.get('/stats', authorize(SALES), FactureController.getStats);
+router.get('/revenue-trends', authorize(MANAGERS), FactureController.getRevenueTrends);
+router.get('/top-products', authorize(MANAGERS), FactureController.getTopProducts);
+router.get('/top-clients', authorize(MANAGERS), FactureController.getTopClients);
 // Lot 07-A : « cette vente est-elle passée ? » après une coupure (utilisé par 29-B).
-router.get('/comptoir/:cle', authorize('admin', 'manager', 'magasin_staff', 'caissier'), FactureController.getVenteComptoir);
+router.get('/comptoir/:cle', authorize(SALES), FactureController.getVenteComptoir);
 // « Nouvelle facture » : cette facture est-elle passée ? (relue après une coupure).
-router.get('/par-cle/:cle', authorize('admin', 'manager', 'magasin_staff', 'caissier'), FactureController.getParCle);
-router.get('/:id', FactureController.getById);
-router.get('/:id/pdf', FactureController.generatePDF);
-router.post('/', authorize('admin', 'manager', 'magasin_staff', 'caissier'), validateBody(createFactureSchema), FactureController.create);
+router.get('/par-cle/:cle', authorize(SALES), FactureController.getParCle);
+router.get('/:id', authorize(SALES), FactureController.getById);
+router.get('/:id/pdf', authorize(SALES), FactureController.generatePDF);
+router.post('/', authorize(SALES), validateBody(createFactureSchema), FactureController.create);
 // Vente comptoir : facture + encaissement en une transaction (lot 2).
-router.post('/comptoir', authorize('admin', 'manager', 'magasin_staff', 'caissier'), validateBody(venteComptoirSchema), FactureController.createVenteComptoir);
-router.put('/:id/statut', authorize('admin', 'manager'), validateBody(updateFactureStatutSchema), FactureController.updateStatut);
-router.delete('/:id', authorize('admin', 'manager'), FactureController.delete);
+router.post('/comptoir', authorize(SALES), validateBody(venteComptoirSchema), FactureController.createVenteComptoir);
+router.put('/:id/statut', authorize(MANAGERS), validateBody(updateFactureStatutSchema), FactureController.updateStatut);
+router.delete('/:id', authorize(MANAGERS), FactureController.delete);
 
 // Payment routes for invoices
-router.get('/:factureId/paiements', PaiementController.getByFacture);
-router.post('/:factureId/paiements', authorize('admin', 'manager', 'magasin_staff', 'caissier'), validateBody(createPaiementSchema), PaiementController.create);
+router.get('/:factureId/paiements', authorize(SALES), PaiementController.getByFacture);
+router.post('/:factureId/paiements', authorize(SALES), validateBody(createPaiementSchema), PaiementController.create);
 
 export default router;

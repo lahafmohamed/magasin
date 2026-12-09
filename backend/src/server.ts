@@ -65,6 +65,13 @@ const envLimit = (name: string, fallback: number): number => {
   return Number.isInteger(value) && value > 0 ? value : fallback;
 };
 
+// Le contrôle de santé n'entame aucun budget : un moniteur l'appelle en
+// continu, et l'écran hors ligne (lot 29-B) le sonde toutes les 5 s jusqu'au
+// retour du réseau — 180 appels par quart d'heure pris sur le budget du
+// vendeur connecté.
+const estControleDeSante = (req: express.Request): boolean =>
+  (req.method === 'GET' || req.method === 'HEAD') && /^\/api\/health\/?$/i.test(req.path);
+
 // Signed-in traffic is counted per user, not per IP: every PC of a shop shares
 // one public IP, so a per-IP budget let one busy till (≈30 requests per
 // dashboard load) lock the whole shop out. Only a token whose signature
@@ -72,6 +79,7 @@ const envLimit = (name: string, fallback: number): number => {
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: envLimit('RATE_LIMIT_MAX', 500), // per signed-in user, or per IP when anonymous
+  skip: estControleDeSante,
   keyGenerator: (req) => {
     const token = extractToken(req);
     if (token) {
@@ -109,7 +117,11 @@ app.use(limiter);
 // Attachments carry base64 file payloads; give that path a larger JSON limit.
 // (express.json below no-ops once the body is already parsed.)
 app.use('/api/attachments', express.json({ limit: '15mb' }));
-app.use(express.json());
+// Le logo de l'entreprise voyage en base64 avec les paramètres : une image de
+// 2 Mo en fait 2,7. Sous la limite par défaut (100 ko), tout logo de plus de
+// 75 Ko était refusé — et le refus remontait en « Erreur interne du serveur ».
+app.use('/api/company-settings', express.json({ limit: '3mb' }));
+app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // Request logging (all environments)
@@ -171,8 +183,54 @@ app.use((_req, res) => {
   res.status(404).json({ success: false, error: 'Route non trouvée' });
 });
 
-// Error handler
-app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+/**
+ * Refus du lecteur de corps (body-parser), par type : un message français
+ * fixe. Jamais `err.message` — celui d'un JSON mal formé cite le corps reçu.
+ */
+const REFUS_DE_REQUETE: Record<string, { error: string; code: string }> = {
+  'entity.too.large': {
+    error: 'Les données envoyées sont trop volumineuses. Pour une image, choisissez un fichier plus léger.',
+    code: 'REQUETE_TROP_VOLUMINEUSE',
+  },
+  'entity.parse.failed': {
+    error: 'Les données envoyées sont illisibles : le serveur attend du JSON valide.',
+    code: 'JSON_INVALIDE',
+  },
+  'request.aborted': {
+    error: 'L’envoi a été interrompu avant la fin. Réessayez.',
+    code: 'ENVOI_INTERROMPU',
+  },
+  'encoding.unsupported': {
+    error: 'L’encodage des données envoyées n’est pas pris en charge.',
+    code: 'ENCODAGE_NON_PRIS_EN_CHARGE',
+  },
+  'charset.unsupported': {
+    error: 'Le jeu de caractères des données envoyées n’est pas pris en charge.',
+    code: 'ENCODAGE_NON_PRIS_EN_CHARGE',
+  },
+  'parameters.too.many': {
+    error: 'Les données envoyées comptent trop de champs.',
+    code: 'TROP_DE_CHAMPS',
+  },
+};
+
+// Error handler — un refus 4xx garde son statut (413 trop volumineux, 400 JSON
+// mal formé…) avec un message français ; tout le reste reste un 500 générique.
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const status = Number(err?.status ?? err?.statusCode);
+  if (Number.isInteger(status) && status >= 400 && status < 500) {
+    const refus = REFUS_DE_REQUETE[err?.type] ?? (status === 413 ? REFUS_DE_REQUETE['entity.too.large'] : undefined);
+    logger.warn({ type: err?.type, status, path: req.path }, 'Requête refusée');
+    res.status(status).json({
+      success: false,
+      ...(refus ?? { error: 'Requête invalide.', code: 'REQUETE_INVALIDE' }),
+    });
+    return;
+  }
   logger.error({ err }, 'Unhandled error');
   res.status(500).json({ success: false, error: 'Erreur interne du serveur' });
 });

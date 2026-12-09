@@ -397,7 +397,7 @@ export default function Relances() {
   return (
     <PageShell
       title="Relances clients"
-      description="Clients qui vous doivent de l’argent, du plus ancien impayé au plus récent"
+      description="Clients qui vous doivent de l’argent, du plus gros montant dû au plus petit"
     >
       {/* Le montant en dernier : sur téléphone, la dernière tuile d'un nombre
           impair prend toute la largeur et le montant ne se coupe pas. Neutre :

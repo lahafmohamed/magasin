@@ -89,6 +89,7 @@ export class StockLocationController {
       }
 
       // Une boutique reçoit sa caisse au même moment (trigger, migration 115).
+      // Lot 2 : l'auteur de la trace est l'utilisateur connecté, pas le responsable.
       const location = await stockLocationService.create({
         code,
         nom,
@@ -96,6 +97,7 @@ export class StockLocationController {
         responsable_id,
         est_principal,
         location_type,
+        acteurId: (req as AuthRequest).user?.id ?? null,
         req,
       });
 
@@ -118,7 +120,9 @@ export class StockLocationController {
     try {
       const { code, nom, adresse, responsable_id, est_principal, location_type } = req.body;
       const updated = await stockLocationService.update(parseInt(req.params.id), {
-        code, nom, adresse, responsable_id, est_principal, location_type, req,
+        code, nom, adresse, responsable_id, est_principal, location_type,
+        acteurId: (req as AuthRequest).user?.id ?? null,
+        req,
       });
       if (!updated) {
         res.status(404).json({ success: false, error: 'Emplacement introuvable' });

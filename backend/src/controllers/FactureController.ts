@@ -7,6 +7,13 @@ import { AuthRequest } from '../middleware/auth';
 import { parsePagination, EXPORT_MAX_ROWS } from '../utils/pagination';
 import { pdfService } from '../services/PDFService';
 import { exigerBoutiqueDeVente } from '../services/StockMagasinService';
+import { omitKeysDeep, seesCosts } from '../utils/roleRedaction';
+
+/**
+ * Lot 3 : une ligne vendue porte son coût d'achat figé (`prix_achat_unitaire`,
+ * lot 15-B). Il reste au gérant et à l'admin, comme sur le bon de livraison.
+ */
+const COUT_LIGNE_KEYS = ['prix_achat_unitaire'] as const;
 
 export class FactureController {
 
@@ -68,7 +75,8 @@ export class FactureController {
         res.status(404).json({ success: false, error: 'Facture non trouvée' });
         return;
       }
-      res.json({ success: true, data: facture });
+      const role = (req as AuthRequest).user?.role;
+      res.json({ success: true, data: seesCosts(role) ? facture : omitKeysDeep(facture, COUT_LIGNE_KEYS) });
     } catch (error) {
       consoleError('GET /api/factures/:id', error);
       res.status(500).json({ success: false, error: 'Erreur serveur' });
@@ -323,6 +331,12 @@ export class FactureController {
       res.setHeader('Content-Disposition', `attachment; filename="facture-${facture?.numero_facture || id}.pdf"`);
       res.send(buffer);
     } catch (error) {
+      // Lot 2 : facture introuvable ou supprimée → 404 du service PDF, pas 500.
+      const status = businessStatusOf(error);
+      if (status) {
+        res.status(status).json({ success: false, error: (error as Error).message });
+        return;
+      }
       consoleError('GET /api/factures/:id/pdf', error);
       res.status(500).json({ success: false, error: 'Erreur serveur' });
     }

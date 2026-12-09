@@ -8,15 +8,37 @@ export const ATTACHMENT_ENTITY_TYPES = [
 ] as const;
 export type AttachmentEntityType = typeof ATTACHMENT_ENTITY_TYPES[number];
 
-// Entity types whose attachments are HR/finance-sensitive and must be limited
-// to admin/manager — matching the gating on the owning module's routes
-// (e.g. /api/employes is admin/manager-only, so employee documents must be too).
-const RESTRICTED_ENTITY_TYPES = new Set<string>(['employe']);
-const RESTRICTED_ROLES = ['admin', 'manager'];
+// Lot 24-A1 : qui lit et joint un fichier, par type de pièce — les rôles qui
+// ouvrent la pièce à l'écran (groupes de `frontend/src/config/routeAccess.ts`).
+// Le dépôt (quantités seulement, E2) ne touche qu'aux réceptions : les fichiers
+// d'une commande restent au gérant (souvent un devis fournisseur, avec ses prix
+// — le PDF de la commande lui est déjà refusé). Le lecteur n'a aucun type.
+const MANAGERS = ['admin', 'manager'];
+const SALES = ['admin', 'manager', 'magasin_staff', 'caissier'];
+const SALES_DOCUMENTS = ['admin', 'manager', 'magasin_staff'];
+const CASH = ['admin', 'manager', 'caissier', 'magasin_staff'];
+const STOCK_OPERATIONS = ['admin', 'manager', 'depot_staff'];
 
-/** Roles allowed to read/write attachments for an entity type ('*' = any authenticated). */
+const ROLES_PAR_PIECE: Record<AttachmentEntityType, readonly string[]> = {
+  facture: SALES,
+  devis: SALES_DOCUMENTS,
+  depense: CASH,
+  reception: STOCK_OPERATIONS,
+  commande: MANAGERS,
+  facture_fournisseur: MANAGERS,
+  avoir: MANAGERS,
+  tiers: MANAGERS,
+  employe: MANAGERS,
+};
+
+/**
+ * Roles allowed to read/write attachments for an entity type. A type outside
+ * the list is the managers' (the upload then refuses it with a 400). Never
+ * `'*'` since lot 24-A1 — the union stays for the controller's check.
+ */
 export function attachmentRolesFor(entityType: string): string[] | '*' {
-  return RESTRICTED_ENTITY_TYPES.has(entityType) ? RESTRICTED_ROLES : '*';
+  const connu = (ATTACHMENT_ENTITY_TYPES as readonly string[]).includes(entityType);
+  return [...(connu ? ROLES_PAR_PIECE[entityType as AttachmentEntityType] : MANAGERS)];
 }
 
 const MAX_BYTES = 10 * 1024 * 1024; // 10 MB

@@ -1,6 +1,28 @@
 import { Request, Response } from 'express';
 import pool from '../db/connection';
 import { logger } from '../utils/logger';
+import { isPaymentMethod, PaymentMethod } from '../utils/paymentMethods';
+
+/**
+ * Lot 4 : le mode de paiement d'une notification, en mots — « (espèces) »,
+ * « (Orange Money) » — et non le code de la base (« (espece) »). Un mode
+ * ajouté à `PAYMENT_METHODS` sans libellé ne compile pas ; un code inconnu
+ * n'est jamais affiché tel quel.
+ */
+const LIBELLES_MODE_PAIEMENT: Record<PaymentMethod, string> = {
+  espece: 'espèces',
+  carte: 'carte',
+  cheque: 'chèque',
+  virement: 'virement',
+  mobile_money: 'Mobile Money',
+  orange_money: 'Orange Money',
+  mtn_money: 'MTN Money',
+  wave: 'Wave',
+};
+
+export function libelleModePaiement(methode: unknown): string {
+  return isPaymentMethod(methode) ? LIBELLES_MODE_PAIEMENT[methode] : 'autre mode de paiement';
+}
 
 interface SSEClient {
   id: number;
@@ -148,7 +170,7 @@ export class NotificationService {
   static paymentReceived(paiement: { facture_numero: string; montant: number; methode: string }): void {
     this.notify(
       'Paiement reçu',
-      `${paiement.facture_numero} — ${Number(paiement.montant).toLocaleString('fr-FR')} FCFA (${paiement.methode})`,
+      `${paiement.facture_numero} — ${Number(paiement.montant).toLocaleString('fr-FR')} FCFA (${libelleModePaiement(paiement.methode)})`,
       { type: 'success', roles: FINANCIAL_ROLES }
     );
   }

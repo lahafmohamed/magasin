@@ -185,7 +185,16 @@ export class PaiementService {
       await afterCommit();
       return result;
     } catch (error) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
+      // Lot 2 (filet) : la même clé déjà validée par un autre envoi — l'index
+      // unique `uq_paiements_idempotency` refuse le doublon (23505). Le
+      // paiement existant est rendu (200 « déjà enregistré »), jamais un 500.
+      if (input.idempotency_key && (error as { code?: string })?.code === '23505') {
+        const { rows } = await pool.query('SELECT * FROM paiements WHERE idempotency_key = $1', [input.idempotency_key]);
+        if (rows[0]) {
+          return { idempotent: true, existing: rows[0] } as unknown as CreatePaiementResult;
+        }
+      }
       throw error;
     } finally {
       client.release();
@@ -228,8 +237,13 @@ export class PaiementService {
       // Reject postings into a closed accounting period
       await checkPeriodIsOpen(new Date(datePaiement), client);
 
-      // Idempotency
+      // Idempotency — lot 2 : deux envois de la même clé (double clic, renvoi
+      // après une coupure) passent l'un après l'autre, sous un verrou
+      // consultatif pris AVANT la relecture. Sans lui, le second ne voyait pas
+      // encore le premier : il attendait le verrou de la facture, puis refusait
+      // le montant (« dépasse le reste dû ») ou heurtait l'index unique (500).
       if (idempotency_key) {
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 11))', [`paiement:${idempotency_key}`]);
         const { rows: dup } = await client.query(
           'SELECT * FROM paiements WHERE idempotency_key = $1',
           [idempotency_key]

@@ -48,6 +48,19 @@ export interface UpdateDepenseInputV2 {
 }
 
 /**
+ * Le jour d'une dépense en date locale, pour lire sa période comptable :
+ * `new Date('2026-11-15')` est minuit UTC, la veille sous un fuseau négatif.
+ * Sans date, la dépense est du jour.
+ */
+function jourDeDepense(value?: string | null): Date {
+  if (!value) return new Date();
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
+  if (iso) return new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? new Date() : date;
+}
+
+/**
  * Lot 21-A (absorbe 09-D) : une dépense se saisit le jour où l'argent sort.
  * Une date future en ferait une « dépense prévue » que rien ne paie : refusée,
  * jugée sur la date de la base (le fuseau du serveur ne décale rien).
@@ -136,7 +149,7 @@ export class DepenseServiceV2 {
       await refuserDateFuture(client, date_depense);
 
       // Reject postings into a closed accounting period
-      await checkPeriodIsOpen(date_depense ? new Date(date_depense) : new Date(), client);
+      await checkPeriodIsOpen(jourDeDepense(date_depense), client);
 
       // Verify category exists
       const { rows: catRows } = await client.query(
@@ -254,7 +267,7 @@ export class DepenseServiceV2 {
 
       // Check if expense exists and is editable
       const { rows: existingRows } = await client.query(
-        `SELECT d.*, s.statut as session_statut 
+        `SELECT d.*, to_char(d.date_depense, 'YYYY-MM-DD') AS jour_depense, s.statut as session_statut
          FROM depenses d
          LEFT JOIN sessions_caisse s ON d.session_caisse_id = s.id
          WHERE d.id = $1 AND d.deleted_at IS NULL
@@ -273,6 +286,13 @@ export class DepenseServiceV2 {
       const canAccess = await this.canAccessMagasin(userId, userRole, existing.magasin_id);
       if (!canAccess) {
         throw businessError(403, 'Accès refusé : vous ne pouvez pas modifier cette dépense.');
+      }
+
+      // Même garde que la création : une dépense d'une période close ne se
+      // modifie plus, et une dépense ne se déplace pas dans une période close.
+      await checkPeriodIsOpen(jourDeDepense(existing.jour_depense), client);
+      if (input.date_depense && input.date_depense !== existing.jour_depense) {
+        await checkPeriodIsOpen(jourDeDepense(input.date_depense), client);
       }
 
       // If linked to closed session, reject
@@ -448,7 +468,7 @@ export class DepenseServiceV2 {
 
       // Get expense
       const { rows } = await client.query(
-        `SELECT d.*, s.statut as session_statut 
+        `SELECT d.*, to_char(d.date_depense, 'YYYY-MM-DD') AS jour_depense, s.statut as session_statut
          FROM depenses d
          LEFT JOIN sessions_caisse s ON d.session_caisse_id = s.id
          WHERE d.id = $1 AND d.deleted_at IS NULL
@@ -467,6 +487,9 @@ export class DepenseServiceV2 {
       if (!canAccess) {
         throw businessError(403, 'Accès refusé : vous ne pouvez pas supprimer cette dépense.');
       }
+
+      // Même garde que la création : une dépense d'une période close reste.
+      await checkPeriodIsOpen(jourDeDepense(expense.jour_depense), client);
 
       // Check if linked to closed session
       if (expense.session_statut === 'cloturee') {
@@ -516,16 +539,20 @@ export class DepenseServiceV2 {
   }
 
   /**
-   * Get expense with full details
+   * Get expense with full details. `sessions_caisse` n'a pas de numéro de
+   * session ni `utilisateurs` de colonne `nom` : la fiche répondait 500.
    */
   async getById(id: number): Promise<any> {
     const { rows } = await pool.query(
-      `SELECT d.*, 
+      `SELECT d.*,
               cd.nom as categorie_nom, cd.code as categorie_code,
               m.nom as magasin_nom, m.code as magasin_code,
               t.raison_sociale as fournisseur_nom,
-              sc.numero_session,
-              u.nom as createur_nom,
+              sc.statut as session_statut,
+              sc.date_ouverture as session_date_ouverture,
+              sc.date_cloture as session_date_cloture,
+              u.nom_complet as createur_nom,
+              u.username as createur_username,
               mc.date_mouvement as date_mouvement_caisse,
               mc.solde_apres as solde_caisse_apres
        FROM depenses d

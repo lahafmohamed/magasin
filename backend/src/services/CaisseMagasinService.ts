@@ -483,7 +483,7 @@ export class CaisseMagasinService {
       if (userRole !== 'admin') {
         throw businessError(
           409,
-          'Cette session de caisse est ouverte depuis plus de 24 heures. Un manager doit la contrôler et la clôturer avant toute nouvelle opération.',
+          'Cette session de caisse est ouverte depuis plus de 24 heures. Un gérant doit la contrôler et la clôturer avant toute nouvelle opération.',
           'STALE_CASH_SESSION'
         );
       }

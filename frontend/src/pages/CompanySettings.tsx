@@ -10,6 +10,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
+import { ChoiceGroup } from '@/components/ui/choice-chips';
 import { QueryState } from '@/components/ui/query-state';
 import { FormSkeleton } from '@/components/ui/skeleton';
 import { Spinner } from '@/components/ui/loading';
@@ -22,8 +23,28 @@ import { PROFILS_ACTIVITE, differeDuProfil, modulesDuProfil, profilActivite } fr
 
 type TextKey = 'nom' | 'telephone' | 'email' | 'site_web' | 'nif' | 'rc' | 'ai' | 'cb';
 
-const MAX_LOGO_BYTES = 2 * 1024 * 1024;
+/** Les seuls formats que les PDF savent imprimer : un logo GIF y disparaissait sans un mot. */
+const FORMATS_LOGO = ['image/png', 'image/jpeg'];
+/**
+ * Le logo part en base64 et le serveur le refuse au-delà de 2 097 152
+ * caractères (`companySettingsSchema.logo_url`) : une image d'environ 1,5 Mo.
+ */
+const LOGO_MAX_CARACTERES = 2 * 1024 * 1024;
+const LOGO_MAX_OCTETS = Math.floor((LOGO_MAX_CARACTERES * 3) / 4);
+const LOGO_TROP_LOURD = 'L’image dépasse 1,5 Mo : choisissez un fichier plus léger.';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * Libellés de devise proposés : trois écritures du franc CFA (XOF). Les ventes
+ * sont calculées en francs entiers (lot 03-B) : un autre libellé, saisi
+ * librement, imprimait une devise fausse devant des montants en francs.
+ */
+const DEVISES = ['FCFA', 'F CFA', 'XOF'] as const;
+
+/** Devise enregistrée hors de la liste (ancienne saisie libre) : montrée telle quelle, jamais remplacée sans geste. */
+function deviseHorsListe(devise: string): string | null {
+  return devise && !(DEVISES as readonly string[]).includes(devise) ? devise : null;
+}
 
 const INITIAL: CompanySettings = {
   id: 1,
@@ -37,7 +58,8 @@ const INITIAL: CompanySettings = {
   ai: '',
   cb: '',
   devise: 'FCFA',
-  logo_url: '/logo.png',
+  // Aucun logo imposé : celui livré avec le programme n'est la marque d'aucun client.
+  logo_url: null,
   taux_conversion: 1,
   modules_desactives: [],
   type_activite: 'general',
@@ -54,22 +76,31 @@ export default function CompanySettingsPage() {
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [settings, setSettings] = useState<CompanySettings>(INITIAL);
+  // Devise enregistrée hors de la liste, proposée en plus tant qu'elle l'est.
+  const [deviseHeritee, setDeviseHeritee] = useState<string | null>(null);
   const [errors, setErrors] = useState<Partial<Record<'nom' | 'email' | 'devise', string>>>({});
   const fileInput = useRef<HTMLInputElement>(null);
+
+  /** Paramètres lus ou enregistrés : la devise est comparée sans ses espaces (l'enregistrement les retire). */
+  const appliquerParametres = useCallback((data: CompanySettings) => {
+    const devise = String(data.devise ?? '').trim();
+    setSettings({ ...INITIAL, ...data, devise });
+    setDeviseHeritee(deviseHorsListe(devise));
+  }, []);
 
   const loadSettings = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const data = await companySettingsService.get(true);
-      setSettings({ ...INITIAL, ...data });
+      appliquerParametres(data);
       setDirty(false);
     } catch (err) {
       setError(err);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [appliquerParametres]);
 
   useEffect(() => {
     void loadSettings();
@@ -95,13 +126,28 @@ export default function CompanySettingsPage() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (file.size > MAX_LOGO_BYTES) {
-      toast.error('L’image dépasse 2 Mo : choisissez un fichier plus léger.');
+    // `accept` n'est qu'une suggestion au sélecteur de fichiers : le format se vérifie ici.
+    if (!FORMATS_LOGO.includes(file.type)) {
+      toast.error(
+        file.type === 'image/gif'
+          ? 'Un logo GIF n’apparaît pas sur les documents PDF : choisissez une image PNG ou JPEG.'
+          : 'Ce format d’image n’est pas pris en charge : choisissez une image PNG ou JPEG.'
+      );
+      return;
+    }
+    if (file.size > LOGO_MAX_OCTETS) {
+      toast.error(LOGO_TROP_LOURD);
       return;
     }
     const reader = new FileReader();
     reader.onload = (event) => {
-      if (typeof event.target?.result === 'string') updateSettings({ logo_url: event.target.result });
+      const result = event.target?.result;
+      if (typeof result !== 'string') return;
+      if (result.length > LOGO_MAX_CARACTERES) {
+        toast.error(LOGO_TROP_LOURD);
+        return;
+      }
+      updateSettings({ logo_url: result });
     };
     reader.onerror = () => toast.error('Impossible de lire cette image. Choisissez un autre fichier.');
     reader.readAsDataURL(file);
@@ -127,11 +173,18 @@ export default function CompanySettingsPage() {
     if (settings.email?.trim() && !EMAIL_RE.test(settings.email.trim())) {
       next.email = 'Saisissez une adresse e-mail valide (ex. : contact@entreprise.ci).';
     }
-    if (!settings.devise?.trim()) next.devise = 'Saisissez le libellé de la devise, par exemple FCFA.';
+    // Une devise vide ne peut venir que d'une base ancienne : on demande un choix.
+    if (!settings.devise?.trim()) next.devise = 'Choisissez la devise imprimée sur vos documents.';
     setErrors(next);
     const first = (['nom', 'email', 'devise'] as const).find((k) => next[k]);
     if (first) {
-      requestAnimationFrame(() => document.getElementById(first)?.focus());
+      requestAnimationFrame(() => {
+        const cible =
+          first === 'devise'
+            ? document.querySelector<HTMLElement>('#devise [role="radio"]')
+            : document.getElementById(first);
+        cible?.focus();
+      });
       return;
     }
 
@@ -142,7 +195,7 @@ export default function CompanySettingsPage() {
         nom: settings.nom.trim(),
         devise: settings.devise.trim(),
       });
-      setSettings({ ...INITIAL, ...updated });
+      appliquerParametres(updated);
       setDirty(false);
       // Le menu et les gardes de route lisent ce contexte : sans rafraîchissement,
       // un module réactivé resterait invisible jusqu'au prochain rechargement.
@@ -208,6 +261,9 @@ export default function CompanySettingsPage() {
   };
 
   const hasLogo = !!settings.logo_url;
+  const deviseHorsListeChoisie = deviseHeritee !== null && settings.devise === deviseHeritee;
+  // Un GIF enregistré avant ce contrôle : il s'affiche à l'écran mais pas sur les PDF.
+  const logoGif = /^data:image\/gif[;,]/i.test(settings.logo_url ?? '');
 
   return (
     <PageShell
@@ -236,14 +292,15 @@ export default function CompanySettingsPage() {
               <CardDescription>Nom et coordonnées imprimés en tête de vos factures, devis et bons de livraison</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              {field('Nom de l’entreprise', 'nom', { placeholder: 'Ex. : Boutique Plateau', autoComplete: 'organization', required: true })}
+              {/* Exemples sans lieu : l'instance peut servir une boutique de n'importe quelle ville. */}
+              {field('Nom de l’entreprise', 'nom', { placeholder: 'Ex. : Boutique Centrale', autoComplete: 'organization', required: true })}
               <div className="space-y-1.5">
                 <Label htmlFor="adresse">Adresse</Label>
                 <Textarea
                   id="adresse"
                   value={settings.adresse ?? ''}
                   onChange={(e) => updateSettings({ adresse: e.target.value })}
-                  placeholder="Ex. : Rue du Commerce, Plateau, Abidjan"
+                  placeholder="Ex. : Rue du Commerce, quartier, ville"
                   rows={3}
                   autoComplete="street-address"
                 />
@@ -280,25 +337,48 @@ export default function CompanySettingsPage() {
               <CardDescription>Devise et logo imprimés sur vos documents</CardDescription>
             </CardHeader>
             <CardContent className="space-y-6">
-              <div className="space-y-1.5 sm:max-w-xs">
-                <Label htmlFor="devise">
-                  Devise <RequiredMark />
-                </Label>
-                <Input
-                  id="devise"
+              {/* Un choix parmi les écritures du franc CFA, plus de saisie libre ;
+                  une devise enregistrée hors de la liste reste affichée et choisie. */}
+              <div id="devise" className="space-y-1.5">
+                <ChoiceGroup<string>
+                  label="Devise"
                   value={settings.devise}
-                  onChange={(e) => {
-                    updateSettings({ devise: e.target.value });
+                  onValueChange={(devise) => {
+                    updateSettings({ devise });
                     if (errors.devise) setErrors((p) => ({ ...p, devise: undefined }));
                   }}
-                  placeholder="FCFA"
-                  maxLength={10}
-                  aria-invalid={errors.devise ? true : undefined}
-                  aria-describedby={errors.devise ? 'devise-help devise-error' : 'devise-help'}
+                  options={[
+                    ...DEVISES.map((d) => ({ value: d, label: d })),
+                    ...(deviseHeritee ? [{ value: deviseHeritee, label: `${deviseHeritee} (actuelle)` }] : []),
+                  ]}
+                  size="touch"
+                  aria-describedby={
+                    [
+                      'devise-help',
+                      (deviseHorsListeChoisie || settings.devise === 'XOF') && 'devise-note',
+                      errors.devise && 'devise-error',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')
+                  }
                 />
                 <p id="devise-help" className="text-xs text-muted-foreground">
-                  Libellé imprimé après les montants sur vos documents. Utilisez «&nbsp;FCFA&nbsp;».
+                  Libellé imprimé après les montants de vos documents et tickets de caisse
                 </p>
+                {deviseHorsListeChoisie ? (
+                  <p id="devise-note" className="text-xs text-warning-700">
+                    La devise enregistrée, «&nbsp;{settings.devise}&nbsp;», ne correspond pas à vos ventes, calculées en
+                    francs CFA : choisissez FCFA, F&nbsp;CFA ou XOF
+                  </p>
+                ) : (
+                  // « XOF » n'est jamais affiché à l'écran (brief §4) : seuls les PDF du serveur l'impriment.
+                  settings.devise === 'XOF' && (
+                    <p id="devise-note" className="text-xs text-muted-foreground">
+                      Les PDF impriment «&nbsp;XOF&nbsp;» ; l’écran, l’aperçu avant impression et le ticket de caisse
+                      affichent «&nbsp;FCFA&nbsp;»
+                    </p>
+                  )
+                )}
                 <FieldError id="devise">{errors.devise}</FieldError>
               </div>
 
@@ -344,7 +424,7 @@ export default function CompanySettingsPage() {
                       ref={fileInput}
                       type="file"
                       id="logo-upload"
-                      accept="image/png,image/jpeg,image/gif"
+                      accept={FORMATS_LOGO.join(',')}
                       onChange={handleLogoChange}
                       className="hidden"
                     />
@@ -354,7 +434,7 @@ export default function CompanySettingsPage() {
                         variant="outline"
                         className="gap-2"
                         onClick={() => fileInput.current?.click()}
-                        aria-describedby="logo-help"
+                        aria-describedby={logoGif ? 'logo-help logo-gif' : 'logo-help'}
                       >
                         <Upload className="h-4 w-4" aria-hidden="true" />
                         {hasLogo ? 'Remplacer le logo' : 'Choisir une image'}
@@ -366,8 +446,13 @@ export default function CompanySettingsPage() {
                       )}
                     </div>
                     <p id="logo-help" className="text-xs text-muted-foreground">
-                      PNG, JPG ou GIF, 2 Mo au maximum
+                      PNG ou JPEG, 1,5 Mo au maximum
                     </p>
+                    {logoGif && (
+                      <p id="logo-gif" className="text-xs text-warning-700">
+                        Ce logo GIF n’apparaît pas sur vos documents PDF : remplacez-le par une image PNG ou JPEG
+                      </p>
+                    )}
                   </div>
                 </div>
               </div>

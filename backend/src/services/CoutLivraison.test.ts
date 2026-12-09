@@ -244,11 +244,17 @@ describe('Lot 15-B : le bon de livraison garde le coût du jour de la livraison'
       expect(res.status, role).toBe(200);
       expect(Number(res.body.data.lignes[0].prix_achat_unitaire), role).toBe(1800);
     }
-    for (const role of ['magasin_staff', 'caissier', 'depot_staff', 'viewer']) {
+    for (const role of ['magasin_staff']) {
       const res = await request(app).get(`/api/bons-livraison/${bl.id}`).set(auth(tokens[role]));
       expect(res.status, role).toBe(200);
       expect(res.body.data.lignes[0], role).not.toHaveProperty('prix_achat_unitaire');
       expect(res.body.data.lignes[0].quantite_livree, role).toBe(1);
+    }
+    // Lot 24-A1 : le bon de livraison est l'écran du vendeur et des responsables
+    // (`salesDocuments`) ; caissier, dépôt et lecteur n'en lisent plus aucun.
+    for (const role of ['caissier', 'depot_staff', 'viewer']) {
+      const res = await request(app).get(`/api/bons-livraison/${bl.id}`).set(auth(tokens[role]));
+      expect(res.status, role).toBe(403);
     }
   });
 });

@@ -4,11 +4,15 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import Inventaire from '../Inventaire';
 
-const auth = vi.hoisted(() => ({ role: 'admin' }));
+const auth = vi.hoisted(() => ({ role: 'admin', emplacementDefautId: null as number | null }));
 
 vi.mock('@/lib/AuthContext', () => ({
-  useAuth: () => ({ user: { id: 1, username: 'test', role: auth.role } }),
-  useOptionalAuth: () => ({ user: { id: 1, username: 'test', role: auth.role } }),
+  useAuth: () => ({
+    user: { id: 1, username: 'test', role: auth.role, emplacement_defaut_id: auth.emplacementDefautId },
+  }),
+  useOptionalAuth: () => ({
+    user: { id: 1, username: 'test', role: auth.role, emplacement_defaut_id: auth.emplacementDefautId },
+  }),
 }));
 
 vi.mock('../../services/api', () => ({
@@ -33,6 +37,7 @@ vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: v
 
 vi.mock('@/utils/csv', () => ({ downloadCsv: vi.fn() }));
 import { downloadCsv } from '@/utils/csv';
+import { toast } from 'sonner';
 
 const confirmMock = vi.fn();
 vi.mock('@/components/ui/confirm-dialog', () => ({ useConfirm: () => confirmMock }));
@@ -70,6 +75,7 @@ describe('Inventaire', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     auth.role = 'admin';
+    auth.emplacementDefautId = null;
     vi.mocked(stockLocationService.getAll).mockResolvedValue(LOCATIONS);
     vi.mocked(produitService.getAll).mockResolvedValue({
       data: PRODUITS,
@@ -318,6 +324,51 @@ describe('Inventaire', () => {
     expect(screen.getAllByRole('button', { name: /informations d’achat/i }).length).toBeGreaterThan(0);
   });
 
+  // Lot 4 : « Derniers achats » (cinq colonnes) devient une carte par achat sur
+  // téléphone — document, fournisseur, quantité et prix lisibles sans défiler.
+  it('lot 4 : les derniers achats en tableau et, sur téléphone, une carte par achat', async () => {
+    const user = userEvent.setup();
+    auth.role = 'manager';
+    vi.mocked(produitService.getPurchaseInfo).mockResolvedValue({
+      default_supplier: null,
+      prix_achat: 5000,
+      price_stats: { total_achats: 2, prix_min: 4800, prix_max: 5000, prix_moyen: 4900 },
+      recent_purchase: null,
+      purchase_history: [
+        { fournisseur: 'Bureau Pro', numero: 'REC-2026-00012', date: '2026-11-20', prix_unitaire: 5000, quantite: '12', source: 'reception' },
+        { fournisseur: null, numero: null, date: '2026-10-02', prix_unitaire: 4800, quantite: 3, source: 'facture' },
+      ],
+      top_buyer: null,
+    });
+    renderPage();
+    await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+    await user.click(screen.getAllByRole('button', { name: /informations d’achat/i })[0]);
+
+    const dialog = await screen.findByRole('dialog');
+    const table = await within(dialog).findByRole('table', { name: 'Derniers achats' });
+    expect(within(table).getAllByRole('columnheader').map((th) => th.textContent)).toEqual([
+      'Date',
+      'Fournisseur',
+      'Document',
+      'Quantité',
+      'Prix unitaire',
+    ]);
+
+    const cards = within(dialog).getAllByRole('article');
+    expect(cards).toHaveLength(2);
+    const valeur = (card: HTMLElement, label: string) =>
+      within(card).getByText(label, { selector: 'dt' }).nextElementSibling as HTMLElement;
+    expect(within(cards[0]).getByRole('heading', { level: 3 })).toHaveTextContent('REC-2026-00012');
+    expect(valeur(cards[0], 'Document')).toHaveTextContent('Réception');
+    expect(valeur(cards[0], 'Fournisseur')).toHaveTextContent('Bureau Pro');
+    expect(valeur(cards[0], 'Quantité')).toHaveTextContent(/^12$/);
+    expect(valeur(cards[0], 'Prix unitaire')).toHaveTextContent(/^5\s000\s/);
+    // Sans numéro : la nature de la pièce sert de titre, pas de ligne « Document » vide.
+    expect(within(cards[1]).getByRole('heading', { level: 3 })).toHaveTextContent('Facture fournisseur');
+    expect(within(cards[1]).queryByText('Document', { selector: 'dt' })).not.toBeInTheDocument();
+    expect(valeur(cards[1], 'Fournisseur')).toHaveTextContent('—');
+  });
+
   it('never shows nor sends prices in the depot product form', async () => {
     const user = userEvent.setup();
     auth.role = 'depot_staff';
@@ -467,6 +518,40 @@ describe('Inventaire', () => {
     expect(within(dialog).getByText('Stock : 8 → 5')).toBeInTheDocument();
   });
 
+  it.each(['magasin_staff', 'caissier', 'viewer', 'depot_staff'])(
+    'lot 3 : %s lit l’historique sans valeur ni motif chiffré de réévaluation',
+    async (role) => {
+      auth.role = role;
+      const user = userEvent.setup();
+      // Même si une valeur ou un motif chiffré arrivait, l'écran ne les montre pas.
+      vi.mocked(produitService.getStockHistory).mockResolvedValue([
+        {
+          id: 2, type_mouvement: 'reevaluation', quantite: 0, stock_avant: 5, stock_apres: 5,
+          raison: 'Coût corrigé à 1 600 F : facture 9 999', location_id: 2, date_mouvement: '2026-12-05T10:00:00Z',
+          valeur: 1500, utilisateur_nom: 'Awa Koné',
+        },
+        {
+          id: 1, type_mouvement: 'vente', quantite: -3, stock_avant: 8, stock_apres: 5,
+          raison: 'Vente au comptoir', location_id: 2, date_mouvement: '2026-12-04T10:00:00Z', valeur: -3750,
+          utilisateur_nom: 'Salif',
+        },
+      ]);
+      renderPage();
+      await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+      await user.click(screen.getAllByRole('button', { name: 'Actions pour Clavier USB' })[0]);
+      await user.click(await screen.findByRole('menuitem', { name: /Historique du stock/ }));
+      const dialog = await screen.findByRole('dialog');
+      expect(await within(dialog).findByText('Réévaluation du coût')).toBeInTheDocument();
+      expect(within(dialog).queryByText(/Valeur :/)).not.toBeInTheDocument();
+      // Espace ordinaire ou insécable (formateurs FR) entre les milliers.
+      expect(within(dialog).queryByText(/1\s?600|9\s?999|1\s?500|3\s?750/)).not.toBeInTheDocument();
+      // Le reste de l'historique ne bouge pas : quantités, auteur, motif d'une vente.
+      expect(within(dialog).getByText('Stock : 8 → 5')).toBeInTheDocument();
+      expect(within(dialog).getByText(/Motif : Vente au comptoir/)).toBeInTheDocument();
+      expect(within(dialog).getByText(/Awa Koné/)).toBeInTheDocument();
+    }
+  );
+
   it('says « Non stocké ici » for a product never stocked at the chosen location', async () => {
     auth.role = 'depot_staff';
     vi.mocked(produitService.getAll).mockResolvedValue({
@@ -552,4 +637,105 @@ describe('Inventaire', () => {
     expect(emplacement).toHaveTextContent('Hitek Plateau');
     expect(emplacement).not.toHaveTextContent('Défectueux');
   });
+
+  // Lot 2 : l'emplacement par défaut de la fiche (`GET /auth/me`, lot 13-C).
+  const DEPOT_YOPOUGON = {
+    id: 3,
+    code: 'DEP-YOP',
+    nom: 'Dépôt Yopougon',
+    actif: true,
+    est_principal: false,
+    location_type: 'depot',
+  };
+
+  it('lot 2 : le dépôt s’ouvre sur l’emplacement par défaut de sa fiche, pas sur le premier dépôt', async () => {
+    auth.role = 'depot_staff';
+    auth.emplacementDefautId = 3;
+    vi.mocked(stockLocationService.getAll).mockResolvedValue([...LOCATIONS, DEPOT_YOPOUGON]);
+    renderPage();
+
+    await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+    expect(dernierAppel()?.[7]).toBe(3);
+    // Aucun appel n'est parti sur le premier dépôt trouvé.
+    expect(vi.mocked(produitService.getAll).mock.calls.some((c) => c[7] === 1)).toBe(false);
+  });
+
+  it('lot 2 : un emplacement par défaut absent de la liste (inactif) laisse la caisse décider', async () => {
+    auth.role = 'magasin_staff';
+    auth.emplacementDefautId = 99;
+    renderPage();
+
+    await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+    expect(dernierAppel()?.[7]).toBe(2);
+  });
+
+  it('lot 2 : le gérant voit tous les emplacements, son emplacement par défaut sert à l’ajustement', async () => {
+    const user = userEvent.setup();
+    auth.role = 'manager';
+    auth.emplacementDefautId = 2;
+    renderPage();
+
+    await waitFor(() => expect(screen.getAllByLabelText('Sélectionner Clavier USB').length).toBeGreaterThan(0));
+    // Les liens « tous emplacements confondus » du tableau de bord mènent ici.
+    expect(vi.mocked(produitService.getAll).mock.calls.every((c) => c[7] === undefined)).toBe(true);
+
+    await user.click(screen.getAllByLabelText('Sélectionner Clavier USB')[0]);
+    await user.click(screen.getByRole('button', { name: 'Ajuster le stock' }));
+    await screen.findByRole('dialog');
+    await waitFor(() => expect(stockLocationService.getStockLevels).toHaveBeenCalledWith(2));
+    expect(stockLocationService.getStockLevels).not.toHaveBeenCalledWith(1);
+  }, 20_000);
+
+  /** Une page d'export : `n` produits numérotés à partir de `debut`. */
+  const pageExport = (debut: number, n: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      ...PRODUITS[0],
+      id: 1000 + debut + i,
+      reference: `REF-${debut + i}`,
+      nom: `Produit ${debut + i}`,
+    }));
+
+  it('lot 2 : l’export lit toutes les pages (100 par page), pas seulement la première', async () => {
+    const user = userEvent.setup();
+    vi.mocked(produitService.getAll).mockImplementation(async (...args: unknown[]) => {
+      const [, , , page, limit] = args as [unknown, unknown, unknown, number, number];
+      if (limit !== 100) return { data: PRODUITS, pagination: { total: 1, totalPages: 1 } };
+      return {
+        data: page === 1 ? pageExport(0, 100) : page === 2 ? pageExport(100, 30) : [],
+        pagination: { total: 130, totalPages: 2, page, limit: 100 },
+      };
+    });
+    renderPage();
+    await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+
+    await user.click(screen.getByRole('button', { name: /Exporter en CSV/ }));
+    await waitFor(() => expect(downloadCsv).toHaveBeenCalled());
+    const [, , lines] = vi.mocked(downloadCsv).mock.calls[0] as [string, string[], unknown[][]];
+    expect(lines).toHaveLength(130);
+    const pagesLues = vi.mocked(produitService.getAll).mock.calls.filter((c) => c[4] === 100).map((c) => c[3]);
+    expect(pagesLues).toEqual([1, 2]);
+    expect(toast.success).toHaveBeenCalledWith(expect.stringMatching(/130 produits/));
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it('lot 2 : au-delà du plafond, l’export le dit — lignes exportées sur le total', async () => {
+    const user = userEvent.setup();
+    vi.mocked(produitService.getAll).mockImplementation(async (...args: unknown[]) => {
+      const [, , , page, limit] = args as [unknown, unknown, unknown, number, number];
+      if (limit !== 100) return { data: PRODUITS, pagination: { total: 1, totalPages: 1 } };
+      return {
+        data: pageExport((page - 1) * 100, 100),
+        pagination: { total: 6000, totalPages: 60, page, limit: 100 },
+      };
+    });
+    renderPage();
+    await waitFor(() => expect(screen.getAllByText('Clavier USB').length).toBeGreaterThan(0));
+
+    await user.click(screen.getByRole('button', { name: /Exporter en CSV/ }));
+    await waitFor(() => expect(downloadCsv).toHaveBeenCalled(), { timeout: 10_000 });
+    const [, , lines] = vi.mocked(downloadCsv).mock.calls[0] as [string, string[], unknown[][]];
+    expect(lines).toHaveLength(5000);
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringMatching(/5\s000 produits sur 6\s000/));
+    expect(toast.success).not.toHaveBeenCalled();
+  }, 20_000);
 });

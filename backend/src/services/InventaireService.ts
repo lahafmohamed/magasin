@@ -446,9 +446,16 @@ export class InventaireService {
     client: PoolClient,
     id: number,
     lock: 'FOR SHARE' | 'FOR UPDATE'
-  ): Promise<{ id: number; numero: string; location_id: number; comptage_aveugle: boolean; statut: InventaireStatut }> {
+  ): Promise<{
+    id: number;
+    numero: string;
+    location_id: number;
+    categorie: string | null;
+    comptage_aveugle: boolean;
+    statut: InventaireStatut;
+  }> {
     const { rows } = await client.query(
-      `SELECT id, numero, location_id, comptage_aveugle, statut FROM inventaires WHERE id = $1 ${lock}`,
+      `SELECT id, numero, location_id, categorie, comptage_aveugle, statut FROM inventaires WHERE id = $1 ${lock}`,
       [id]
     );
     if (!rows[0]) throw businessError(404, INTROUVABLE);
@@ -459,7 +466,8 @@ export class InventaireService {
   /**
    * Enregistre un comptage. Le produit est désigné par son id (saisie dans la
    * feuille) ou par un code scanné (code-barres exact, sinon référence). Un
-   * produit absent de la feuille y est ajouté.
+   * produit absent de la feuille y est ajouté — pour un inventaire tournant,
+   * seulement s'il est de sa catégorie (422 `PRODUIT_HORS_CATEGORIE` sinon).
    *
    * Plusieurs compteurs peuvent travailler en même temps (verrou partagé sur
    * l'inventaire, l'upsert sérialise les scans d'un même produit) ; la
@@ -483,10 +491,12 @@ export class InventaireService {
         }
       }
 
-      let produit: { id: number; nom: string; reference: string; code_barre: string | null } | undefined;
+      let produit:
+        | { id: number; nom: string; reference: string; code_barre: string | null; categorie: string | null }
+        | undefined;
       if (input.produit_id) {
         const { rows } = await client.query(
-          'SELECT id, nom, reference, code_barre FROM produits WHERE id = $1 AND deleted_at IS NULL',
+          'SELECT id, nom, reference, code_barre, categorie FROM produits WHERE id = $1 AND deleted_at IS NULL',
           [input.produit_id]
         );
         produit = rows[0];
@@ -494,7 +504,7 @@ export class InventaireService {
       } else {
         const code = (input.code ?? '').trim();
         const { rows } = await client.query(
-          `SELECT id, nom, reference, code_barre FROM produits
+          `SELECT id, nom, reference, code_barre, categorie FROM produits
            WHERE deleted_at IS NULL AND (code_barre = $1 OR UPPER(reference) = UPPER($1))
            ORDER BY (code_barre = $1) DESC, id ASC
            LIMIT 1`,
@@ -508,6 +518,26 @@ export class InventaireService {
         }
       }
 
+      const { rows: avant } = await client.query(
+        'SELECT 1 FROM inventaire_lignes WHERE inventaire_id = $1 AND produit_id = $2',
+        [id, produit.id]
+      );
+
+      // Lot 2 : un inventaire tournant ne compte que sa catégorie. Un produit
+      // d'une autre catégorie entrait dans la feuille : jamais compté ensuite,
+      // « Les sortir du stock » le vidait à la validation. Même règle que la
+      // feuille à l'ouverture (catégorie exacte) ; une ligne déjà sur la feuille
+      // (catégorie changée depuis) reste à compter.
+      if (inv.categorie && avant.length === 0 && produit.categorie !== inv.categorie) {
+        throw businessError(
+          422,
+          `« ${produit.nom} » ${produit.categorie ? `est de la catégorie « ${produit.categorie} »` : 'n’a pas de catégorie'} : ` +
+            `cet inventaire ne compte que « ${inv.categorie} ». Comptez-le dans l’inventaire de sa catégorie ou de tout l’emplacement.`,
+          'PRODUIT_HORS_CATEGORIE',
+          { produit_id: Number(produit.id), categorie_produit: produit.categorie, categorie_inventaire: inv.categorie }
+        );
+      }
+
       const { rows: stockRows } = await client.query(
         `SELECT ${stockCourantSql('$2')} AS stock, ${coutUnitaireSql('$2')} AS cout
          FROM produits p WHERE p.id = $1`,
@@ -515,11 +545,6 @@ export class InventaireService {
       );
       const stock = Number(stockRows[0].stock);
       const cout = Number(stockRows[0].cout);
-
-      const { rows: avant } = await client.query(
-        'SELECT 1 FROM inventaire_lignes WHERE inventaire_id = $1 AND produit_id = $2',
-        [id, produit.id]
-      );
 
       // La ligne (verrouillée par l'upsert : les comptages d'un même produit
       // se suivent), puis le geste, puis le recalcul — une transaction.

@@ -55,7 +55,11 @@ export interface RefundAcompteInput {
  */
 export class AcompteService {
 
-  /** Resolve an open caisse session for a magasin, or throw. */
+  /**
+   * Caisse d'un remboursement en espèces : la session indiquée, sinon la
+   * session ouverte du magasin de l'acompte. Seules les espèces passent par
+   * le tiroir — les remboursements l'appellent pour elles seules.
+   */
   private async resolveOpenSession(
     client: any,
     sessionCaisseId: number | undefined | null,
@@ -63,16 +67,48 @@ export class AcompteService {
   ): Promise<number> {
     if (sessionCaisseId) return sessionCaisseId;
     if (!magasinId) {
-      throw businessError(422, 'magasin_id ou session_caisse_id requis');
+      throw businessError(
+        422,
+        'Cet acompte n’est rattaché à aucun magasin : il ne se rembourse pas en espèces. Choisissez un autre mode de paiement (virement, chèque, Mobile Money…).',
+        'CAISSE_INTROUVABLE'
+      );
     }
     const { rows } = await client.query(
-      `SELECT id FROM sessions_caisse WHERE magasin_id = $1 AND statut = 'ouverte' LIMIT 1`,
+      `SELECT s.id, m.nom AS magasin_nom
+         FROM magasins m
+         LEFT JOIN sessions_caisse s ON s.magasin_id = m.id AND s.statut = 'ouverte'
+        WHERE m.id = $1
+        ORDER BY s.date_ouverture DESC NULLS LAST
+        LIMIT 1`,
       [magasinId]
     );
-    if (rows.length === 0) {
-      throw businessError(409, 'La caisse de ce magasin est fermée : ouvrez-la avant d’encaisser des espèces.', 'CAISSE_FERMEE');
+    if (!rows[0]?.id) {
+      const caisse = rows[0]?.magasin_nom ? `La caisse de ${rows[0].magasin_nom}` : 'La caisse de ce magasin';
+      throw businessError(
+        409,
+        `${caisse} est fermée : ouvrez-la pour rembourser en espèces, ou choisissez un autre mode de paiement (virement, chèque, Mobile Money…).`,
+        'CAISSE_FERMEE'
+      );
     }
     return rows[0].id;
+  }
+
+  /**
+   * Session de caisse d'un remboursement : obligatoire et ouverte pour les
+   * espèces ; hors espèces, aucune (l'argent ne passe pas par le tiroir, le
+   * remboursement passe caisse fermée), sauf une session indiquée par
+   * l'appelant, qui garde son mouvement — la même règle qu'à la création.
+   */
+  private async sessionDuRemboursement(
+    client: any,
+    methode_paiement: PaymentMethod,
+    sessionCaisseId: number | undefined | null,
+    magasinId: number | null
+  ): Promise<number | null> {
+    if (CASH_METHODS.includes(methode_paiement)) {
+      return this.resolveOpenSession(client, sessionCaisseId, magasinId);
+    }
+    return sessionCaisseId || null;
   }
 
   private assertRefundInput(montant: number, methode_paiement: string): void {
@@ -435,9 +471,10 @@ export class AcompteService {
   }
 
   /**
-   * Refund the unused portion of a client acompte (cash out of the till).
+   * Refund the unused portion of a client acompte. Cash leaves the till (an
+   * open session is required); any other method needs no till.
    */
-  async refundClient(input: RefundAcompteInput): Promise<{ acompte_id: number; montant_rembourse: number; nouveau_restant: number; statut: string; mouvement_caisse_id: number }> {
+  async refundClient(input: RefundAcompteInput): Promise<{ acompte_id: number; montant_rembourse: number; nouveau_restant: number; statut: string; mouvement_caisse_id: number | null }> {
     const { acompteId, montant, methode_paiement, session_caisse_id, idempotency_key, userId } = input;
     this.assertRefundInput(montant, methode_paiement);
 
@@ -465,20 +502,22 @@ export class AcompteService {
       const montantNum = Number(montant);
       const acRestant = this.assertAcompteUsable(acompte, montantNum);
 
-      const effectiveSessionId = await this.resolveOpenSession(client, session_caisse_id, acompte.magasin_id);
+      const effectiveSessionId = await this.sessionDuRemboursement(client, methode_paiement, session_caisse_id, acompte.magasin_id);
 
-      const mouvement = await caisseMagasinService.enregistrerMouvement(client, {
-        session_caisse_id: effectiveSessionId,
-        type: 'decaissement',
-        categorie: 'remboursement_client',
-        montant: montantNum,
-        methode_paiement,
-        reference_type: 'acompte',
-        reference_id: acompteId,
-        libelle: mouvementLibelle('Remboursement acompte', acompte.tiers_nom),
-        user_id: userId || undefined,
-        idempotency_key: idempotency_key || undefined,
-      });
+      const mouvement = effectiveSessionId
+        ? await caisseMagasinService.enregistrerMouvement(client, {
+            session_caisse_id: effectiveSessionId,
+            type: 'decaissement',
+            categorie: 'remboursement_client',
+            montant: montantNum,
+            methode_paiement,
+            reference_type: 'acompte',
+            reference_id: acompteId,
+            libelle: mouvementLibelle('Remboursement acompte', acompte.tiers_nom),
+            user_id: userId || undefined,
+            idempotency_key: idempotency_key || undefined,
+          })
+        : null;
 
       // Decrement montant_restant; statut→rembourse only if fully refunded
       const newRestant = acRestant - montantNum;
@@ -515,13 +554,13 @@ export class AcompteService {
         recordId: acompteId,
         documentNumero: `ACO-${acompteId}`,
         montant: montantNum,
-        magasinId: mouvement.magasin_id ?? null,
+        magasinId: mouvement?.magasin_id ?? acompte.magasin_id ?? null,
         avant: { montant_restant: acRestant, statut: acompte.statut },
         apres: {
           montant_restant: Math.max(0, newRestant),
           statut: newStatut,
           methode_paiement,
-          mouvement_caisse_id: mouvement.id,
+          mouvement_caisse_id: mouvement?.id ?? null,
           tiers: acompte.tiers_nom,
         },
       });
@@ -532,7 +571,7 @@ export class AcompteService {
         montant_rembourse: montantNum,
         nouveau_restant: Math.max(0, newRestant),
         statut: newStatut,
-        mouvement_caisse_id: mouvement.id,
+        mouvement_caisse_id: mouvement?.id ?? null,
       };
     } catch (error) {
       await client.query('ROLLBACK');
@@ -661,9 +700,10 @@ export class AcompteService {
   }
 
   /**
-   * Refund an unused supplier acompte (cash IN — the supplier returns money).
+   * Refund an unused supplier acompte (the supplier returns money). Cash comes
+   * into the till (an open session is required); any other method needs no till.
    */
-  async refundFournisseur(input: RefundAcompteInput): Promise<{ acompte_id: number; montant_rembourse: number; nouveau_restant: number; statut: string; mouvement_caisse_id: number }> {
+  async refundFournisseur(input: RefundAcompteInput): Promise<{ acompte_id: number; montant_rembourse: number; nouveau_restant: number; statut: string; mouvement_caisse_id: number | null }> {
     const { acompteId, montant, methode_paiement, session_caisse_id, idempotency_key, userId } = input;
     this.assertRefundInput(montant, methode_paiement);
 
@@ -685,20 +725,22 @@ export class AcompteService {
       const montantNum = Number(montant);
       const acRestant = this.assertAcompteUsable(acompte, montantNum);
 
-      const effectiveSessionId = await this.resolveOpenSession(client, session_caisse_id, acompte.magasin_id);
+      const effectiveSessionId = await this.sessionDuRemboursement(client, methode_paiement, session_caisse_id, acompte.magasin_id);
 
-      const mouvement = await caisseMagasinService.enregistrerMouvement(client, {
-        session_caisse_id: effectiveSessionId,
-        type: 'encaissement',
-        categorie: 'autre_entree',
-        montant: montantNum,
-        methode_paiement,
-        reference_type: 'acompte_fournisseur',
-        reference_id: acompteId,
-        libelle: mouvementLibelle('Remboursement acompte fournisseur', acompte.tiers_nom),
-        user_id: userId || undefined,
-        idempotency_key: idempotency_key || undefined,
-      });
+      const mouvement = effectiveSessionId
+        ? await caisseMagasinService.enregistrerMouvement(client, {
+            session_caisse_id: effectiveSessionId,
+            type: 'encaissement',
+            categorie: 'autre_entree',
+            montant: montantNum,
+            methode_paiement,
+            reference_type: 'acompte_fournisseur',
+            reference_id: acompteId,
+            libelle: mouvementLibelle('Remboursement acompte fournisseur', acompte.tiers_nom),
+            user_id: userId || undefined,
+            idempotency_key: idempotency_key || undefined,
+          })
+        : null;
 
       const newRestant = acRestant - montantNum;
       const newStatut = newRestant <= 0.005 ? 'rembourse' : acompte.statut;
@@ -731,13 +773,13 @@ export class AcompteService {
         recordId: acompteId,
         documentNumero: `ACOF-${acompteId}`,
         montant: montantNum,
-        magasinId: mouvement.magasin_id ?? null,
+        magasinId: mouvement?.magasin_id ?? acompte.magasin_id ?? null,
         avant: { montant_restant: acRestant, statut: acompte.statut },
         apres: {
           montant_restant: Math.max(0, newRestant),
           statut: newStatut,
           methode_paiement,
-          mouvement_caisse_id: mouvement.id,
+          mouvement_caisse_id: mouvement?.id ?? null,
           tiers: acompte.tiers_nom,
         },
       });
@@ -748,7 +790,7 @@ export class AcompteService {
         montant_rembourse: montantNum,
         nouveau_restant: Math.max(0, newRestant),
         statut: newStatut,
-        mouvement_caisse_id: mouvement.id,
+        mouvement_caisse_id: mouvement?.id ?? null,
       };
     } catch (error) {
       await client.query('ROLLBACK');

@@ -1,12 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import { toast } from 'sonner';
 import DemandesList from '../DemandesList';
-import { demandeService } from '../../services/api';
+import { api, demandeService } from '../../services/api';
+import { downloadCsv } from '@/utils/csv';
+import { formatNumber } from '@/utils/format';
 
 vi.mock('../../services/api', () => ({
   demandeService: { getAll: vi.fn() },
+  api: { get: vi.fn() },
 }));
+
+vi.mock('@/utils/csv', () => ({ downloadCsv: vi.fn() }));
 
 const auth: { user: { id: number; role: string } } = { user: { id: 7, role: 'depot_staff' } };
 vi.mock('../../lib/AuthContext', () => ({
@@ -14,7 +20,7 @@ vi.mock('../../lib/AuthContext', () => ({
   useOptionalAuth: () => auth,
 }));
 
-vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }));
+vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() } }));
 
 const row = (id: number, statut: string) => ({
   id,
@@ -120,5 +126,61 @@ describe('Demandes de réapprovisionnement — liste', () => {
     renderPage();
     expect((await screen.findAllByText('Impossible de charger la liste')).length).toBeGreaterThan(0);
     expect(screen.queryByText('Aucune demande à traiter')).toBeNull();
+  });
+
+  // Lot 4 : la recherche part au serveur, sur toutes les demandes — elle ne
+  // filtre plus ici les 500 plus récentes.
+  it('lot 4 : sends the search to the server, as typed, with the status and the page', async () => {
+    vi.mocked(api.get).mockResolvedValue({
+      data: { data: [row(3, 'livree')], pagination: { page: 2, limit: 20, total: 21, totalPages: 2 } },
+    });
+    renderPage('/demandes?q=D%C3%A9p%C3%B4t%20Vridi&statut=livree&page=2');
+
+    await waitFor(() =>
+      expect(api.get).toHaveBeenCalledWith('/demandes', {
+        params: { statut: 'livree', search: 'Dépôt Vridi', page: 2, limit: 20 },
+      })
+    );
+    expect((await screen.findAllByText('DEM-2026-00003')).length).toBeGreaterThan(0);
+    // Plus de fenêtre de 500 demandes lue pour filtrer sur la page.
+    expect(demandeService.getAll).not.toHaveBeenCalledWith(expect.objectContaining({ limit: 500 }));
+    expect(demandeService.getAll).not.toHaveBeenCalledWith(expect.objectContaining({ page: 2, limit: 20 }));
+  });
+
+  it('lot 4 : the search export says when it stops at its ceiling', async () => {
+    vi.mocked(api.get).mockImplementation(async (_url: string, config?: { params?: { limit?: number } }) => {
+      if (config?.params?.limit === 1000) {
+        return {
+          data: {
+            data: Array.from({ length: 1000 }, (_, i) => row(i + 1, 'livree')),
+            pagination: { page: 1, limit: 1000, total: 1500, totalPages: 2 },
+          },
+        };
+      }
+      return { data: { data: [row(6, 'livree')], pagination: { page: 1, limit: 20, total: 1500, totalPages: 75 } } };
+    });
+    renderPage('/demandes?q=Vridi');
+    expect((await screen.findAllByText('DEM-2026-00006')).length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole('button', { name: /Exporter en CSV/ }));
+    await waitFor(() => expect(downloadCsv).toHaveBeenCalled());
+    expect(api.get).toHaveBeenCalledWith('/demandes', { params: { search: 'Vridi', page: 1, limit: 1000 } });
+    const [, , lignes] = vi.mocked(downloadCsv).mock.calls[0] as [string, string[], unknown[][]];
+    expect(lignes).toHaveLength(1000);
+    expect(toast.warning).toHaveBeenCalledWith(
+      `Export limité à ${formatNumber(1000)} demandes sur ${formatNumber(1500)} : filtrez par statut ou affinez la recherche pour exporter le reste.`
+    );
+  });
+
+  it('lot 4 : a complete export does not warn', async () => {
+    renderPage();
+    expect((await screen.findAllByText('DEM-2026-00006')).length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole('button', { name: /Exporter en CSV/ }));
+    await waitFor(() => expect(downloadCsv).toHaveBeenCalled());
+    // Sans recherche : la liste du service, 1 000 demandes au plus.
+    expect(demandeService.getAll).toHaveBeenCalledWith({ statut: undefined, page: 1, limit: 1000 });
+    expect(api.get).not.toHaveBeenCalled();
+    expect(toast.warning).not.toHaveBeenCalled();
   });
 });

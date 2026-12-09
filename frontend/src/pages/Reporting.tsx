@@ -112,6 +112,8 @@ interface ReceivableLocation {
   code: string;
   nom: string;
   actif?: boolean;
+  /** `magasin`, `depot` ou `defectueux` (lot 05-C/2 : un par boutique, hors de la vente). */
+  location_type?: string;
 }
 
 const asArray = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
@@ -225,7 +227,20 @@ export default function Reporting() {
   const [receivableTotal, setReceivableTotal] = useState(0);
   const [receivableTotalPages, setReceivableTotalPages] = useState(1);
   const [receivableTotalAmount, setReceivableTotalAmount] = useState<number | null>(null);
-  const [receivableLocations, setReceivableLocations] = useState<ReceivableLocation[]>([]);
+  /** Emplacements actifs, « Défectueux » compris : chaque onglet garde ceux qui le concernent. */
+  const [activeLocations, setActiveLocations] = useState<ReceivableLocation[]>([]);
+  // Une créance naît d'une vente : seules les boutiques vendent — ni un dépôt,
+  // ni le « Défectueux » d'une boutique (lot 05-C/2).
+  const receivableLocations = useMemo(
+    () => activeLocations.filter((l) => l.location_type === 'magasin'),
+    [activeLocations]
+  );
+  // Pertes et écarts : un article défectueux sort de son « Défectueux » par une
+  // perte (casse, don…) — l'emplacement doit pouvoir s'isoler dans le filtre.
+  const lossLocations = useMemo(
+    () => activeLocations.map((l) => ({ id: l.id, nom: l.nom })),
+    [activeLocations]
+  );
   const [receivablesLoading, setReceivablesLoading] = useState(true);
   const [receivablesError, setReceivablesError] = useState<unknown>(null);
   const [exportingReceivables, setExportingReceivables] = useState(false);
@@ -282,11 +297,11 @@ export default function Reporting() {
 
   useEffect(() => {
     stockLocationService
-      .getAll()
+      .getAll({ inclureDefectueux: true })
       .then((data: unknown) =>
-        setReceivableLocations(asArray<ReceivableLocation>(data).filter((l) => l.actif !== false))
+        setActiveLocations(asArray<ReceivableLocation>(data).filter((l) => l.actif !== false))
       )
-      .catch(() => setReceivableLocations([]));
+      .catch(() => setActiveLocations([]));
   }, []);
 
   useEffect(() => {
@@ -882,7 +897,7 @@ export default function Reporting() {
           <PertesEcarts
             dateDebut={dateDebut}
             dateFin={dateFin}
-            emplacements={receivableLocations.map((l) => ({ id: l.id, nom: l.nom }))}
+            emplacements={lossLocations}
           />
         </TabsContent>
 

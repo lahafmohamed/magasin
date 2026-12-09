@@ -51,6 +51,10 @@ import {
 } from '@/utils/salesPrice';
 import { SALES_MESSAGES as M, lineFieldLabel, plural } from '@/validation/salesForms';
 
+/** Lot 2 : remise en francs d'une ligne (gardée d'un devis enregistré, modifiable). */
+const LINE_AMOUNT_DISCOUNT = 'Saisissez une remise en francs : 0 pour aucune.';
+const LINE_AMOUNT_DISCOUNT_TOO_LARGE = 'La remise dépasse le montant de la ligne.';
+
 const ligneSchema = z.object({
   produit_id: z.number(),
   produit_nom: z.string(),
@@ -59,15 +63,45 @@ const ligneSchema = z.object({
   prix_unitaire: z.number({ error: M.price }).positive(M.price),
   prix_revient: z.number(),
   stock_dispo: z.number(),
+  /** Lot 2 : remise en %, comme sur la facture. */
+  remise_pct: z.number({ error: M.discount }).min(0, M.discount).max(100, M.discount),
+  /** Lot 2 : remise en francs, appliquée après le % (devis enregistré par l'API). */
+  remise_montant: z.number({ error: LINE_AMOUNT_DISCOUNT }).min(0, LINE_AMOUNT_DISCOUNT),
+  /** La ligne montre le champ de remise en francs (elle en avait une au chargement). */
+  avec_remise_montant: z.boolean(),
 });
 
-const devisSchema = z.object({
-  client: z.custom<TiersPickerValue | null>((v) => v != null, { error: M.clientRequired }),
-  location_id: z.number().nullable(),
-  date_validite: z.string(),
-  notes: z.string(),
-  lignes: z.array(ligneSchema).min(1, M.linesRequired),
-});
+/** Comme le serveur (`assertRemisesValides`) : la remise en francs ne dépasse pas la ligne après le %. */
+function remiseMontantTropGrande(l: { quantite: number; prix_unitaire: number; remise_pct: number; remise_montant: number }) {
+  const brut = (Number.isFinite(l.quantite) ? l.quantite : 0) * (Number.isFinite(l.prix_unitaire) ? l.prix_unitaire : 0);
+  const pct = Number.isFinite(l.remise_pct) ? l.remise_pct : 0;
+  const montant = Number.isFinite(l.remise_montant) ? l.remise_montant : 0;
+  return montant > brut - (brut * pct) / 100 + 0.005;
+}
+
+const devisSchema = z
+  .object({
+    client: z.custom<TiersPickerValue | null>((v) => v != null, { error: M.clientRequired }),
+    location_id: z.number().nullable(),
+    date_validite: z.string(),
+    notes: z.string(),
+    lignes: z.array(ligneSchema).min(1, M.linesRequired),
+    /** Lot 2 : remise sur le total, en francs entiers (le serveur la répartit sur les lignes). */
+    remise_globale: z.number({ error: M.globalDiscount }).int(M.globalDiscount).min(0, M.globalDiscount),
+    /** Remise sur le total en % d'un devis enregistré : elle l'emporte tant que le montant n'est pas saisi. */
+    remise_globale_pct: z.number().min(0).max(100),
+  })
+  .superRefine((data, ctx) => {
+    data.lignes.forEach((l, i) => {
+      if (remiseMontantTropGrande(l)) {
+        ctx.addIssue({ code: 'custom', path: ['lignes', i, 'remise_montant'], message: LINE_AMOUNT_DISCOUNT_TOO_LARGE });
+      }
+    });
+    const totaux = computeSalesTotals(data.lignes, { montant: data.remise_globale, pct: data.remise_globale_pct });
+    if (totaux.globalDiscountTooLarge) {
+      ctx.addIssue({ code: 'custom', path: ['remise_globale'], message: M.globalDiscountTooLarge });
+    }
+  });
 
 type DevisFormValues = z.infer<typeof devisSchema>;
 type LigneDevis = z.infer<typeof ligneSchema>;
@@ -82,7 +116,12 @@ interface DevisLigneApi {
   quantite: number | string;
   prix_unitaire: number | string;
   prix_revient?: number | string | null;
+  remise_pct?: number | string | null;
+  remise_montant?: number | string | null;
 }
+
+/** Nombre ≥ 0 lu de l'API (« 10.00 »), 0 quand il manque. */
+const positifOuZero = (value: unknown): number => Math.max(0, toNumber(value as number | string | null) ?? 0);
 
 const ID = {
   client: 'devis-client',
@@ -95,6 +134,10 @@ const ID = {
   notes: 'devis-notes',
   quantite: (i: number) => `devis-ligne-${i}-quantite`,
   prix: (i: number) => `devis-ligne-${i}-prix`,
+  remise: (i: number) => `devis-ligne-${i}-remise`,
+  remiseMontant: (i: number) => `devis-ligne-${i}-remise-montant`,
+  remiseGlobale: 'devis-remise-globale',
+  remiseGlobaleHint: 'devis-remise-globale-aide',
 };
 
 /** Colonnes des lignes : tableau quand la colonne du formulaire a la place, cartes sinon (`DocumentLines`). */
@@ -108,6 +151,7 @@ const LINE_COLUMNS: DocumentLineColumn[] = [
     headClassName: 'text-right',
     cellClassName: 'min-w-[9rem] text-right',
   },
+  { id: 'remise', header: 'Remise', mobile: 'field', headClassName: 'text-right', cellClassName: 'text-right' },
   { id: 'stock', header: 'Stock', numeric: true, mobile: 'field', mobileAlign: 'start' },
   { id: 'total', header: 'Total', numeric: true, mobile: 'field' },
   {
@@ -126,7 +170,10 @@ function firstErrorId(errors: FieldErrors<DevisFormValues>, lineCount: number): 
     const le = errors.lignes?.[i];
     if (le?.quantite) return ID.quantite(i);
     if (le?.prix_unitaire) return ID.prix(i);
+    if (le?.remise_pct) return ID.remise(i);
+    if (le?.remise_montant) return ID.remiseMontant(i);
   }
+  if (errors.remise_globale) return ID.remiseGlobale;
   if (errors.lignes?.message || errors.lignes?.root?.message) return ID.search;
   return null;
 }
@@ -160,7 +207,26 @@ const EMPTY_VALUES: DevisFormValues = {
   date_validite: '',
   notes: '',
   lignes: [],
+  remise_globale: 0,
+  remise_globale_pct: 0,
 };
+
+/** Ligne d'un brouillon d'avant le lot 2 (sans remise) : remises à 0. */
+function ligneDuBrouillon(l: Partial<LigneDevis>): LigneDevis {
+  const remiseMontant = Number.isFinite(l.remise_montant) ? Number(l.remise_montant) : 0;
+  return {
+    produit_id: Number(l.produit_id),
+    produit_nom: l.produit_nom ?? '',
+    produit_reference: l.produit_reference ?? '',
+    quantite: Number(l.quantite),
+    prix_unitaire: Number(l.prix_unitaire),
+    prix_revient: Number.isFinite(l.prix_revient) ? Number(l.prix_revient) : 0,
+    stock_dispo: Number.isFinite(l.stock_dispo) ? Number(l.stock_dispo) : 0,
+    remise_pct: Number.isFinite(l.remise_pct) ? Number(l.remise_pct) : 0,
+    remise_montant: remiseMontant,
+    avec_remise_montant: l.avec_remise_montant ?? remiseMontant > 0,
+  };
+}
 
 export default function NouveauDevis() {
   const navigate = useNavigate();
@@ -225,6 +291,8 @@ export default function NouveauDevis() {
   const dateValidite = useWatch({ control, name: 'date_validite' });
   const watchedLignes = useWatch({ control, name: 'lignes' });
   const lignes = useMemo(() => (watchedLignes ?? []) as LigneDevis[], [watchedLignes]);
+  const remiseGlobale = useWatch({ control, name: 'remise_globale' });
+  const remiseGlobalePct = useWatch({ control, name: 'remise_globale_pct' });
 
   const sales = useSalesLocations((list) =>
     setValue('location_id', defaultLocationId(list, getValues('location_id')))
@@ -252,20 +320,30 @@ export default function NouveauDevis() {
       const devis = await devisService.getById(Number(id));
       const tiers = devis?.tiers_id ? await tiersService.getById(devis.tiers_id) : null;
       const lignesApi: DevisLigneApi[] = Array.isArray(devis?.lignes) ? devis.lignes : [];
+      // Lot 2 : les remises du devis sont chargées et renvoyées — avant, les
+      // enregistrer depuis cet écran les effaçait toutes.
       reset({
         client: tiers ?? null,
         location_id: devis?.location_id ?? getValues('location_id'),
         date_validite: toDateInput(devis?.date_validite),
         notes: devis?.notes ?? '',
-        lignes: lignesApi.map((l) => ({
-          produit_id: Number(l.produit_id),
-          produit_nom: l.produit_nom || l.description || '',
-          produit_reference: l.produit_reference || l.reference || '',
-          quantite: toNumber(l.quantite) ?? 1,
-          prix_unitaire: toNumber(l.prix_unitaire) ?? 0,
-          prix_revient: toNumber(l.prix_revient ?? null) ?? 0,
-          stock_dispo: 0,
-        })),
+        lignes: lignesApi.map((l) => {
+          const remiseMontant = positifOuZero(l.remise_montant);
+          return {
+            produit_id: Number(l.produit_id),
+            produit_nom: l.produit_nom || l.description || '',
+            produit_reference: l.produit_reference || l.reference || '',
+            quantite: toNumber(l.quantite) ?? 1,
+            prix_unitaire: toNumber(l.prix_unitaire) ?? 0,
+            prix_revient: toNumber(l.prix_revient ?? null) ?? 0,
+            stock_dispo: 0,
+            remise_pct: Math.min(100, positifOuZero(l.remise_pct)),
+            remise_montant: remiseMontant,
+            avec_remise_montant: remiseMontant > 0,
+          };
+        }),
+        remise_globale: positifOuZero(devis?.remise_globale),
+        remise_globale_pct: Math.min(100, positifOuZero(devis?.remise_globale_pct)),
       });
       setNumeroDevis(devis?.numero_devis ?? null);
       setEditState('ready');
@@ -314,6 +392,9 @@ export default function NouveauDevis() {
         prix_unitaire: prixVente,
         prix_revient: toNumber(p.prix_achat) ?? 0,
         stock_dispo: stock.stockOf(p.id, p.stock),
+        remise_pct: 0,
+        remise_montant: 0,
+        avec_remise_montant: false,
       },
       { shouldFocus: false }
     );
@@ -326,7 +407,12 @@ export default function NouveauDevis() {
     document.getElementById(ID.search)?.focus();
   };
 
-  const totals = useMemo(() => computeSalesTotals(lignes), [lignes]);
+  // Lot 2 : même calcul que le serveur, remises comprises (le pourcentage sur le
+  // total, d'un devis enregistré, l'emporte tant que le montant n'est pas saisi).
+  const totals = useMemo(
+    () => computeSalesTotals(lignes, { montant: remiseGlobale, pct: remiseGlobalePct }),
+    [lignes, remiseGlobale, remiseGlobalePct]
+  );
 
   // --- Envoi -------------------------------------------------------------------
   const onInvalid = (errs: FieldErrors<DevisFormValues>) => focusById(firstErrorId(errs, fields.length));
@@ -338,10 +424,14 @@ export default function NouveauDevis() {
     const payload: Parameters<typeof devisService.create>[0] = {
       tiers_id: values.client.id,
       location_id: values.location_id ?? undefined,
+      // Lot 2 : le prix saisi et ses remises (% puis francs) — le serveur
+      // recalcule les totaux, comme pour la facture.
       lignes: values.lignes.map((l) => ({
         produit_id: l.produit_id,
         quantite: l.quantite,
         prix_unitaire: l.prix_unitaire,
+        ...(l.remise_pct > 0 ? { remise_pct: l.remise_pct } : {}),
+        ...(l.remise_montant > 0 ? { remise_montant: l.remise_montant } : {}),
       })),
       date_validite: values.date_validite || undefined,
       notes: values.notes.trim() || undefined,
@@ -349,11 +439,24 @@ export default function NouveauDevis() {
     setSubmitting(true);
     try {
       if (isEdit && id) {
-        await devisService.update(Number(id), payload);
+        // Toujours la remise sur le total : sans elle le serveur garderait
+        // l'ancienne, et la ramener à 0 doit pouvoir l'effacer.
+        await devisService.update(Number(id), {
+          ...payload,
+          remise_globale: values.remise_globale,
+          remise_globale_pct: values.remise_globale_pct,
+        });
         toast.success(numeroDevis ? `Devis ${numeroDevis} enregistré` : 'Devis enregistré');
         navigate(`/devis/${id}`, { replace: true });
       } else {
-        const result = await devisService.create(payload);
+        const result = await devisService.create({
+          ...payload,
+          ...(values.remise_globale_pct > 0
+            ? { remise_globale_pct: values.remise_globale_pct }
+            : values.remise_globale > 0
+              ? { remise_globale: values.remise_globale }
+              : {}),
+        });
         clear();
         toast.success(result?.numero_devis ? `Devis ${result.numero_devis} créé` : 'Devis créé');
         navigate(result?.id ? `/devis/${result.id}` : '/devis', { replace: true, state: { justCreated: true } });
@@ -372,7 +475,10 @@ export default function NouveauDevis() {
           location_id: draft.location_id ?? getValues('location_id'),
           date_validite: draft.date_validite ?? '',
           notes: draft.notes ?? '',
-          lignes: Array.isArray(draft.lignes) ? draft.lignes : [],
+          // Un brouillon d'avant le lot 2 n'a pas de remises : elles partent à 0.
+          lignes: Array.isArray(draft.lignes) ? draft.lignes.map(ligneDuBrouillon) : [],
+          remise_globale: Number.isFinite(draft.remise_globale) ? draft.remise_globale : 0,
+          remise_globale_pct: Number.isFinite(draft.remise_globale_pct) ? draft.remise_globale_pct : 0,
         },
         { keepDefaultValues: true }
       );
@@ -433,8 +539,17 @@ export default function NouveauDevis() {
         </SummaryItem>
       </SummaryList>
       <DocumentTotals
-        className="mt-0 w-full pt-2 sm:w-full"
+        className={cn('mt-0 w-full sm:w-full', totals.discount > 0 ? undefined : 'pt-2')}
         aria-label="Total du devis"
+        rows={
+          totals.discount > 0
+            ? [
+                { label: 'Sous-total', value: totals.gross },
+                ...(totals.lineDiscount > 0 ? [{ label: 'Remises', value: -totals.lineDiscount }] : []),
+                ...(totals.globalDiscount > 0 ? [{ label: 'Remise sur le total', value: -totals.globalDiscount }] : []),
+              ]
+            : []
+        }
         total={{ label: 'Total', value: totals.total }}
       />
       {/* Marge seulement une fois une ligne saisie : « 0 FCFA » de marge sur un devis vide ne dit rien. */}
@@ -552,12 +667,13 @@ export default function NouveauDevis() {
                 const l = (lignes[index] ?? field) as LigneDevis;
                 const lineErrors = errors.lignes?.[index];
                 const qty = Number.isFinite(l.quantite) ? l.quantite : 0;
-                const price = Number.isFinite(l.prix_unitaire) ? l.prix_unitaire : 0;
-                // Lot 03-B : la ligne au franc, comme le serveur.
+                // Lot 03-B : la ligne au franc, comme le serveur ; lot 2 : remises
+                // comprises, et la marge compte aussi la part de la remise sur le total.
                 const lineTotal = totals.lineTotals[index] ?? 0;
-                const marginAbs = lineTotal - qty * l.prix_revient;
-                const marginPct = price > 0 ? ((price - l.prix_revient) / price) * 100 : null;
-                const belowCost = isBelowCost(l);
+                const soldTotal = totals.netLineTotals[index] ?? lineTotal;
+                const marginAbs = soldTotal - qty * l.prix_revient;
+                const marginPct = soldTotal > 0 ? (marginAbs / soldTotal) * 100 : null;
+                const belowCost = isBelowCost(l, soldTotal);
                 const overstock = qty > l.stock_dispo;
                 return {
                   key: field.id,
@@ -637,6 +753,64 @@ export default function NouveauDevis() {
                         )}
                       </>
                     ),
+                    remise: (
+                      <>
+                        <Controller
+                          control={control}
+                          name={`lignes.${index}.remise_pct`}
+                          render={({ field: f }) => (
+                            <NumericField
+                              ref={f.ref}
+                              id={ID.remise(index)}
+                              mode="decimal"
+                              suffix="%"
+                              value={f.value}
+                              onValueChange={f.onChange}
+                              onBlur={f.onBlur}
+                              aria-label={lineFieldLabel('Remise en %', l.produit_nom)}
+                              {...fieldErrorProps(ID.remise(index), lineErrors?.remise_pct)}
+                              containerClassName="w-full group-data-[layout=table]/lines:ms-auto group-data-[layout=table]/lines:w-20"
+                              className="h-9 pr-7 group-data-[layout=table]/lines:h-8"
+                            />
+                          )}
+                        />
+                        <FieldError id={ID.remise(index)} className="group-data-[layout=table]/lines:max-w-[9rem]">
+                          {lineErrors?.remise_pct?.message}
+                        </FieldError>
+                        {/* Lot 2 : une remise en francs enregistrée sur la ligne reste
+                            visible et modifiable (0 pour la retirer) : elle n'est ni
+                            effacée en silence, ni bloquante après une baisse de quantité. */}
+                        {l.avec_remise_montant && (
+                          <div className="mt-1.5">
+                            <Controller
+                              control={control}
+                              name={`lignes.${index}.remise_montant`}
+                              render={({ field: f }) => (
+                                <NumericField
+                                  ref={f.ref}
+                                  id={ID.remiseMontant(index)}
+                                  mode="decimal"
+                                  suffix="FCFA"
+                                  value={f.value}
+                                  onValueChange={f.onChange}
+                                  onBlur={f.onBlur}
+                                  aria-label={lineFieldLabel('Remise en FCFA', l.produit_nom)}
+                                  {...fieldErrorProps(ID.remiseMontant(index), lineErrors?.remise_montant)}
+                                  containerClassName="w-full group-data-[layout=table]/lines:ms-auto group-data-[layout=table]/lines:w-32"
+                                  className="h-9 pr-14 group-data-[layout=table]/lines:h-8"
+                                />
+                              )}
+                            />
+                            <FieldError
+                              id={ID.remiseMontant(index)}
+                              className="group-data-[layout=table]/lines:max-w-[10rem]"
+                            >
+                              {lineErrors?.remise_montant?.message}
+                            </FieldError>
+                          </div>
+                        )}
+                      </>
+                    ),
                     stock: (
                       <span className={overstock ? 'font-medium text-warning-700' : undefined}>
                         {formatNumber(l.stock_dispo)}
@@ -674,6 +848,47 @@ export default function NouveauDevis() {
                 };
               })}
             />
+          )}
+
+          {/* Lot 2 : une remise ronde sur le total, comme sur la facture. Le
+              serveur la répartit sur les lignes du bon et de la facture. Un
+              devis enregistré en % garde son % tant que le montant n'est pas
+              saisi : le champ montre alors la remise qu'il donne. */}
+          {fields.length > 0 && (
+            <div className="space-y-1.5 sm:ms-auto sm:w-64">
+              <Label htmlFor={ID.remiseGlobale}>Remise sur le total</Label>
+              <Controller
+                control={control}
+                name="remise_globale"
+                render={({ field: f }) => (
+                  <NumericField
+                    ref={f.ref}
+                    id={ID.remiseGlobale}
+                    mode="integer"
+                    suffix="FCFA"
+                    value={remiseGlobalePct > 0 ? totals.globalDiscount : f.value}
+                    onValueChange={(value) => {
+                      if (getValues('remise_globale_pct') > 0) {
+                        setValue('remise_globale_pct', 0, { shouldDirty: true });
+                      }
+                      f.onChange(value);
+                    }}
+                    onBlur={f.onBlur}
+                    aria-invalid={errors.remise_globale ? true : undefined}
+                    aria-describedby={[ID.remiseGlobaleHint, errors.remise_globale ? `${ID.remiseGlobale}-error` : null]
+                      .filter(Boolean)
+                      .join(' ')}
+                    className="h-9 pr-14"
+                  />
+                )}
+              />
+              <p id={ID.remiseGlobaleHint} className="text-xs text-muted-foreground">
+                {remiseGlobalePct > 0
+                  ? `${formatPercent(remiseGlobalePct, 2)} du total : saisissez un montant pour la fixer en francs`
+                  : 'En francs, répartie sur les lignes'}
+              </p>
+              <FieldError id={ID.remiseGlobale}>{errors.remise_globale?.message}</FieldError>
+            </div>
           )}
         </CardContent>
       </Card>

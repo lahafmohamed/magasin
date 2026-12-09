@@ -1,12 +1,93 @@
-import { useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { companySettingsService, CompanySettings } from '../../services/api';
 import { buildBrand } from '@/lib/brand';
+import { LoadingState } from '@/components/ui/loading';
+import { QueryErrorState } from '@/components/ui/query-state';
 import { formatCurrency, formatDateNumeric, formatNumber, formatPercent, toNumber } from '@/utils/format';
 
 // ============================================================
 // Modèle d'impression commun — devis, facture, bon de livraison, avoir.
 // La feuille reste blanche (WYSIWYG papier) quel que soit le thème.
 // ============================================================
+
+/**
+ * Paramètres de l'entreprise d'une impression : nom, adresse, logo,
+ * identifiants et devise de l'en-tête et des montants. Rien ne s'imprime sans
+ * eux : l'ancien `.catch(() => {})` laissait imprimer un en-tête vide et
+ * « FCFA » à la place de la devise enregistrée.
+ */
+export type ParametresImpression =
+  | { etat: 'chargement' }
+  | { etat: 'erreur'; erreur: unknown }
+  | { etat: 'pret'; settings: CompanySettings };
+
+/**
+ * Charge les paramètres de l'entreprise tant que `actif` est vrai (aperçu
+ * ouvert) ; `recharger` relance après un échec. Une réponse vide est un échec :
+ * elle imprimerait le même en-tête vide.
+ */
+export function useParametresImpression(actif = true): {
+  parametres: ParametresImpression;
+  recharger: () => void;
+} {
+  const [parametres, setParametres] = useState<ParametresImpression>({ etat: 'chargement' });
+  const [essai, setEssai] = useState(0);
+
+  useEffect(() => {
+    if (!actif) return;
+    let annule = false;
+    setParametres({ etat: 'chargement' });
+    void (async () => {
+      try {
+        const settings = await companySettingsService.get();
+        if (annule) return;
+        setParametres(
+          settings && typeof settings === 'object' ? { etat: 'pret', settings } : { etat: 'erreur', erreur: null }
+        );
+      } catch (erreur) {
+        if (!annule) setParametres({ etat: 'erreur', erreur });
+      }
+    })();
+    return () => {
+      annule = true;
+    };
+  }, [actif, essai]);
+
+  const recharger = useCallback(() => setEssai((n) => n + 1), []);
+  return { parametres, recharger };
+}
+
+/**
+ * Paramètres déjà chargés par l'aperçu (`PrintPreview`) : le document s'affiche
+ * avec eux d'emblée. Sans fournisseur, `DocumentPrint` les charge lui-même.
+ */
+export const ParametresImpressionContext = createContext<CompanySettings | null>(null);
+
+/**
+ * Chargement ou échec des paramètres, à la place du document : jamais un
+ * en-tête vide. Couleurs du thème : à placer hors de la feuille blanche.
+ */
+export function EtatParametresImpression({
+  parametres,
+  onRetry,
+}: {
+  parametres: ParametresImpression;
+  onRetry: () => void;
+}) {
+  if (parametres.etat === 'erreur') {
+    return (
+      <QueryErrorState
+        error={parametres.erreur}
+        title="Impossible de charger l’en-tête du document (nom, adresse et devise de l’entreprise)"
+        onRetry={onRetry}
+      />
+    );
+  }
+  if (parametres.etat === 'chargement') {
+    return <LoadingState message="Chargement des paramètres de l’entreprise…" />;
+  }
+  return null;
+}
 
 type DocType = 'devis' | 'facture' | 'bl' | 'avoir';
 
@@ -95,11 +176,12 @@ const fmtDate = (d?: string | Date | null) => formatDateNumeric(d);
 /** Quantité : entier sans décimales (« 2 », pas « 2,00 »), décimales seulement si utiles. */
 const fmtQty = (n: number) => formatNumber(n, 2);
 
-/** « Administrator » n'est pas un vendeur : nom inconnu → colonne masquée (CP-S09). */
-const sellerName = (v?: string) => {
-  const name = v?.trim();
-  return name && !/^administrator$/i.test(name) ? name : null;
-};
+/**
+ * Nom du vendeur tel que la pièce le donne ; vide → colonne masquée (CP-S09).
+ * Plus de filtre sur le nom exact « Administrator » : fragile (toute autre
+ * écriture passait) et il masquait un vrai vendeur de ce nom.
+ */
+const sellerName = (v?: string) => v?.trim() || null;
 
 export function DocumentPrint({
   docType,
@@ -118,11 +200,14 @@ export function DocumentPrint({
   remiseGlobale,
   annule = false,
 }: DocumentPrintProps) {
-  const [settings, setSettings] = useState<CompanySettings | null>(null);
-
-  useEffect(() => {
-    companySettingsService.get().then(setSettings).catch(() => {});
-  }, []);
+  // Paramètres fournis par l'aperçu, sinon chargés ici : tant qu'ils manquent,
+  // le document n'est pas rendu (ni en-tête vide, ni devise par défaut).
+  const fournis = useContext(ParametresImpressionContext);
+  const propres = useParametresImpression(!fournis);
+  const settings = fournis ?? (propres.parametres.etat === 'pret' ? propres.parametres.settings : null);
+  if (!settings) {
+    return <EtatParametresImpression parametres={propres.parametres} onRetry={propres.recharger} />;
+  }
 
   const isTicket = format === 'A5';
 
@@ -149,16 +234,16 @@ export function DocumentPrint({
   const seller = sellerName(vendeur);
   const metaCols = 1 + (labels.echeance ? 1 : 0) + (seller ? 1 : 0);
   const clientFull = [clientNom, clientPrenom].filter(Boolean).join(' ').trim();
-  const devise = settings?.devise || 'FCFA';
-  const fmtMoney = (n: number) => formatCurrency(n, devise);
-  const companyName = settings?.nom || '';
+  // Devise des paramètres, chargés à coup sûr ici (« XOF » s'écrit « FCFA », brief §4).
+  const fmtMoney = (n: number) => formatCurrency(n, settings.devise);
+  const companyName = settings.nom || '';
   // Logo du client seulement : jamais le `/logo.png` livré (bannière nolyxERP sur
   // damier gris), ni d'image vide quand aucun logo n'est enregistré.
   const logoUrl = buildBrand(settings).logoUrl;
   const paid = docType === 'facture' && !annule ? Math.max(0, toNumber(montantPaye) ?? 0) : 0;
   const partPaid = paid > 0;
   const reste = Math.max(0, toNumber(resteAPayer) ?? totalDoc - paid);
-  const contactInfo = [settings?.adresse, settings?.telephone, settings?.email].filter(Boolean).join(' · ');
+  const contactInfo = [settings.adresse, settings.telephone, settings.email].filter(Boolean).join(' · ');
 
   return (
     <div className="pbd-print-doc">
@@ -169,10 +254,10 @@ export function DocumentPrint({
           {logoUrl && <img src={logoUrl} alt={companyName ? '' : 'Logo'} className="pbd-logo" />}
           <div className="pbd-company">
             <div className="pbd-company-name">{companyName}</div>
-            {settings?.adresse && <div>{settings.adresse}</div>}
+            {settings.adresse && <div>{settings.adresse}</div>}
             <div className="pbd-tax-ids">
-              {settings?.nif && <span>NIF : {settings.nif}</span>}
-              {settings?.rc && <span>RCCM : {settings.rc}</span>}
+              {settings.nif && <span>NIF : {settings.nif}</span>}
+              {settings.rc && <span>RCCM : {settings.rc}</span>}
             </div>
           </div>
         </div>
@@ -309,8 +394,8 @@ export function DocumentPrint({
 
         {/* Tax IDs in footer */}
         <div className="pbd-footer-ids">
-          {settings?.ai && <span>AI : {settings.ai}</span>}
-          {settings?.cb && <span>Compte bancaire : {settings.cb}</span>}
+          {settings.ai && <span>AI : {settings.ai}</span>}
+          {settings.cb && <span>Compte bancaire : {settings.cb}</span>}
         </div>
 
         {/* Footer */}

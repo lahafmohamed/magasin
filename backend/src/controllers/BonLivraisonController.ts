@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { BonLivraisonService } from '../services/BonLivraisonService';
 import { pdfService } from '../services/PDFService';
 import { AuthRequest } from '../middleware/auth';
-import { businessStatusOf } from '../utils/errors';
+import { businessStatusOf, respondWithError } from '../utils/errors';
 import { omitKeysDeep } from '../utils/roleRedaction';
 
 const blService = new BonLivraisonService();
@@ -75,18 +75,23 @@ export class BonLivraisonController {
       res.status(201).json({ success: true, data: result });
     } catch (error: any) {
       const msg = error?.message || 'Erreur lors de la création du bon de livraison';
-      if (error?.statusCode) {
+      const status = businessStatusOf(error);
+      if (status) {
         // Lot 02-A : `details` (ligne, reste…) pour que l'écran montre la ligne refusée.
-        res.status(error.statusCode).json({ success: false, error: msg, code: error.code, ...(error.details ?? {}) });
+        res.status(status).json({ success: false, error: msg, code: error.code, ...(error.details ?? {}) });
         return;
       }
+      // Lot 2 : une erreur PostgreSQL (elle porte `severity`) n'est jamais un
+      // message métier, même quand son texte cite « devis » ou « client »
+      // (« … violates foreign key constraint "bons_livraison_client_id_fkey" »).
       const isBusinessError =
-        msg.includes('devis') ||
-        msg.includes('Devis') ||
-        msg.includes('client') ||
-        msg.includes('Client') ||
-        msg.includes('doit') ||
-        msg.includes('Impossible');
+        typeof error?.severity !== 'string' &&
+        (msg.includes('devis') ||
+          msg.includes('Devis') ||
+          msg.includes('client') ||
+          msg.includes('Client') ||
+          msg.includes('doit') ||
+          msg.includes('Impossible'));
 
       if (!isBusinessError) {
         console.error('BonLivraisonController.create:', error);
@@ -144,13 +149,11 @@ export class BonLivraisonController {
       const result = await blService.convertToFacture(parseInt(req.params.id), req.user!.id, req);
       res.json({ success: true, data: result });
     } catch (error: any) {
-      const msg = error?.message || 'Erreur lors de la conversion en facture';
-      const status = businessStatusOf(error) ?? 400;
-      res.status(status).json({
-        success: false,
-        error: msg,
-        code: error?.code,
-      });
+      // Lot 2 : une erreur métier (4xx) garde son message, son code et ses
+      // détails ; une panne (erreur PostgreSQL, bug) est notée au journal et
+      // répond 500 « Erreur serveur » — avant, elle partait en 400 avec son
+      // texte brut (noms de tables et de contraintes compris).
+      respondWithError(res, error, 'BonLivraisonController.convertToFacture', 'Erreur serveur');
     }
   }
 
@@ -189,8 +192,8 @@ export class BonLivraisonController {
       res.setHeader('Content-Disposition', `attachment; filename="bl-${bl?.numero_bl || id}.pdf"`);
       res.send(buffer);
     } catch (error: any) {
-      console.error('BonLivraisonController:', error);
-      res.status(500).json({ success: false, error: 'Erreur serveur' });
+      // Lot 2 : bon introuvable (ou supprimé) → 404 du service PDF, pas 500.
+      respondWithError(res, error, 'BonLivraisonController.generatePDF', 'Erreur serveur');
     }
   }
 }

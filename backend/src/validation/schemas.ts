@@ -17,6 +17,16 @@ const paymentMethodEnum = z.enum(PAYMENT_METHODS);
 export const SANS_CENTIMES = 'Montant en francs entiers, sans centimes.';
 const montantFrancs = (message = 'Montant doit être positif') =>
   z.coerce.number().int(SANS_CENTIMES).positive(message);
+/**
+ * Lot 4 : clé de saisie d'un encaissement, 74 caractères au plus. Les colonnes
+ * `idempotency_key` sont en `varchar(80)` et la vente comptoir décline sa clé
+ * en `clé:N` (chaque paiement) puis `clé:N:mvt` (son mouvement de caisse),
+ * 6 caractères de plus. Au-delà de 74, PostgreSQL refusait l'écriture et la
+ * vente répondait 500 au lieu d'un refus clair.
+ */
+export const CLE_IDEMPOTENCE_MAX = 74;
+const cleIdempotence = () =>
+  z.string().max(CLE_IDEMPOTENCE_MAX, `Clé de saisie trop longue : ${CLE_IDEMPOTENCE_MAX} caractères au plus.`);
 /** Remise en % : 0 à 100, deux décimales (la précision de la colonne). */
 const remisePct = z.coerce
   .number({ error: 'Remise en pourcentage invalide.' })
@@ -369,7 +379,7 @@ export const createPaiementSchema = z.object({
   reference: z.string().max(100).optional().or(z.literal('')),
   notes: z.string().max(1000).optional().or(z.literal('')),
   session_caisse_id: z.coerce.number().int().positive().optional(),
-  idempotency_key: z.string().max(255).optional(),
+  idempotency_key: cleIdempotence().optional(),
   // D3 : un paiement enregistre exactement `montant`. Les acomptes du client ne
   // sont imputés que sur demande explicite (`appliquer_acomptes: true`) ou via
   // POST /acomptes/:id/apply. `skip_acompte_application` est conservé pour les
@@ -436,7 +446,7 @@ export const venteComptoirSchema = z.strictObject({
     .min(1, 'Choisissez un mode de paiement.')
     .max(4, 'Quatre modes de paiement au plus par vente.'),
   especes_recues: z.coerce.number().int(SANS_CENTIMES).nonnegative().max(1_000_000_000).optional(),
-  idempotency_key: z.string().min(8).max(200).optional(),
+  idempotency_key: cleIdempotence().min(8).optional(),
   notes: z.string().max(1000).optional(),
 });
 
@@ -706,7 +716,7 @@ export const updateCrmTacheStatutSchema = z.object({
 export const applyAcompteSchema = z.object({
   facture_id: z.coerce.number().int().positive('Facture ID requis'),
   montant: z.coerce.number().positive('Montant doit être positif'),
-  idempotency_key: z.string().max(255).optional(),
+  idempotency_key: cleIdempotence().optional(),
 });
 
 export const refundAcompteSchema = z.object({
@@ -714,7 +724,7 @@ export const refundAcompteSchema = z.object({
   methode_paiement: paymentMethodEnum,
   session_caisse_id: z.coerce.number().int().positive().optional(),
   notes: z.string().max(1000).optional().or(z.literal('')),
-  idempotency_key: z.string().max(255).optional(),
+  idempotency_key: cleIdempotence().optional(),
 });
 
 // Lot 03-B : côté client, en francs entiers (le fournisseur garde le centime).
@@ -832,7 +842,7 @@ export const recordAcompteSchema = z.object({
   magasin_id: z.coerce.number().int().positive().optional(),
   reference_number: z.string().max(100).optional().or(z.literal('')),
   session_caisse_id: z.coerce.number().int().positive().optional(),
-  idempotency_key: z.string().max(255).optional(),
+  idempotency_key: cleIdempotence().optional(),
 });
 // Lot 03-B : l'acompte d'un client est en francs entiers.
 export const recordAcompteClientSchema = recordAcompteSchema.extend({ montant: montantFrancs() });
@@ -857,7 +867,7 @@ export const createMouvementDiversSchema = z.object({
   montant: montantFrancs(),
   methode_paiement: paymentMethodEnum,
   libelle: z.string().trim().min(3, 'Libellé (motif) obligatoire (au moins 3 caractères)').max(500),
-  idempotency_key: z.string().max(255).optional(),
+  idempotency_key: cleIdempotence().optional(),
 });
 
 // ============================================

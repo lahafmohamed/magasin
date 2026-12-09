@@ -14,7 +14,9 @@ vi.mock('../../services/api', () => ({
   stockLocationService: { getAll: vi.fn() },
 }));
 
-const auth: { user: { id: number; role: string } } = { user: { id: 4, role: 'depot_staff' } };
+const auth: { user: { id: number; role: string; emplacement_defaut_id?: number | null } } = {
+  user: { id: 4, role: 'depot_staff' },
+};
 vi.mock('../../lib/AuthContext', () => ({
   useAuth: () => auth,
   useOptionalAuth: () => auth,
@@ -75,6 +77,7 @@ describe('Réception d’une commande fournisseur (U-20)', () => {
     vi.clearAllMocks();
     localStorage.clear();
     auth.user.role = 'depot_staff';
+    auth.user.emplacement_defaut_id = null;
     confirmMock.mockResolvedValue(true);
     vi.mocked(receptionService.getPending).mockResolvedValue([]);
     vi.mocked(receptionService.getOrderDetails).mockResolvedValue(order);
@@ -390,5 +393,35 @@ describe('Réceptions : le dépôt voit des quantités, pas des montants (E2)', 
     );
     // Refusé : la saisie reste à l'écran.
     expect(qtyInput().value).toBe('2');
+  });
+
+  // Lot 2 : l'emplacement par défaut de la fiche (`GET /auth/me`, lot 13-C).
+  const DEUX_DEPOTS = [
+    { id: 1, code: 'DEP-VRD', nom: 'Dépôt Vridi', est_principal: true, actif: true, location_type: 'depot' },
+    { id: 2, code: 'DEP-YOP', nom: 'Dépôt Yopougon', est_principal: false, actif: true, location_type: 'depot' },
+  ];
+  const valider = async () => {
+    await waitFor(() => expect(qtyInput().value).toBe('6'));
+    fireEvent.click(screen.getByRole('button', { name: 'Valider la réception' }));
+    await waitFor(() => expect(receptionService.create).toHaveBeenCalled());
+  };
+
+  it('lot 2 : propose l’emplacement par défaut de la fiche plutôt que le dépôt principal', async () => {
+    auth.user.emplacement_defaut_id = 2;
+    vi.mocked(stockLocationService.getAll).mockResolvedValue(DEUX_DEPOTS);
+    vi.mocked(receptionService.create).mockResolvedValue({ id: 99, numero_reception: 'REC-2026-00099' });
+    renderForm();
+    await valider();
+    expect(receptionService.create).toHaveBeenCalledWith(expect.objectContaining({ location_id: 2 }));
+    expect(toast.success).toHaveBeenCalledWith(expect.stringContaining('stock mis à jour à Dépôt Yopougon'));
+  });
+
+  it('lot 2 : un emplacement par défaut absent de la liste laisse le dépôt principal', async () => {
+    auth.user.emplacement_defaut_id = 99;
+    vi.mocked(stockLocationService.getAll).mockResolvedValue(DEUX_DEPOTS);
+    vi.mocked(receptionService.create).mockResolvedValue({ id: 99, numero_reception: 'REC-2026-00099' });
+    renderForm();
+    await valider();
+    expect(receptionService.create).toHaveBeenCalledWith(expect.objectContaining({ location_id: 1 }));
   });
 });

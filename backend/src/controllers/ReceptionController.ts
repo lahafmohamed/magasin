@@ -3,9 +3,13 @@ import { consoleError } from '../utils/logError';
 import { receptionService } from '../services/ReceptionService';
 import { AuthRequest } from '../middleware/auth';
 import { businessStatusOf } from '../utils/errors';
-import { PURCHASE_MONEY_KEYS, omitKeysDeep, redactForRole, seesAmounts } from '../utils/roleRedaction';
+import { PURCHASE_MONEY_KEYS, redactForRole, seesCosts } from '../utils/roleRedaction';
 
-/** E2: dépôt staff receive quantities, never the order's prices or value. */
+/**
+ * E2: dépôt staff receive quantities, never the order's prices or value.
+ * Lot 3: a reception's prices and costs are purchase costs — admin and
+ * manager only (the read routes have no role guard).
+ */
 const redact = <T>(req: Request, data: T): T =>
   redactForRole((req as AuthRequest).user?.role, data, PURCHASE_MONEY_KEYS);
 
@@ -60,9 +64,9 @@ export class ReceptionController {
       const result = await receptionService.create({
         ...req.body,
         receptionne_par: authReq.user?.id,
-        // A role that cannot see prices cannot set them: the order's unit
-        // price is the reception cost (E2).
-        trustCouts: seesAmounts(authReq.user?.role),
+        // A role that cannot see costs cannot set them: the order's unit
+        // price is the reception cost (E2, lot 3).
+        trustCouts: seesCosts(authReq.user?.role),
         req,
       });
       // Lot 17-A : un renvoi de la même saisie rend la réception déjà écrite.
@@ -130,10 +134,9 @@ export class ReceptionController {
         return;
       }
       // Lot 17-B : le coût moyen de l'emplacement ne sert qu'à l'aperçu du
-      // gérant et de l'administrateur ; les autres rôles ne le reçoivent pas.
-      const role = (req as AuthRequest).user?.role;
-      const lu = role === 'admin' || role === 'manager' ? data : omitKeysDeep(data, ['cmp_emplacement']);
-      res.json({ success: true, data: redact(req, lu) });
+      // gérant et de l'administrateur ; les autres rôles ne le reçoivent pas
+      // (`cmp_emplacement` est un coût : `redact` le retire, lot 3).
+      res.json({ success: true, data: redact(req, data) });
     } catch (error) {
       consoleError('GET /api/receptions/order/:id', error);
       res.status(500).json({ success: false, error: 'Erreur serveur' });

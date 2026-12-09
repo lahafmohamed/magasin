@@ -1047,47 +1047,74 @@ export default function Retours() {
                 )}
 
                 {detail.lignes.length > 0 ? (
-                  <Table aria-label={`Produits du retour ${detail.numero_retour}`}>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Produit</TableHead>
-                        <TableHead>Facture</TableHead>
-                        <TableHead numeric>Qté</TableHead>
-                        <TableHead numeric>Montant</TableHead>
-                        <TableHead>Motif</TableHead>
-                        {avecDefectueux && <TableHead>État</TableHead>}
-                        {lignesAilleurs && <TableHead>Rentré à</TableHead>}
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {detail.lignes.map((l) => (
-                        <TableRow key={l.id}>
-                          <TableCell>
-                            {l.produit_nom}
-                            {l.produit_reference && (
-                              <DocumentCode className="block text-xs text-muted-foreground">
-                                {l.produit_reference}
-                              </DocumentCode>
-                            )}
-                          </TableCell>
-                          <TableCell>
-                            {l.numero_facture ? <DocumentCode>{l.numero_facture}</DocumentCode> : '—'}
-                          </TableCell>
-                          <TableCell numeric>{formatNumber(l.quantite)}</TableCell>
-                          <TableCell numeric>
-                            <Money value={l.total_ligne} />
-                          </TableCell>
-                          <TableCell>{l.raison || '—'}</TableCell>
-                          {avecDefectueux && (
-                            <TableCell className="whitespace-nowrap">
-                              {l.etat === 'defectueux' ? 'Défectueux' : 'Bon état'}
-                            </TableCell>
-                          )}
-                          {lignesAilleurs && <TableCell>{l.emplacement_nom || '—'}</TableCell>}
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
+                  // Cinq à sept colonnes : sur téléphone, une carte par ligne,
+                  // avec son montant, son état et le lieu où elle est rentrée.
+                  <ResponsiveTable
+                    table={
+                      <Table aria-label={`Produits du retour ${detail.numero_retour}`}>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Produit</TableHead>
+                            <TableHead>Facture</TableHead>
+                            <TableHead numeric>Qté</TableHead>
+                            <TableHead numeric>Montant</TableHead>
+                            <TableHead>Motif</TableHead>
+                            {avecDefectueux && <TableHead>État</TableHead>}
+                            {lignesAilleurs && <TableHead>Rentré à</TableHead>}
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {detail.lignes.map((l) => (
+                            <TableRow key={l.id}>
+                              <TableCell>
+                                {l.produit_nom}
+                                {l.produit_reference && (
+                                  <DocumentCode className="block text-xs text-muted-foreground">
+                                    {l.produit_reference}
+                                  </DocumentCode>
+                                )}
+                              </TableCell>
+                              <TableCell>
+                                {l.numero_facture ? <DocumentCode>{l.numero_facture}</DocumentCode> : '—'}
+                              </TableCell>
+                              <TableCell numeric>{formatNumber(l.quantite)}</TableCell>
+                              <TableCell numeric>
+                                <Money value={l.total_ligne} />
+                              </TableCell>
+                              <TableCell>{l.raison || '—'}</TableCell>
+                              {avecDefectueux && (
+                                <TableCell className="whitespace-nowrap">
+                                  {l.etat === 'defectueux' ? 'Défectueux' : 'Bon état'}
+                                </TableCell>
+                              )}
+                              {lignesAilleurs && <TableCell>{l.emplacement_nom || '—'}</TableCell>}
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    }
+                    cards={detail.lignes.map((l) => (
+                      <DataCard key={l.id} titleAs="h3" wrapTitle title={l.produit_nom || 'Produit supprimé'}>
+                        {l.produit_reference ? (
+                          <DataCardRow label="Référence" value={<DocumentCode>{l.produit_reference}</DocumentCode>} />
+                        ) : null}
+                        <DataCardRow
+                          label="Facture"
+                          value={l.numero_facture ? <DocumentCode>{l.numero_facture}</DocumentCode> : '—'}
+                        />
+                        <DataCardRow label="Quantité" value={formatNumber(l.quantite)} numeric />
+                        <DataCardRow label="Montant" value={<Money value={l.total_ligne} />} numeric />
+                        {avecDefectueux ? (
+                          <DataCardRow label="État" value={l.etat === 'defectueux' ? 'Défectueux' : 'Bon état'} />
+                        ) : null}
+                        {lignesAilleurs ? <DataCardRow label="Rentré à" value={l.emplacement_nom || '—'} /> : null}
+                        {/* Texte libre : sous la liste, sur plusieurs lignes (une ligne de carte le tronquerait). */}
+                        {l.raison ? (
+                          <p className="mt-2 break-words text-xs text-muted-foreground">Motif : {l.raison}</p>
+                        ) : null}
+                      </DataCard>
+                    ))}
+                  />
                 ) : (
                   <p className="text-sm text-muted-foreground">Ce retour ne contient aucun produit</p>
                 )}

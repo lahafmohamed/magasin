@@ -66,6 +66,11 @@ export class AuthController {
         return;
       }
 
+      // Lot 4 : la connexion d'avant celle-ci, lue avant que `updateLastLogin`
+      // ne la remplace. La réponse ne la portait pas : juste après s'être
+      // connecté, chacun lisait « Première connexion » sur son profil.
+      const connexionPrecedente = user.dernier_login ?? null;
+
       // Update last login
       await UserModel.updateLastLogin(user.id);
 
@@ -105,6 +110,7 @@ export class AuthController {
             nom_complet: user.nom_complet,
             role: user.role,
             must_change_password: user.must_change_password ?? false,
+            dernier_login: connexionPrecedente,
           },
           token,
         },

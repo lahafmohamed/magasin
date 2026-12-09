@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 
 const settings = vi.hoisted(() => ({
   current: {
@@ -26,6 +27,8 @@ vi.mock('../../services/api', () => ({
 }));
 
 import { DocumentPrint } from './print-layout';
+import { PrintPreview } from './print-preview';
+import { companySettingsService } from '../../services/api';
 
 const NBSP = ' ';
 const lignes = [{ produit_nom: 'Logitech B100', quantite: 2, prix_unitaire: 50000 }];
@@ -156,5 +159,108 @@ describe('DocumentPrint — montants enregistrés (lot 27-A)', () => {
     expect(screen.queryByText('Reste à payer')).toBeNull();
     expect(screen.queryByText('Déjà payé')).toBeNull();
     expect(net(screen.getByText('Total').nextElementSibling?.textContent)).toBe('100 000 FCFA');
+  });
+});
+
+/** Aperçu ouvert sur une facture, comme sur la fiche. */
+function renderApercu(props: Partial<Parameters<typeof DocumentPrint>[0]> = {}, open = true) {
+  return render(
+    <PrintPreview open={open} onOpenChange={() => {}} format="A4" onFormatChange={() => {}}>
+      <DocumentPrint docType="facture" numero="FAC-2026-00022" lignes={lignes} {...props} />
+    </PrintPreview>
+  );
+}
+
+const TITRE_ERREUR = 'Impossible de charger l’en-tête du document (nom, adresse et devise de l’entreprise)';
+
+describe('Impression — rien ne s’imprime sans les paramètres de l’entreprise (lot 4)', () => {
+  const initiaux = { ...settings.current };
+  afterEach(() => {
+    settings.current = { ...initiaux };
+  });
+
+  it('pendant le chargement : « Imprimer » grisé, ni en-tête vide ni « FCFA » par défaut', async () => {
+    vi.mocked(companySettingsService.get).mockImplementationOnce(() => new Promise(() => {}));
+    renderApercu();
+    expect(await screen.findByRole('status')).toHaveTextContent('Chargement des paramètres de l’entreprise…');
+    expect(screen.getByRole('button', { name: 'Imprimer' })).toBeDisabled();
+    expect(screen.queryByRole('region', { name: 'Document à imprimer' })).toBeNull();
+    expect(screen.queryByText(/FCFA/)).toBeNull();
+  });
+
+  it('en échec : la raison et « Réessayer », « Imprimer » grisé ; le réessai charge le document', async () => {
+    const user = userEvent.setup();
+    const print = vi.spyOn(window, 'print').mockImplementation(() => {});
+    vi.mocked(companySettingsService.get).mockRejectedValueOnce({
+      isAxiosError: true,
+      code: 'ERR_NETWORK',
+      message: 'Network Error',
+    });
+    renderApercu();
+
+    expect(await screen.findByText(TITRE_ERREUR)).toBeInTheDocument();
+    const imprimer = screen.getByRole('button', { name: 'Imprimer' });
+    expect(imprimer).toBeDisabled();
+    expect(screen.queryByRole('region', { name: 'Document à imprimer' })).toBeNull();
+    expect(screen.queryByText(/FCFA/)).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Réessayer' }));
+    const feuille = await screen.findByRole('region', { name: 'Document à imprimer' });
+    expect(within(feuille).getByText('Boutique Plateau')).toBeInTheDocument();
+    expect(imprimer).toBeEnabled();
+    await user.click(imprimer);
+    expect(print).toHaveBeenCalledTimes(1);
+    print.mockRestore();
+  });
+
+  it('une réponse vide est un échec, pas un en-tête vide', async () => {
+    vi.mocked(companySettingsService.get).mockResolvedValueOnce(undefined as never);
+    renderApercu();
+    expect(await screen.findByText(TITRE_ERREUR)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Imprimer' })).toBeDisabled();
+  });
+
+  it('fermé, l’aperçu ne charge rien (les fiches le gardent monté)', () => {
+    vi.mocked(companySettingsService.get).mockClear();
+    renderApercu({}, false);
+    expect(companySettingsService.get).not.toHaveBeenCalled();
+  });
+
+  it('les montants portent la devise des paramètres, plus « FCFA » d’office', async () => {
+    settings.current = { ...settings.current, devise: 'F CFA' };
+    renderApercu({ total: 100000 });
+    const feuille = await screen.findByRole('region', { name: 'Document à imprimer' });
+    expect(net(within(feuille).getByText('Total à payer').nextElementSibling?.textContent)).toBe('100 000 F CFA');
+    expect(net(feuille.textContent)).not.toContain('FCFA');
+  });
+
+  it('document seul (sans aperçu) : en échec, la raison et « Réessayer » à la place d’un en-tête vide', async () => {
+    const user = userEvent.setup();
+    vi.mocked(companySettingsService.get).mockRejectedValueOnce(new Error('boom'));
+    render(<DocumentPrint docType="devis" numero="DEV-2026-00007" lignes={lignes} />);
+    expect(await screen.findByText(TITRE_ERREUR)).toBeInTheDocument();
+    expect(screen.queryByText(/FCFA/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Réessayer' }));
+    expect(await screen.findByText('Boutique Plateau')).toBeInTheDocument();
+  });
+
+  it('imprime le vendeur tel que la pièce le donne : plus de filtre sur « Administrator »', async () => {
+    const { unmount } = renderApercu({ vendeur: 'Administrator' });
+    const feuille = await screen.findByRole('region', { name: 'Document à imprimer' });
+    expect(within(feuille).getByText('Vendeur').nextElementSibling).toHaveTextContent('Administrator');
+    unmount();
+
+    renderApercu({ vendeur: '  ' });
+    await screen.findByRole('region', { name: 'Document à imprimer' });
+    expect(screen.queryByText('Vendeur')).toBeNull();
+  });
+
+  it('« Fermer » : cible de 44 px sur téléphone, 36 px au-delà, sans déborder sur « Imprimer »', async () => {
+    renderApercu();
+    const fermer = await screen.findByRole('button', { name: 'Fermer' });
+    expect(fermer).toHaveClass('h-11', 'w-11', 'right-1', 'top-1', 'sm:h-9', 'sm:w-9', 'sm:right-3', 'sm:top-3');
+    const classes = fermer.className.split(/\s+/);
+    expect(classes).not.toContain('h-9');
+    expect(classes).not.toContain('w-9');
   });
 });

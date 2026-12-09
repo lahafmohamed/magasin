@@ -864,34 +864,73 @@ export default function Employes() {
                           facture émise par cet employé, si son taux est supérieur à 0.
                         </p>
                       ) : (
-                        <Table aria-label="Commissions de l’année" containerClassName="max-h-64 rounded-md border">
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead>Date</TableHead>
-                              <TableHead>Facture</TableHead>
-                              <TableHead numeric>Vente</TableHead>
-                              <TableHead numeric>Taux</TableHead>
-                              <TableHead numeric>Commission</TableHead>
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {commissionLignes.map((c) => (
-                              <TableRow key={c.id}>
-                                <TableCell className="whitespace-nowrap">{formatDate(c.date_vente)}</TableCell>
-                                <TableCell>
-                                  {c.numero_facture ? <DocumentCode>{c.numero_facture}</DocumentCode> : '—'}
-                                </TableCell>
-                                <TableCell numeric>
-                                  <Money value={c.montant_vente} />
-                                </TableCell>
-                                <TableCell numeric>{tauxText(c.taux_commission)}</TableCell>
-                                <TableCell numeric>
-                                  <Money value={c.montant_commission} />
-                                </TableCell>
-                              </TableRow>
-                            ))}
-                          </TableBody>
-                        </Table>
+                        // Cinq colonnes : sur téléphone, une carte par vente
+                        // (montants et taux lisibles sans défilement horizontal).
+                        <ResponsiveTable
+                          table={
+                            <Table aria-label="Commissions de l’année" containerClassName="max-h-64 rounded-md border">
+                              <TableHeader>
+                                <TableRow>
+                                  <TableHead>Date</TableHead>
+                                  <TableHead>Facture</TableHead>
+                                  <TableHead numeric>Vente</TableHead>
+                                  <TableHead numeric>Taux</TableHead>
+                                  <TableHead numeric>Commission</TableHead>
+                                </TableRow>
+                              </TableHeader>
+                              <TableBody>
+                                {commissionLignes.map((c) => (
+                                  <TableRow key={c.id}>
+                                    <TableCell className="whitespace-nowrap">{formatDate(c.date_vente)}</TableCell>
+                                    <TableCell>
+                                      {c.numero_facture ? <DocumentCode>{c.numero_facture}</DocumentCode> : '—'}
+                                    </TableCell>
+                                    <TableCell numeric>
+                                      <Money value={c.montant_vente} />
+                                    </TableCell>
+                                    <TableCell numeric>{tauxText(c.taux_commission)}</TableCell>
+                                    <TableCell numeric>
+                                      <Money value={c.montant_commission} />
+                                    </TableCell>
+                                  </TableRow>
+                                ))}
+                              </TableBody>
+                            </Table>
+                          }
+                          cards={
+                            // Hauteur bornée comme le tableau : une année chargée ne
+                            // repousse pas « Modifier l’employé » au bout de la fiche.
+                            <div
+                              role="region"
+                              aria-label="Commissions de l’année"
+                              tabIndex={0}
+                              className="max-h-96 space-y-2 overflow-y-auto rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            >
+                              {commissionLignes.map((c) => (
+                                <DataCard
+                                  key={c.id}
+                                  titleAs="h3"
+                                  title={
+                                    c.numero_facture ? (
+                                      <DocumentCode>{c.numero_facture}</DocumentCode>
+                                    ) : (
+                                      'Facture sans numéro'
+                                    )
+                                  }
+                                >
+                                  <DataCardRow label="Date" value={formatDate(c.date_vente)} />
+                                  <DataCardRow label="Vente" value={<Money value={c.montant_vente} />} numeric />
+                                  <DataCardRow label="Taux" value={tauxText(c.taux_commission)} numeric />
+                                  <DataCardRow
+                                    label="Commission"
+                                    value={<Money value={c.montant_commission} />}
+                                    numeric
+                                  />
+                                </DataCard>
+                              ))}
+                            </div>
+                          }
+                        />
                       )}
                     </div>
                   )}

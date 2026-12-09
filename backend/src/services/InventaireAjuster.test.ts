@@ -142,8 +142,10 @@ describe('Pas de double correction pendant un inventaire (lot 12-A)', () => {
     const cat = `Huiles ${suffix}`;
     const dansCat = await produit(loc, 20, cat);
     const horsCat = await produit(loc, 20, `Savons ${suffix}`);
-    const ajouteALaFeuille = await produit(loc, 0, `Savons ${suffix}`);
+    // De la catégorie, sans stock ici : absent de la feuille à l'ouverture.
+    const ajouteALaFeuille = await produit(loc, 0, cat);
     await pool.query('UPDATE produits SET code_barre = $1 WHERE id = $2', [`AJ-${suffix}`, ajouteALaFeuille]);
+    await pool.query('UPDATE produits SET code_barre = $1 WHERE id = $2', [`AJH-${suffix}`, horsCat]);
     const inv = await ouvrir(loc, cat);
 
     expect((await ajuster(dansCat, { type_mouvement: 'ajustement', quantite: -1, location_id: loc })).status).toBe(409);
@@ -156,6 +158,15 @@ describe('Pas de double correction pendant un inventaire (lot 12-A)', () => {
       .send({ code: `AJ-${suffix}`, quantite: 1, mode: 'ajouter' });
     expect(scan.status, JSON.stringify(scan.body)).toBe(200);
     expect((await ajuster(ajouteALaFeuille, { type_mouvement: 'ajustement', quantite: 2, location_id: loc })).status).toBe(409);
+
+    // Lot 2 : d'une autre catégorie, il n'entre pas dans la feuille (422) et reste ajustable.
+    const horsScan = await request(app)
+      .post(`/api/inventaires/${inv.id}/comptages`)
+      .set(auth())
+      .send({ code: `AJH-${suffix}`, quantite: 1, mode: 'ajouter' });
+    expect(horsScan.status, JSON.stringify(horsScan.body)).toBe(422);
+    expect(horsScan.body.code).toBe('PRODUIT_HORS_CATEGORIE');
+    expect((await ajuster(horsCat, { type_mouvement: 'ajustement', quantite: -1, location_id: loc })).status).toBe(201);
 
     // Un autre emplacement n'est pas concerné par l'inventaire de celui-ci.
     const ailleurs = await emplacement();

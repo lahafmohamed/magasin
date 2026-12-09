@@ -1,6 +1,7 @@
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { ClipboardList, Plus } from 'lucide-react';
-import { demandeService, type Page } from '@/services/api';
+import { toast } from 'sonner';
+import { api, demandeService, type Page } from '@/services/api';
 import { usePermission, Permissions } from '@/hooks/usePermission';
 import { buttonVariants } from '@/components/ui/button';
 import { DocumentCode } from '@/components/ui/document-code';
@@ -8,7 +9,7 @@ import { DataCard, DataCardRow } from '@/components/ui/responsive-table';
 import StatusBadge, { getStatusLabel, getStatusOptions } from '@/components/StatusBadge';
 import { DocumentListPage, useDocumentList, type DocumentColumn } from '@/components/DocumentListPage';
 import { cn } from '@/lib/utils';
-import { formatDate, formatDateNumeric, normalizeSearch } from '@/utils/format';
+import { formatDate, formatDateNumeric, formatNumber } from '@/utils/format';
 
 interface Demande {
   id: number;
@@ -58,31 +59,25 @@ const ROLE_COPY: Record<RoleGroup, { subtitle: string; emptyTitle: string; empty
   },
 };
 
+/** Plafond de l'export CSV : au-delà, le fichier s'arrête et l'écran le dit. */
+const EXPORT_MAX = 1000;
+
 /**
- * Le serveur n'accepte pas encore de paramètre `search` sur `/demandes`
- * (« Needs from BE ») : en recherche, on lit la fenêtre des demandes les plus
- * récentes et on filtre ici, puis on pagine. À retirer dès que l'API filtre.
+ * Lot 4 : la recherche part au serveur (`GET /demandes?search=` : numéro,
+ * magasin et dépôt — nom ou code —, auteur), sur toutes les demandes que le
+ * rôle voit. Elle filtrait ici les 500 plus récentes : une demande plus
+ * ancienne restait introuvable, sans rien dire. `demandeService.getAll` ne
+ * transmet pas encore `search` : la recherche passe par le même point d'API,
+ * avec les mêmes paramètres.
  */
-const SEARCH_WINDOW = 500;
-
-function matchesSearch(d: Demande, search: string): boolean {
-  const q = normalizeSearch(search);
-  if (!q) return true;
-  return [d.numero, d.magasin_nom, d.depot_nom, d.created_by_nom ?? '', d.numero_transfer ?? ''].some((v) =>
-    normalizeSearch(v).includes(q)
-  );
-}
-
 async function fetchDemandes(search: string, statut: string | undefined, page: number, limit: number) {
   if (!search) {
     return (await demandeService.getAll({ statut, page, limit })) as Page<Demande>;
   }
-  const window = (await demandeService.getAll({ statut, page: 1, limit: SEARCH_WINDOW })) as Page<Demande>;
-  const rows = (window?.data ?? []).filter((d) => matchesSearch(d, search));
-  return {
-    data: rows.slice((page - 1) * limit, page * limit),
-    pagination: { page, limit, total: rows.length, totalPages: Math.ceil(rows.length / limit) },
-  } satisfies Page<Demande>;
+  const { data } = await api.get('/demandes', {
+    params: { ...(statut ? { statut } : {}), search, page, limit },
+  });
+  return data as Page<Demande>;
 }
 
 /** Nombre de demandes d'un statut (toutes sans statut), lu dans la pagination du serveur. */
@@ -126,9 +121,15 @@ export default function DemandesList() {
     }),
   ];
 
+  // La liste reçoit la recherche sans accents ni majuscules (filtre local
+  // d'autrefois) ; le serveur compare au texte tel que saisi (« Dépôt ») :
+  // il reçoit le `q` brut de l'adresse.
+  const [params] = useSearchParams();
+  const recherche = (params.get('q') ?? '').trim();
+
   const list = useDocumentList<Demande, Record<string, number>>({
     defaultSortKey: 'date',
-    fetchList: (search, statut, page, limit) => fetchDemandes(search, statut, page, limit),
+    fetchList: (_search, statut, page, limit) => fetchDemandes(recherche, statut, page, limit),
     // Un décompte serveur par puce (jamais un comptage de la page affichée) :
     // « Envoyée 2 », « Livrée 1 »… La rangée de tuiles « À décider »,
     // « À exécuter » ne faisait que répéter ces puces.
@@ -256,9 +257,18 @@ export default function DemandesList() {
         filenamePrefix: 'demandes',
         headers: CSV_HEADERS,
         row: csvRow,
-        fetchAll: async (search, statut) => {
-          const res = (await demandeService.getAll({ statut, page: 1, limit: 1000 })) as Page<Demande>;
-          return (res?.data ?? []).filter((d) => matchesSearch(d, search));
+        fetchAll: async (_search, statut) => {
+          const res = await fetchDemandes(recherche, statut, 1, EXPORT_MAX);
+          const rows = res?.data ?? [];
+          const total = Math.max(res?.pagination?.total ?? rows.length, rows.length);
+          // Lot 4 : un export plafonné le dit, au lieu de s'arrêter en silence.
+          if (rows.length > 0 && rows.length < total) {
+            toast.warning(
+              `Export limité à ${formatNumber(rows.length)} demandes sur ${formatNumber(total)} : ` +
+                'filtrez par statut ou affinez la recherche pour exporter le reste.'
+            );
+          }
+          return rows;
         },
       }}
       columns={columns}

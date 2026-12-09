@@ -181,3 +181,34 @@ describe('ticket — le papier dit le bon montant (lot 27-A)', () => {
     expect((await loadTicketData(3)).annulee).toBe(true);
   });
 });
+
+describe('ticket — la devise des paramètres (lot 4)', () => {
+  it('chaque montant porte la devise des paramètres, plus « FCFA » d’office', () => {
+    const html = plain(buildTicketHtml({ ...base, devise: 'F CFA' }));
+    expect(html).toContain('<span>2 × 2 500 F CFA</span><span class="num">5 000 F CFA</span>');
+    expect(html).toContain('<strong>Total</strong><strong class="num">5 000 F CFA</strong>');
+    expect(html).toContain('<span>Espèces reçues</span><span class="num">10 000 F CFA</span>');
+    expect(html).toContain('<strong>Monnaie rendue</strong><strong class="num">5 000 F CFA</strong>');
+    expect(html).not.toContain('FCFA');
+  });
+
+  it('sans devise, ou « XOF », le ticket écrit « FCFA » (brief §4)', () => {
+    expect(plain(buildTicketHtml(base))).toContain('<strong>Total</strong><strong class="num">5 000 FCFA</strong>');
+    expect(plain(buildTicketHtml({ ...base, devise: 'XOF' }))).not.toContain('XOF');
+  });
+
+  it('loadTicketData reprend la devise des paramètres de l’entreprise', async () => {
+    mocked(companySettingsService.get).mockResolvedValue({ nom: 'Boutique Awa', devise: 'F CFA' });
+    mocked(factureService.getById).mockResolvedValue({
+      numero_facture: 'FAC-4',
+      date_facture: '2026-11-09T10:30:00',
+      total: '2500.00',
+      sous_total: '2500.00',
+      lignes: [{ produit_nom: 'Câble', quantite: '1', prix_unitaire: '2500.00', total_ligne: '2500.00' }],
+      paiements: [{ methode_paiement: 'espece', montant: '2500.00' }],
+    });
+    const data = await loadTicketData(4);
+    expect(data.devise).toBe('F CFA');
+    expect(plain(buildTicketHtml(data))).toContain('<strong>Total</strong><strong class="num">2 500 F CFA</strong>');
+  });
+});

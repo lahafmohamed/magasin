@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { Minus, PackageCheck, Plus, Search } from 'lucide-react';
 import { receptionService, stockLocationService, type ReceptionOrderLine } from '@/services/api';
 import { usePermission } from '@/hooks/usePermission';
+import { useAuth } from '@/lib/AuthContext';
 import { useDraft } from '@/hooks/useDraft';
 import { PageShell } from '@/components/ui/page-shell';
 import { Button } from '@/components/ui/button';
@@ -128,6 +129,11 @@ interface ReceptionFormProps {
   locations: StockLocation[];
   locationsError: unknown;
   onRetryLocations: () => void;
+  /**
+   * Lot 2 : l'emplacement par défaut de la fiche utilisateur (`GET /auth/me`,
+   * lot 13-C) — proposé d'abord s'il est dans la liste ; `null` sinon.
+   */
+  emplacementDefautId: number | null;
   onDone: () => void;
   onBack: () => void;
 }
@@ -193,6 +199,7 @@ function ReceptionForm({
   locations,
   locationsError,
   onRetryLocations,
+  emplacementDefautId,
   onDone,
   onBack,
 }: ReceptionFormProps) {
@@ -271,15 +278,24 @@ function ReceptionForm({
     void loadOrder();
   }, [loadOrder]);
 
-  // Emplacement par défaut : la marchandise fournisseur arrive au dépôt (le
+  // Emplacement par défaut : celui de la fiche de l'utilisateur (lot 2, s'il
+  // est dans la liste) ; sinon la marchandise fournisseur arrive au dépôt (le
   // principal s'il en est un), sinon l'emplacement principal, sinon le premier.
   useEffect(() => {
     if (locationId || locations.length === 0) return;
+    const fiche =
+      emplacementDefautId !== null
+        ? locations.find((l) => Number(l.id) === Number(emplacementDefautId))
+        : undefined;
     const depots = locations.filter((l) => l.location_type === 'depot');
     const target =
-      depots.find((l) => l.est_principal) ?? depots[0] ?? locations.find((l) => l.est_principal) ?? locations[0];
+      fiche ??
+      depots.find((l) => l.est_principal) ??
+      depots[0] ??
+      locations.find((l) => l.est_principal) ??
+      locations[0];
     if (target) setLocationId(String(target.id));
-  }, [locations, locationId]);
+  }, [locations, locationId, emplacementDefautId]);
 
   // Lot 17-B : le coût moyen de l'emplacement choisi sert à l'aperçu (gérant, admin).
   useEffect(() => {
@@ -840,6 +856,9 @@ function ReceptionForm({
 
 export default function Receptions() {
   const { userRole } = usePermission();
+  const { user } = useAuth();
+  /** Lot 2 : l'emplacement par défaut de la fiche (`GET /auth/me`), absent juste après la connexion. */
+  const emplacementDefautId = user?.emplacement_defaut_id ?? null;
   const canReceive = CAN_RECEIVE.has(userRole);
   /** Montant des commandes : gérant et administrateur ; le dépôt voit des quantités (E2). */
   const showValues = canSeePrices(userRole);
@@ -916,6 +935,7 @@ export default function Receptions() {
         locations={locations}
         locationsError={locationsError}
         onRetryLocations={() => void fetchLocations()}
+        emplacementDefautId={emplacementDefautId}
         onBack={closeOrder}
         onDone={() => {
           closeOrder();

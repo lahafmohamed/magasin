@@ -20,6 +20,8 @@ vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }));
 
+vi.mock('../../utils/ticket', () => ({ printTicket: vi.fn() }));
+
 vi.mock('../../services/api', () => ({
   factureService: { getById: vi.fn(), updateStatut: vi.fn(), downloadPdf: vi.fn().mockResolvedValue(undefined) },
   paiementService: { create: vi.fn(), delete: vi.fn(), downloadRecu: vi.fn() },
@@ -39,6 +41,7 @@ import {
   paiementService,
   tiersService,
 } from '../../services/api';
+import { printTicket } from '../../utils/ticket';
 
 const facture = (overrides: Record<string, unknown> = {}) => ({
   id: 110,
@@ -146,7 +149,12 @@ describe('FactureDetail', () => {
 
     await screen.findByRole('heading', { level: 1 });
     await user.click(screen.getByRole('button', { name: 'Plus d’actions' }));
-    expect(screen.queryByRole('menuitem', { name: 'Créer un avoir' })).not.toBeInTheDocument();
+    // Lot 05-B : un avoir sur une facture impayée se déduit de ce qu'elle doit,
+    // il se propose à côté de l'annulation.
+    expect(await screen.findByRole('menuitem', { name: 'Créer un avoir' })).toHaveAttribute(
+      'href',
+      '/avoirs/nouveau?facture_id=110'
+    );
     await user.click(await screen.findByRole('menuitem', { name: 'Annuler la facture' }));
 
     await waitFor(() => expect(confirmMock).toHaveBeenCalled());
@@ -364,5 +372,50 @@ describe('FactureDetail', () => {
     renderAt();
     expect(await screen.findByText('Impossible de charger la facture')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Réessayer' })).toBeInTheDocument();
+  });
+  it('lot 4 : réimprime le ticket avec les espèces reçues et la monnaie rendue enregistrées à la vente', async () => {
+    const user = userEvent.setup();
+    (factureService.getById as ReturnType<typeof vi.fn>).mockResolvedValue(
+      facture({
+        statut: 'payee',
+        montant_paye: '178000',
+        remaining_due: '0',
+        paiements: [{ ...paiement, montant: '178000' }],
+        especes_recues: '200000.00',
+        monnaie_rendue: '22000.00',
+      })
+    );
+    renderAt();
+
+    await screen.findByRole('heading', { level: 1 });
+    await user.click(screen.getByRole('button', { name: 'Plus d’actions' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Imprimer le ticket de caisse' }));
+    await waitFor(() =>
+      expect(printTicket).toHaveBeenCalledWith(110, { especesRecues: 200000, monnaieRendue: 22000 })
+    );
+  });
+
+  it('lot 4 : une facture sans espèces enregistrées se réimprime sans monnaie', async () => {
+    const user = userEvent.setup();
+    (factureService.getById as ReturnType<typeof vi.fn>).mockResolvedValue(
+      facture({ especes_recues: null, monnaie_rendue: '0.00' })
+    );
+    renderAt();
+
+    await screen.findByRole('heading', { level: 1 });
+    await user.click(screen.getByRole('button', { name: 'Plus d’actions' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Imprimer le ticket de caisse' }));
+    await waitFor(() => expect(printTicket).toHaveBeenCalledWith(110, { especesRecues: null, monnaieRendue: null }));
+  });
+
+  it('lot 4 : pas d’avoir sur une facture annulée, même impayée', async () => {
+    const user = userEvent.setup();
+    (factureService.getById as ReturnType<typeof vi.fn>).mockResolvedValue(facture({ statut: 'annulee' }));
+    renderAt();
+
+    await screen.findByRole('heading', { level: 1 });
+    await user.click(screen.getByRole('button', { name: 'Plus d’actions' }));
+    await screen.findByRole('menuitem', { name: 'Télécharger le PDF' });
+    expect(screen.queryByRole('menuitem', { name: 'Créer un avoir' })).not.toBeInTheDocument();
   });
 });

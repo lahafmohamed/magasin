@@ -320,7 +320,7 @@ export default function TiersDetail() {
   const [compForm, setCompForm] = useState({ date: today(), montant: '', notes: '' });
   const [compError, setCompError] = useState<string | undefined>();
   const [refundTarget, setRefundTarget] = useState<{ kind: AcompteKind; acompte: Acompte } | null>(null);
-  const [refundForm, setRefundForm] = useState({ montant: '', methode: 'espece', session_caisse_id: '', notes: '' });
+  const [refundForm, setRefundForm] = useState({ montant: '', methode: 'espece', notes: '' });
   const [refundError, setRefundError] = useState<string | undefined>();
   const [submitting, setSubmitting] = useState(false);
   const [showBlocage, setShowBlocage] = useState(false);
@@ -705,7 +705,6 @@ export default function TiersDetail() {
     setRefundForm({
       montant: String(Math.round(toNumber(acompte.montant_restant) ?? 0)),
       methode: acompte.methode_paiement || 'espece',
-      session_caisse_id: '',
       notes: '',
     });
   };
@@ -723,10 +722,11 @@ export default function TiersDetail() {
     setRefundError(undefined);
     setSubmitting(true);
     try {
+      // Pas de session de caisse à saisir : en espèces, le serveur prend la
+      // caisse ouverte du magasin de l'acompte ; sinon, aucune caisse.
       const payload = {
         montant,
         methode_paiement: refundForm.methode,
-        session_caisse_id: refundForm.session_caisse_id ? Number.parseInt(refundForm.session_caisse_id, 10) : undefined,
         notes: refundForm.notes || undefined,
       };
       if (refundTarget.kind === 'client') await acompteService.refund(refundTarget.acompte.id, payload);
@@ -1953,11 +1953,11 @@ export default function TiersDetail() {
             <DialogDescription>
               {refundForm.methode === 'espece'
                 ? refundTarget?.kind === 'fournisseur'
-                  ? 'Le fournisseur vous rend l’argent : le montant entre dans la caisse'
-                  : 'L’argent sort de la caisse et est rendu au client'
+                  ? 'Le fournisseur vous rend l’argent : il entre dans la caisse ouverte du magasin de l’acompte'
+                  : 'L’argent sort de la caisse ouverte du magasin de l’acompte et est rendu au client'
                 : refundTarget?.kind === 'fournisseur'
-                  ? 'Le fournisseur vous rend l’argent par le mode de paiement choisi'
-                  : 'L’argent est rendu au client par le mode de paiement choisi'}
+                  ? 'Le fournisseur vous rend l’argent par le mode choisi, sans passer par la caisse'
+                  : 'L’argent est rendu au client par le mode choisi, sans passer par la caisse'}
             </DialogDescription>
           </DialogHeader>
           {refundTarget && (
@@ -1997,21 +1997,6 @@ export default function TiersDetail() {
                     ))}
                   </SelectContent>
                 </Select>
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="refund-session">Session de caisse (facultatif)</Label>
-                <Input
-                  id="refund-session"
-                  type="number"
-                  inputMode="numeric"
-                  value={refundForm.session_caisse_id}
-                  onChange={(e) => setRefundForm((p) => ({ ...p, session_caisse_id: e.target.value }))}
-                  placeholder="Automatique"
-                  aria-describedby="refund-session-help"
-                />
-                <p id="refund-session-help" className="text-xs text-muted-foreground">
-                  Laissez vide pour utiliser la session ouverte du magasin de l’acompte
-                </p>
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="refund-notes">Notes</Label>

@@ -93,8 +93,10 @@ export class StockTransferService extends BaseService<TransferRecord> {
     options?: { search?: string; statut?: string; page?: number; limit?: number },
     lecteur?: LecteurTransfert | null
   ): Promise<{ data: any[]; total: number }> {
-    const page = options?.page || 1;
-    const limit = options?.limit || 20;
+    // Lot 2 : bornes de sûreté (le contrôleur borne déjà) — un LIMIT ou un
+    // OFFSET négatif finissait en 500.
+    const page = Math.max(1, Math.trunc(Number(options?.page) || 1));
+    const limit = Math.min(200, Math.max(1, Math.trunc(Number(options?.limit) || 20)));
     const offset = (page - 1) * limit;
 
     let where = ' WHERE 1=1';
@@ -254,15 +256,37 @@ export class StockTransferService extends BaseService<TransferRecord> {
 
       // Lot 13-A : sites existants et actifs (un site inconnu finissait en 500).
       const { rows: sites } = await client.query(
-        'SELECT id FROM stock_locations WHERE id = ANY($1::int[]) AND actif = true',
+        'SELECT id, nom, location_type FROM stock_locations WHERE id = ANY($1::int[]) AND actif = true',
         [[location_source_id, location_destination_id]]
       );
-      const actifs = new Set(sites.map((r: { id: number }) => Number(r.id)));
-      if (!actifs.has(Number(location_source_id))) {
+      const actifs = new Map<number, { nom: string; location_type: string | null }>(
+        sites.map((r: { id: number; nom: string; location_type: string | null }) => [Number(r.id), r])
+      );
+      const depart = actifs.get(Number(location_source_id));
+      const arrivee = actifs.get(Number(location_destination_id));
+      if (!depart) {
         throw businessError(422, 'L’emplacement de départ n’existe pas ou n’est plus actif.');
       }
-      if (!actifs.has(Number(location_destination_id))) {
+      if (!arrivee) {
         throw businessError(422, 'L’emplacement d’arrivée n’existe pas ou n’est plus actif.');
+      }
+      // Lot 2 : un « Défectueux » (lot 05-C/2) n'envoie ni ne reçoit de
+      // transfert — l'API l'acceptait alors que l'écran ne le propose pas :
+      // l'article rendu défectueux repartait en rayon, ou un bon article
+      // sortait du stock vendable.
+      if (depart.location_type === 'defectueux') {
+        throw businessError(
+          422,
+          `« ${depart.nom} » ne part pas en transfert : un article défectueux en sort par une perte (casse, don…).`,
+          'EMPLACEMENT_DEFECTUEUX'
+        );
+      }
+      if (arrivee.location_type === 'defectueux') {
+        throw businessError(
+          422,
+          `« ${arrivee.nom} » ne reçoit que les articles rendus défectueux par un retour : choisissez une boutique ou un dépôt d’arrivée.`,
+          'EMPLACEMENT_DEFECTUEUX'
+        );
       }
 
       // Stock disponible au départ, lignes verrouillées contre une sortie concurrente.

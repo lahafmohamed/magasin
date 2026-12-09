@@ -13,13 +13,19 @@ const router = Router();
 // All routes require authentication
 router.use(authenticate);
 
-router.get('/', FactureFournisseurController.getAll);
-router.get('/payable', FactureFournisseurController.getPayableInvoices);
-router.get('/stats', FactureFournisseurController.getStats);
-router.get('/match-config', FactureFournisseurController.getMatchConfig);
+// Lot 24-A1 : les achats sont l'écran du gérant et de l'administrateur
+// (`purchasing` de `frontend/src/config/routeAccess.ts`). Décision E2 : le
+// dépôt ne voit que des quantités ; ni le vendeur, ni le caissier, ni le
+// lecteur ne lisent une facture fournisseur.
+const PURCHASING = ['admin', 'manager'];
+
+router.get('/', authorize(PURCHASING), FactureFournisseurController.getAll);
+router.get('/payable', authorize(PURCHASING), FactureFournisseurController.getPayableInvoices);
+router.get('/stats', authorize(PURCHASING), FactureFournisseurController.getStats);
+router.get('/match-config', authorize(PURCHASING), FactureFournisseurController.getMatchConfig);
 router.put('/match-config', authorize(['admin']), validateBody(updateMatchConfigSchema), FactureFournisseurController.updateMatchConfig);
-router.get('/:id', FactureFournisseurController.getById);
-router.post('/', authorize(['admin', 'manager']), validateBody(createFactureFournisseurSchema), FactureFournisseurController.create);
-router.post('/:id/paiement', authorize(['admin', 'manager']), validateBody(recordFactureFournisseurPaiementSchema), FactureFournisseurController.recordPayment);
+router.get('/:id', authorize(PURCHASING), FactureFournisseurController.getById);
+router.post('/', authorize(PURCHASING), validateBody(createFactureFournisseurSchema), FactureFournisseurController.create);
+router.post('/:id/paiement', authorize(PURCHASING), validateBody(recordFactureFournisseurPaiementSchema), FactureFournisseurController.recordPayment);
 
 export default router;

@@ -67,6 +67,11 @@ export interface TicketData {
   especesRecues?: number | null;
   monnaieRendue?: number | null;
   message?: string | null;
+  /**
+   * Libellé de devise des paramètres de l'entreprise, imprimé après chaque
+   * montant ; absent → « FCFA » (« XOF » s'écrit aussi « FCFA », brief §4).
+   */
+  devise?: string | null;
 }
 
 /** Code du client de passage : le ticket ne l'imprime pas. */
@@ -82,8 +87,8 @@ function escapeHtml(value: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
-function money(value: number): string {
-  return escapeHtml(formatCurrency(value));
+function money(value: number, devise?: string | null): string {
+  return escapeHtml(formatCurrency(value, devise));
 }
 
 function row(label: string, value: string, strong = false): string {
@@ -94,6 +99,8 @@ function row(label: string, value: string, strong = false): string {
 /** Document HTML complet du ticket, prêt à imprimer. */
 export function buildTicketHtml(data: TicketData): string {
   const e = data.entreprise;
+  // Chaque montant porte la devise des paramètres, pas un « FCFA » figé.
+  const montant = (value: number) => money(value, data.devise);
   const entete = [
     e.logoUrl ? `<img class="logo" src="${escapeHtml(e.logoUrl)}" alt="" />` : '',
     `<p class="nom">${escapeHtml(e.nom)}</p>`,
@@ -119,8 +126,8 @@ export function buildTicketHtml(data: TicketData): string {
       const libelleRemise = l.remisePct && l.remisePct > 0 ? `Remise ${escapeHtml(formatPercent(l.remisePct, 2))}` : 'Remise';
       return (
         `<div class="ligne"><p>${escapeHtml(l.nom)}</p>` +
-        row(`${escapeHtml(formatNumber(l.quantite))} × ${money(l.prixUnitaire)}`, money(remise > 0 ? l.total + remise : l.total)) +
-        (remise > 0 ? row(libelleRemise, `−${money(remise)}`) : '') +
+        row(`${escapeHtml(formatNumber(l.quantite))} × ${montant(l.prixUnitaire)}`, montant(remise > 0 ? l.total + remise : l.total)) +
+        (remise > 0 ? row(libelleRemise, `−${montant(remise)}`) : '') +
         `</div>`
       );
     })
@@ -131,11 +138,11 @@ export function buildTicketHtml(data: TicketData): string {
   const remisesLignes = data.remisesLignes ?? 0;
   const remiseGlobale = data.remiseGlobale ?? 0;
   const totaux = [
-    data.remise > 0.005 ? row('Sous-total', money(data.sousTotal)) : '',
-    data.remise > 0.005 && !detailConnu ? row('Remise', `−${money(data.remise)}`) : '',
-    detailConnu && remisesLignes > 0.005 ? row('Remises', `−${money(remisesLignes)}`) : '',
-    detailConnu && remiseGlobale > 0.005 ? row('Remise sur le total', `−${money(remiseGlobale)}`) : '',
-    row('Total', money(data.total), true),
+    data.remise > 0.005 ? row('Sous-total', montant(data.sousTotal)) : '',
+    data.remise > 0.005 && !detailConnu ? row('Remise', `−${montant(data.remise)}`) : '',
+    detailConnu && remisesLignes > 0.005 ? row('Remises', `−${montant(remisesLignes)}`) : '',
+    detailConnu && remiseGlobale > 0.005 ? row('Remise sur le total', `−${montant(remiseGlobale)}`) : '',
+    row('Total', montant(data.total), true),
     row('Articles', escapeHtml(formatNumber(articles))),
   ].join('');
 
@@ -144,14 +151,14 @@ export function buildTicketHtml(data: TicketData): string {
     ...data.paiements.map((p) =>
       row(
         escapeHtml(formatPaymentMethod(p.methode)) + (p.reference ? ` · réf. ${escapeHtml(p.reference)}` : ''),
-        money(p.montant)
+        montant(p.montant)
       )
     ),
-    data.especesRecues != null && data.especesRecues > 0 ? row('Espèces reçues', money(data.especesRecues)) : '',
-    data.monnaieRendue != null && data.especesRecues != null ? row('Monnaie rendue', money(data.monnaieRendue), true) : '',
+    data.especesRecues != null && data.especesRecues > 0 ? row('Espèces reçues', montant(data.especesRecues)) : '',
+    data.monnaieRendue != null && data.especesRecues != null ? row('Monnaie rendue', montant(data.monnaieRendue), true) : '',
     // Lot 27-A : une facture payée en partie le dit (avant : total et paiements, sans reste).
-    reste > 0.005 && data.paye != null && data.paye > 0 ? row('Déjà payé', money(data.paye)) : '',
-    reste > 0.005 ? row('Reste dû', money(reste), true) : '',
+    reste > 0.005 && data.paye != null && data.paye > 0 ? row('Déjà payé', montant(data.paye)) : '',
+    reste > 0.005 ? row('Reste dû', montant(reste), true) : '',
   ].join('');
 
   const bandeau = data.annulee ? '<p class="annulee">FACTURE ANNULÉE – NE PAS PAYER</p>' : '';
@@ -276,6 +283,7 @@ export async function loadTicketData(
     especesRecues: extra.especesRecues ?? null,
     monnaieRendue: extra.monnaieRendue ?? null,
     message: settings?.ticket_message ?? null,
+    devise: settings?.devise ?? null,
   };
 }
 
