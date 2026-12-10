@@ -8,7 +8,7 @@ import { returnService } from './ReturnService';
 import creditNoteService from './CreditNoteService';
 import { FactureService } from './FactureService';
 import { costedStockIn } from './StockCostingService';
-import { TestDB } from '../test/helpers';
+import { TestDB, assurerCaissesOuvertes } from '../test/helpers';
 
 const factureService = new FactureService();
 
@@ -116,6 +116,8 @@ describe('Retours et avoirs : on ne crédite jamais plus qu’une vente (lot 05-
     );
     locationId = loc.id;
     tiersId = await TestDB.createTestClient({ nom: `Client 05-A ${suffix}` });
+    // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+    await assurerCaissesOuvertes();
   });
 
   afterAll(async () => {

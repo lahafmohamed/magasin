@@ -13,6 +13,11 @@ vi.mock('../services/api', () => ({
   },
 }));
 
+// Lot 08-B : la page lit le rôle (seul l'administrateur change le plafond des sorties de caisse).
+vi.mock('@/lib/AuthContext', () => ({
+  useAuth: () => ({ hasRole: (...roles: string[]) => roles.includes('admin') }),
+}));
+
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
 }));

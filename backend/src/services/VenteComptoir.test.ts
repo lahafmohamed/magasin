@@ -262,4 +262,33 @@ describe('Vente comptoir (POST /api/factures/comptoir)', () => {
       expect(await facturesDeLaCle(key)).toBe(1);
     });
   });
+
+  it('lot 04-B : un client qui a un acompte paie sa vente en entier au comptoir (422 avant), l’acompte reste à lui', async () => {
+    const clientId = await TestDB.createTestClient({ nom: `Client acompte ${suffix}` });
+    const ouverte = await pool.query(`SELECT id FROM sessions_caisse WHERE magasin_id = $1 AND statut = 'ouverte'`, [magasinId]);
+    if (ouverte.rowCount === 0) {
+      expect((await request(app).post('/api/caisse/ouvrir').set(auth()).send({ magasin_id: magasinId, fond_initial: 0, motif_ecart_ouverture: 'Test 04-B' })).status).toBe(201);
+    }
+    const acompte = await request(app)
+      .post(`/api/tiers/${clientId}/acomptes-client`)
+      .set(auth())
+      .send({ montant: 2000, methode_paiement: 'virement', magasin_id: magasinId });
+    expect(acompte.status, JSON.stringify(acompte.body)).toBe(201);
+
+    const res = await vendre({
+      tiers_id: clientId,
+      location_id: locationId,
+      lignes: [{ produit_id: produitId, quantite: 1, prix_unitaire: 2500 }],
+      paiements: [{ methode_paiement: 'espece' }],
+      especes_recues: 2500,
+      idempotency_key: `vc-04b-${suffix}`,
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    factureIds.push(res.body.data.facture_id);
+    const { rows: [f] } = await pool.query('SELECT statut, montant_paye FROM factures WHERE id = $1', [res.body.data.facture_id]);
+    expect(f).toMatchObject({ statut: 'payee' });
+    expect(Number(f.montant_paye)).toBe(2500);
+    const { rows: [a] } = await pool.query('SELECT montant_restant FROM acomptes_clients WHERE id = $1', [acompte.body.data.id]);
+    expect(Number(a.montant_restant)).toBe(2000);
+  });
 });

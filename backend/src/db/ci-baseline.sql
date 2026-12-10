@@ -1,4 +1,4 @@
--- nolyx-derniere-migration: 143_reception_unique.sql
+-- nolyx-derniere-migration: 146_correction_caisse.sql
 -- (lot 28-E) Dernière migration contenue dans ce fichier. ci-db-setup.mjs ne marque
 -- faites que les migrations jusqu'à celle-ci et joue les suivantes. À mettre à jour
 -- à chaque régénération (pg_dump --schema-only) ou ajout à la main.
@@ -413,13 +413,15 @@ BEGIN
 
   IF TG_OP = 'UPDATE' THEN
     -- Seuls le lien d'annulation (reversed_by_mouvement_id) et les dates de
-    -- mise à jour peuvent changer ; jamais le montant ni l'origine.
+    -- mise à jour peuvent changer ; jamais le montant, le mode, la référence
+    -- ni l'origine.
     IF NEW.montant IS DISTINCT FROM OLD.montant
       OR NEW.type IS DISTINCT FROM OLD.type
       OR NEW.categorie IS DISTINCT FROM OLD.categorie
       OR NEW.reference_type IS DISTINCT FROM OLD.reference_type
       OR NEW.reference_id IS DISTINCT FROM OLD.reference_id
       OR NEW.methode_paiement IS DISTINCT FROM OLD.methode_paiement
+      OR NEW.reference_externe IS DISTINCT FROM OLD.reference_externe
       OR NEW.session_caisse_id IS DISTINCT FROM OLD.session_caisse_id
     THEN
       RAISE EXCEPTION 'Le mouvement de caisse n° % ne peut plus être modifié : enregistrez un mouvement inverse.', OLD.id;
@@ -1205,7 +1207,7 @@ CREATE TABLE public.acomptes_clients (
     deleted_at timestamp without time zone,
     montant_rembourse numeric(15,2) DEFAULT 0 NOT NULL,
     avoir_id integer,
-    CONSTRAINT acomptes_clients_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text, ('compensation'::character varying)::text]))),
+    CONSTRAINT acomptes_clients_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text, ('moov_money'::character varying)::text, ('compensation'::character varying)::text]))),
     CONSTRAINT acomptes_clients_statut_check CHECK (((statut)::text = ANY (ARRAY[('disponible'::character varying)::text, ('partiellement_utilise'::character varying)::text, ('utilise'::character varying)::text, ('rembourse'::character varying)::text]))),
     CONSTRAINT chk_acompte_client_rembourse CHECK (((montant_rembourse >= (0)::numeric) AND (montant_rembourse <= montant))),
     CONSTRAINT chk_acomptes_clients_montant_pos CHECK ((montant > (0)::numeric))
@@ -1273,7 +1275,7 @@ CREATE TABLE public.acomptes_fournisseur (
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     deleted_at timestamp without time zone,
     montant_rembourse numeric(15,2) DEFAULT 0 NOT NULL,
-    CONSTRAINT acomptes_fournisseur_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text, ('compensation'::character varying)::text]))),
+    CONSTRAINT acomptes_fournisseur_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text, ('moov_money'::character varying)::text, ('compensation'::character varying)::text]))),
     CONSTRAINT acomptes_fournisseur_statut_check CHECK (((statut)::text = ANY (ARRAY[('disponible'::character varying)::text, ('partiellement_utilise'::character varying)::text, ('utilise'::character varying)::text, ('rembourse'::character varying)::text]))),
     CONSTRAINT chk_acompte_fourn_rembourse CHECK (((montant_rembourse >= (0)::numeric) AND (montant_rembourse <= montant))),
     CONSTRAINT chk_acomptes_fournisseur_montant_pos CHECK ((montant > (0)::numeric))
@@ -1732,7 +1734,9 @@ CREATE TABLE public.company_settings (
     type_activite character varying(30) DEFAULT 'general'::character varying NOT NULL,
     ticket_message text,
     mode_demo boolean DEFAULT false NOT NULL,
+    plafond_sortie_caisse numeric(15,2) DEFAULT 25000 NOT NULL,
     CONSTRAINT company_settings_modules_desactives_is_array CHECK ((jsonb_typeof(modules_desactives) = 'array'::text)),
+    CONSTRAINT company_settings_plafond_sortie_caisse_check CHECK ((plafond_sortie_caisse >= (0)::numeric)),
     CONSTRAINT company_settings_ticket_message_length CHECK (((ticket_message IS NULL) OR (char_length(ticket_message) <= 300))),
     CONSTRAINT company_settings_type_activite_check CHECK (((type_activite)::text = ANY ((ARRAY['general'::character varying, 'informatique'::character varying, 'habillement'::character varying, 'libre_service'::character varying])::text[]))),
     CONSTRAINT one_row CHECK ((id = 1))
@@ -2191,7 +2195,7 @@ CREATE TABLE public.depenses (
     deleted_at timestamp without time zone,
     cle_saisie character varying(80),
     empreinte_saisie character varying(64),
-    CONSTRAINT depenses_methode_paiement_check CHECK (((methode_paiement)::text = ANY ((ARRAY['espece'::character varying, 'carte'::character varying, 'cheque'::character varying, 'virement'::character varying, 'mobile_money'::character varying, 'orange_money'::character varying, 'mtn_money'::character varying, 'wave'::character varying])::text[]))),
+    CONSTRAINT depenses_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text, ('moov_money'::character varying)::text]))),
     CONSTRAINT depenses_montant_check CHECK ((montant > (0)::numeric))
 );
 
@@ -2969,10 +2973,11 @@ CREATE TABLE public.mouvements_caisse (
     idempotency_key character varying(80),
     reversed_by_mouvement_id integer,
     reverses_mouvement_id integer,
+    reference_externe character varying(100),
     CONSTRAINT chk_mouvement_source CHECK ((((reference_type IS NOT NULL) AND (reference_id IS NOT NULL)) OR ((categorie)::text = ANY (ARRAY[('apport'::character varying)::text, ('retrait_banque'::character varying)::text, ('autre_entree'::character varying)::text, ('autre_sortie'::character varying)::text])))),
     CONSTRAINT chk_mouvements_caisse_montant_pos CHECK ((montant > (0)::numeric)),
-    CONSTRAINT mouvements_caisse_categorie_check CHECK (((categorie)::text = ANY (ARRAY[('paiement_client'::character varying)::text, ('acompte_client'::character varying)::text, ('apport'::character varying)::text, ('autre_entree'::character varying)::text, ('depense'::character varying)::text, ('paiement_fournisseur'::character varying)::text, ('retrait_banque'::character varying)::text, ('remboursement_client'::character varying)::text, ('autre_sortie'::character varying)::text]))),
-    CONSTRAINT mouvements_caisse_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text]))),
+    CONSTRAINT mouvements_caisse_categorie_check CHECK (((categorie)::text = ANY (ARRAY[('paiement_client'::character varying)::text, ('acompte_client'::character varying)::text, ('apport'::character varying)::text, ('autre_entree'::character varying)::text, ('depense'::character varying)::text, ('paiement_fournisseur'::character varying)::text, ('retrait_banque'::character varying)::text, ('remboursement_client'::character varying)::text, ('autre_sortie'::character varying)::text, ('correction'::character varying)::text]))),
+    CONSTRAINT mouvements_caisse_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text, ('moov_money'::character varying)::text]))),
     CONSTRAINT mouvements_caisse_reference_type_check CHECK (((reference_type)::text = ANY (ARRAY[('paiement'::character varying)::text, ('acompte'::character varying)::text, ('acompte_fournisseur'::character varying)::text, ('depense'::character varying)::text, ('paiement_fournisseur'::character varying)::text, ('avoir'::character varying)::text, ('apport'::character varying)::text, ('retrait'::character varying)::text]))),
     CONSTRAINT mouvements_caisse_type_check CHECK (((type)::text = ANY (ARRAY[('encaissement'::character varying)::text, ('decaissement'::character varying)::text]))),
     CONSTRAINT mouvements_caisse_type_mouvement_check CHECK (((type_mouvement)::text = ANY (ARRAY[('vente'::character varying)::text, ('remise'::character varying)::text, ('sortie'::character varying)::text, ('entree_autre'::character varying)::text])))
@@ -3118,7 +3123,7 @@ CREATE TABLE public.paiements (
     avoir_id integer,
     CONSTRAINT chk_paiement_source CHECK (((source)::text = ANY (ARRAY[('direct'::character varying)::text, ('acompte_application'::character varying)::text, ('reversal'::character varying)::text, ('avoir'::character varying)::text]))),
     CONSTRAINT chk_paiements_montant_pos CHECK ((montant > (0)::numeric)),
-    CONSTRAINT paiements_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text, ('avoir'::character varying)::text])))
+    CONSTRAINT paiements_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text, ('moov_money'::character varying)::text, ('avoir'::character varying)::text])))
 );
 
 
@@ -3159,7 +3164,7 @@ CREATE TABLE public.paiements_fournisseur (
     deleted_at timestamp without time zone,
     CONSTRAINT chk_paiements_fournisseur_montant_pos CHECK ((montant > (0)::numeric)),
     CONSTRAINT chk_pf_source CHECK (((source)::text = ANY (ARRAY[('direct'::character varying)::text, ('acompte_application'::character varying)::text, ('reversal'::character varying)::text]))),
-    CONSTRAINT paiements_fournisseur_methode_paiement_check CHECK (((methode_paiement)::text = ANY ((ARRAY['espece'::character varying, 'carte'::character varying, 'cheque'::character varying, 'virement'::character varying, 'mobile_money'::character varying, 'orange_money'::character varying, 'mtn_money'::character varying, 'wave'::character varying, 'compensation'::character varying])::text[])))
+    CONSTRAINT paiements_fournisseur_methode_paiement_check CHECK (((methode_paiement)::text = ANY (ARRAY[('espece'::character varying)::text, ('carte'::character varying)::text, ('cheque'::character varying)::text, ('virement'::character varying)::text, ('mobile_money'::character varying)::text, ('orange_money'::character varying)::text, ('mtn_money'::character varying)::text, ('wave'::character varying)::text, ('moov_money'::character varying)::text, ('compensation'::character varying)::text])))
 );
 
 
@@ -3849,6 +3854,15 @@ CREATE TABLE public.sessions_caisse (
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     totaux_par_methode jsonb,
     expected_cash numeric(15,2),
+    session_precedente_id integer,
+    fond_laisse numeric(15,2),
+    montant_remis numeric(15,2),
+    remis_a character varying(150),
+    ecart_ouverture numeric(15,2),
+    motif_ecart_ouverture text,
+    cloture_cle character varying(80),
+    ecart_corrige numeric(15,2),
+    CONSTRAINT sessions_caisse_fond_laisse_check CHECK (((fond_laisse IS NULL) OR ((fond_laisse >= (0)::numeric) AND (montant_remis IS NOT NULL) AND (montant_remis >= (0)::numeric) AND (fond_final_compte = (fond_laisse + montant_remis))))),
     CONSTRAINT sessions_caisse_statut_check CHECK (((statut)::text = ANY (ARRAY[('ouverte'::character varying)::text, ('cloturee'::character varying)::text])))
 );
 
@@ -6943,6 +6957,13 @@ CREATE UNIQUE INDEX idx_sessions_une_ouverte_par_magasin ON public.sessions_cais
 
 
 --
+-- Name: uq_sessions_caisse_cloture_cle; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_sessions_caisse_cloture_cle ON public.sessions_caisse USING btree (cloture_cle) WHERE (cloture_cle IS NOT NULL);
+
+
+--
 -- Name: idx_sessions_user; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8559,6 +8580,14 @@ ALTER TABLE ONLY public.sessions_caisse
 
 ALTER TABLE ONLY public.sessions_caisse
     ADD CONSTRAINT sessions_caisse_ouverte_par_user_id_fkey FOREIGN KEY (ouverte_par_user_id) REFERENCES public.utilisateurs(id) ON DELETE SET NULL;
+
+
+--
+-- Name: sessions_caisse sessions_caisse_session_precedente_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sessions_caisse
+    ADD CONSTRAINT sessions_caisse_session_precedente_id_fkey FOREIGN KEY (session_precedente_id) REFERENCES public.sessions_caisse(id) ON DELETE SET NULL;
 
 
 --

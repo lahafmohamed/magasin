@@ -18,6 +18,8 @@ router.get('/products', validateQuery(periodeRapportQuerySchema), ReportingContr
 router.get('/margins', validateQuery(periodeRapportQuerySchema), ReportingController.getMarginsReport);
 // Lots 15-D et 12-F : pertes, corrections et écarts d'inventaire chiffrés.
 router.get('/pertes', validateQuery(pertesRapportQuerySchema), ReportingController.getPertes);
+// Lot 23-C : une seule définition par chiffre (vendu, encaissé par mode, remboursé, sorti, à crédit, marge).
+router.get('/chiffres', validateQuery(pertesRapportQuerySchema), ReportingController.getChiffres);
 router.get('/revenue-trends', ReportingController.getRevenueTrends);
 router.get('/yoy', ReportingController.getYoYComparison);
 router.get('/forecast', ReportingController.getRevenueForecast);

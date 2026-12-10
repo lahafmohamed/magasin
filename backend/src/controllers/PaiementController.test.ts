@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import app from '../server';
 import pool from '../db/connection';
+import { assurerCaissesOuvertes, magasinPrincipal } from '../test/helpers';
 
 /**
  * Integration tests for the payment flow (PaiementController) and the
@@ -92,12 +93,12 @@ async function newFacture(tiersId: number, quantite: number): Promise<{ id: numb
   return { id: res.body.data.id, total: quantite * 1000 };
 }
 
-/** Non-cash acompte (no caisse session involved). */
+/** Acompte par virement : lot 04-E, il entre dans la caisse ouverte de la boutique principale. */
 async function newAcompte(tiersId: number, montant: number): Promise<number> {
   const res = await request(app)
     .post(`/api/tiers/${tiersId}/acomptes-client`)
     .set(auth())
-    .send({ montant, methode_paiement: 'virement' });
+    .send({ montant, methode_paiement: 'virement', magasin_id: await magasinPrincipal() });
   expect(res.status).toBe(201);
   return res.body.data.id;
 }
@@ -145,6 +146,8 @@ describe('Paiements API (Integration)', () => {
        ON CONFLICT (exercice, periode) DO UPDATE SET statut = 'fermee'`,
       [CLOSED_EXERCICE, CLOSED_PERIODE]
     );
+    // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+    await assurerCaissesOuvertes();
   });
 
   afterAll(async () => {
@@ -244,17 +247,59 @@ describe('Paiements API (Integration)', () => {
       expect(res.body.error).toMatch(/clôturée/);
     });
 
-    it('rejects cash when no till is open, with a code the UI can act on (409 CAISSE_FERMEE)', async () => {
+    it('rejects cash AND non-cash money when no till is open (409 CAISSE_FERMEE, lot 08-D)', async () => {
       const tiersId = await newTiers();
       const { id } = await newFacture(tiersId, 2);
-      const res = await pay(id, { montant: 1000, methode_paiement: 'espece' });
-      expect(res.status).toBe(409);
-      expect(res.body).toMatchObject({
-        success: false,
-        code: 'CAISSE_FERMEE',
-        // Lot 13-D1 : le message nomme la boutique dont la caisse a été vérifiée.
-        error: expect.stringMatching(/^La caisse de .+ est fermée : ouvrez-la avant d’encaisser des espèces\.$/),
-      });
+      // Caisse de la boutique de la facture fermée pour ce test, rouverte après.
+      await pool.query(
+        `UPDATE sessions_caisse s SET statut = 'cloturee', date_cloture = CURRENT_TIMESTAMP, fond_final_compte = 0
+           FROM factures f JOIN magasins m ON m.location_id = f.location_id
+          WHERE f.id = $1 AND s.magasin_id = m.id AND s.statut = 'ouverte'`,
+        [id]
+      );
+      try {
+        const avant = await pool.query('SELECT COUNT(*)::int AS n FROM paiements WHERE facture_id = $1', [id]);
+        const res = await pay(id, { montant: 1000, methode_paiement: 'espece' });
+        expect(res.status).toBe(409);
+        expect(res.body).toMatchObject({
+          success: false,
+          code: 'CAISSE_FERMEE',
+          // Lot 13-D1 : le message nomme la boutique dont la caisse a été vérifiée.
+          error: expect.stringMatching(/^La caisse de .+ est fermée : ouvrez-la avant d’encaisser en espèces\.$/),
+        });
+        // Lot 08-D : un virement, un Wave ne passent plus caisse fermée.
+        for (const methode_paiement of ['virement', 'wave', 'moov_money']) {
+          const r = await pay(id, { montant: 1000, methode_paiement, reference: `REF-${methode_paiement}` });
+          expect(r.status, methode_paiement).toBe(409);
+          expect(r.body.code).toBe('CAISSE_FERMEE');
+        }
+        const apres = await pool.query('SELECT COUNT(*)::int AS n FROM paiements WHERE facture_id = $1', [id]);
+        expect(apres.rows[0].n).toBe(avant.rows[0].n);
+      } finally {
+        await assurerCaissesOuvertes();
+      }
+    });
+
+    it('lot 08-D / 07-F : un Wave caisse ouverte laisse un mouvement Wave avec sa référence', async () => {
+      const tiersId = await newTiers();
+      const { id } = await newFacture(tiersId, 2);
+      const res = await pay(id, { montant: 1500, methode_paiement: 'wave', reference: ' WV-08D-1 ' });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const { rows } = await pool.query(
+        `SELECT m.methode_paiement, m.montant, m.categorie, m.reference_externe, m.type
+           FROM mouvements_caisse m WHERE m.reference_type = 'paiement' AND m.reference_id = $1`,
+        [res.body.data.direct_paiement_id]
+      );
+      expect(rows).toEqual([
+        { methode_paiement: 'wave', montant: '1500.00', categorie: 'paiement_client', reference_externe: 'WV-08D-1', type: 'encaissement' },
+      ]);
+      // La même référence Wave, une seconde fois : avertie, pas refusée.
+      const deux = await pay(id, { montant: 500, methode_paiement: 'wave', reference: 'wv-08d-1' });
+      expect(deux.status).toBe(201);
+      expect(deux.body.avertissement).toMatch(/WV-08D-1|wv-08d-1/);
+      // L'ancien « Mobile Money » sans opérateur ne s'écrit plus.
+      const mm = await pay(id, { montant: 100, methode_paiement: 'mobile_money' });
+      expect(mm.status).toBe(400);
     });
 
     it('rejects payment on an annulee facture (400)', async () => {
@@ -308,14 +353,23 @@ describe('Paiements API (Integration)', () => {
       expect(facture.statut).toBe('partielle');
     });
 
-    it('pre-existing acompte auto-allocates at facture creation', async () => {
+    it('lot 04-B : an existing acompte is proposed, never deducted at facture creation', async () => {
       const tiersId = await newTiers();
-      await newAcompte(tiersId, 4000);
+      const acompteId = await newAcompte(tiersId, 4000);
       const { id } = await newFacture(tiersId, 10); // 10 000
 
       const facture = await getFacture(id);
-      expect(parseFloat(facture.montant_paye)).toBe(4000);
-      expect(facture.statut).toBe('partielle');
+      expect(parseFloat(facture.montant_paye)).toBe(0);
+      expect(facture.statut).toBe('en_attente');
+      expect((await getAcompte(acompteId)).montant_restant).toBe(4000);
+
+      // Utilisé sur demande, il règle ce qu'on lui demande.
+      const res = await request(app)
+        .post(`/api/acomptes/${acompteId}/apply`)
+        .set(auth())
+        .send({ facture_id: id, montant: 4000 });
+      expect(res.status, JSON.stringify(res.body)).toBeLessThan(300);
+      expect(parseFloat((await getFacture(id)).montant_paye)).toBe(4000);
     });
 
     it('explicit request (appliquer_acomptes) applies a disponible acompte, remainder as direct', async () => {

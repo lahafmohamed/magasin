@@ -43,6 +43,8 @@ export interface VenteComptoirResult {
   especes_recues: number | null;
   monnaie_rendue: number;
   message: string;
+  /** Lot 07-F : références déjà servies dans les dernières 24 heures (jamais un refus). */
+  avertissements?: string[];
 }
 
 const EPSILON = 0.005;
@@ -137,6 +139,7 @@ export class VenteComptoirService {
 
       const afterCommits: Array<() => void | Promise<void>> = [facture.afterCommit];
       const enregistres: VenteComptoirResult['paiements'] = [];
+      const avertissements: string[] = [];
       for (const [i, p] of paiements.entries()) {
         const { result, afterCommit } = await paiementService.createInTransaction(client, {
           factureId: facture.result.id,
@@ -152,6 +155,7 @@ export class VenteComptoirService {
           throw businessError(409, 'Cette vente est déjà en cours d’enregistrement. Patientez puis vérifiez la liste des factures.');
         }
         afterCommits.push(afterCommit);
+        if (result.avertissement) avertissements.push(result.avertissement);
         enregistres.push({
           paiement_id: result.direct_paiement_id,
           methode_paiement: p.methode_paiement,
@@ -186,6 +190,7 @@ export class VenteComptoirService {
         especes_recues: especes_recues ?? null,
         monnaie_rendue: monnaieRendue,
         message: describeVente(facture.result.numero_facture, total, enregistres, monnaieRendue),
+        avertissements,
       };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});

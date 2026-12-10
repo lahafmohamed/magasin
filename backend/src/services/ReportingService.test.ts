@@ -9,6 +9,10 @@ import app from '../server';
 const factureService = new FactureService();
 
 describe('ReportingService', () => {
+  // The test database is shared by every file and only reset at the start and
+  // end of the run: earlier files may leave debtors behind. The receivables
+  // assertions are scoped to this file's three clients through their marker.
+  const marque = `RPT${Date.now() % 1000000}${Math.floor(Math.random() * 100)}`;
   let testClientId: number;
   let middleAgingClientId: number;
   let oldAgingClientId: number;
@@ -23,13 +27,13 @@ describe('ReportingService', () => {
       .send({ username: 'admin', password: 'admin123' });
     authToken = login.body.data.token;
 
-    testClientId = await TestDB.createTestClient({ nom: 'Reporting Client' });
+    testClientId = await TestDB.createTestClient({ nom: `Reporting Client ${marque}` });
     middleAgingClientId = await TestDB.createTestClient({
-      nom: 'Test Client Étoile',
+      nom: `Test Client Étoile ${marque}`,
       prenom: 'Aline',
     });
     oldAgingClientId = await TestDB.createTestClient({
-      nom: 'Test Client Ancien',
+      nom: `Test Client Ancien ${marque}`,
       prenom: 'Benoît',
     });
     testProductId = await TestDB.createTestProduct({
@@ -130,7 +134,7 @@ describe('ReportingService', () => {
   });
 
   it('paginates debtors while preserving complete filtered totals', async () => {
-    const report = await reportingService.getReceivablesAging({ page: 1, limit: 2 });
+    const report = await reportingService.getReceivablesAging({ search: marque, page: 1, limit: 2 });
 
     expect(report.data).toHaveLength(2);
     expect(report.total).toBe(3);
@@ -141,7 +145,7 @@ describe('ReportingService', () => {
 
   it('filters receivables by customer, amount, aging bucket, and location', async () => {
     const byCustomer = await reportingService.getReceivablesAging({
-      search: 'Étoile',
+      search: `Étoile ${marque}`,
       page: 1,
       limit: 20,
     });
@@ -150,6 +154,7 @@ describe('ReportingService', () => {
 
     const byAmount = await reportingService.getReceivablesAging({
       minAmount: 50000,
+      search: marque,
       page: 1,
       limit: 20,
     });
@@ -158,6 +163,7 @@ describe('ReportingService', () => {
 
     const middleBucket = await reportingService.getReceivablesAging({
       bucket: 'entre_30_60_jours',
+      search: marque,
       page: 1,
       limit: 20,
     });
@@ -168,6 +174,7 @@ describe('ReportingService', () => {
     const oldBucket = await reportingService.getReceivablesAging({
       bucket: 'plus_60_jours',
       locationId: principalLocationId,
+      search: marque,
       page: 1,
       limit: 20,
     });
@@ -186,7 +193,7 @@ describe('ReportingService', () => {
   it('exposes the paginated contract and filtered export through the API', async () => {
     const page = await request(app)
       .get('/api/reports/receivables')
-      .query({ page: 1, limit: 2, bucket: 'all' })
+      .query({ page: 1, limit: 2, bucket: 'all', search: marque })
       .set('Authorization', `Bearer ${authToken}`);
 
     expect(page.status).toBe(200);
@@ -201,7 +208,7 @@ describe('ReportingService', () => {
 
     const exported = await request(app)
       .get('/api/reports/receivables/export')
-      .query({ search: 'Ancien', bucket: 'plus_60_jours' })
+      .query({ search: `Ancien ${marque}`, bucket: 'plus_60_jours' })
       .set('Authorization', `Bearer ${authToken}`);
 
     expect(exported.status).toBe(200);

@@ -129,7 +129,8 @@ describe('DepensesV2', () => {
         expect.objectContaining({
           confirmLabel: 'Supprimer la dépense',
           destructive: true,
-          description: expect.stringContaining('remis au solde de la caisse'),
+          // Lot 08-D : la sortie de caisse est annulée dans la session ouverte, avec son mode.
+          description: expect.stringContaining('Sa sortie de caisse sera annulée dans la session ouverte'),
         })
       )
     );

@@ -109,7 +109,7 @@ export class FactureFournisseurController {
   static async recordPayment(req: Request, res: Response): Promise<void> {
     try {
       const { id } = req.params;
-      const { montant, methode_paiement, reference, idempotency_key } = req.body;
+      const { montant, methode_paiement, reference, idempotency_key, magasin_id, session_caisse_id, date_paiement } = req.body;
 
       if (!montant || !methode_paiement) {
         res.status(400).json({ success: false, error: 'Montant et méthode de paiement sont requis' });
@@ -123,7 +123,9 @@ export class FactureFournisseurController {
         reference,
         req.user?.id,
         req,
-        idempotency_key
+        idempotency_key,
+        // Lot 18-B : la caisse d'où sort l'argent, et la date du paiement.
+        { magasinId: magasin_id ?? null, sessionCaisseId: session_caisse_id ?? null, datePaiement: date_paiement ?? null }
       );
 
       // Renvoi d'une même clé (double clic, rejeu après coupure) : rien n'a été payé deux fois.

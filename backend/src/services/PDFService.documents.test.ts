@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import app from '../server';
 import pool from '../db/connection';
+import { assurerCaissesOuvertes } from '../test/helpers';
 
 /**
  * Integration tests for the two document PDFs added on 2026-07-23:
@@ -32,6 +33,8 @@ async function getAuthToken(): Promise<string> {
 
 beforeAll(async () => {
   authToken = await getAuthToken();
+  // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+  await assurerCaissesOuvertes();
 });
 
 afterAll(async () => {

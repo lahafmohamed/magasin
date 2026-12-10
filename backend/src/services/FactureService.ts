@@ -760,8 +760,15 @@ export class FactureService {
         [tiers_id, factureId, numeroFacture, total, notes || null, cree_par || null]
       );
 
-      // Recompute FIFO allocation (also refreshes clients.solde_actuel)
-      await ClientAllocationService.recomputeClientAllocations(tiers_id, { transaction: client });
+      // Recompute FIFO allocation (also refreshes clients.solde_actuel). Lot
+      // 04-B (question 13) : l'acompte du client se propose (fiche facture,
+      // « Acomptes disponibles »), il n'est plus déduit d'office d'une facture
+      // neuve — une vente comptoir payée en entier passe donc (avant : 422
+      // « dépasse le reste dû », l'acompte ayant déjà réduit la facture).
+      await ClientAllocationService.recomputeClientAllocations(tiers_id, {
+        transaction: client,
+        acomptePoolCap: await ClientAllocationService.countedAcompteMoney(tiers_id, client),
+      });
 
       // Audit inside the transaction so it's atomic with the sale. Lot 26-A2
       // (D4) : chaque ligne garde prix catalogue, prix vendu et remise — la
@@ -1391,10 +1398,17 @@ export class FactureService {
         }
       }
 
+      // Lot 04-B : lu avant la suppression — la facture supprimée ne fait pas
+      // partir les acomptes du client sur ses autres factures.
+      const acomptesDejaComptes = await ClientAllocationService.countedAcompteMoney(clientId, client);
+
       await client.query('UPDATE factures SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1', [id]);
 
       // Recompute FIFO allocation for this client (deleted invoice releases its allocation)
-      await ClientAllocationService.recomputeClientAllocations(clientId, { transaction: client });
+      await ClientAllocationService.recomputeClientAllocations(clientId, {
+        transaction: client,
+        acomptePoolCap: acomptesDejaComptes,
+      });
 
       // Lot 26-A2 (D5) : ce qu'était la facture (avant vide jusque-là), dans la transaction.
       const f = factureRows[0];

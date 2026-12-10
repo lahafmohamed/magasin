@@ -780,8 +780,14 @@ export class BonLivraisonService {
         [tiersId, factureId, numeroFacture, total, invoiceNotes || null, userId || null]
       );
 
-      // Recompute Client Allocations (updates tiers.solde_client_actuel)
-      await ClientAllocationService.recomputeClientAllocations(tiersId, { transaction: client });
+      // Recompute Client Allocations (updates tiers.solde_client_actuel). Lot
+      // 04-B (question 13) : l'acompte du client se propose, il n'est plus
+      // déduit d'office de la facture d'un bon — seul l'argent déjà compté par
+      // les factures entre dans le calcul.
+      await ClientAllocationService.recomputeClientAllocations(tiersId, {
+        transaction: client,
+        acomptePoolCap: await ClientAllocationService.countedAcompteMoney(tiersId, client),
+      });
 
       await client.query('COMMIT');
 

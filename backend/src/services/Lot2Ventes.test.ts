@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import request from 'supertest';
 import app from '../server';
 import pool from '../db/connection';
-import { TestDB } from '../test/helpers';
+import { TestDB, assurerCaissesOuvertes } from '../test/helpers';
 import { produitService } from './ProduitService';
 import { FactureService } from './FactureService';
 import { returnService } from './ReturnService';
@@ -81,6 +81,8 @@ beforeAll(async () => {
   const login = await request(app).post('/api/auth/login').send({ username: 'admin', password: 'admin123' });
   token = login.body.data.token;
   adminId = login.body.data.user.id;
+  // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+  await assurerCaissesOuvertes();
 });
 
 afterAll(async () => {
@@ -108,6 +110,8 @@ describe('Lot 2 — devis : remises recalculées par le serveur, client vérifi�
   beforeAll(async () => {
     tiersId = await client('Client devis');
     sac = await produitEnStock('Sac', 28000, 40);
+    // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+    await assurerCaissesOuvertes();
   });
 
   it('une remise sur le total seule se calcule sur les lignes enregistrées ; au-delà : 422, et la fiche s’ouvre toujours', async () => {
@@ -284,6 +288,8 @@ describe('Lot 2 — annuler un retour approuvé dont le stock est reparti', () =
     boutique = loc.id;
     locationIds.push(boutique);
     tiersId = await client('Client retour');
+    // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+    await assurerCaissesOuvertes();
   });
 
   const stockA = async (produitId: number) => {
@@ -374,6 +380,8 @@ describe('Lot 2 — un paiement envoyé plusieurs fois en même temps (même cl�
   beforeAll(async () => {
     tiersId = await client('Client paiement');
     produitId = await produitEnStock('Clavier', 10000, 30);
+    // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+    await assurerCaissesOuvertes();
   });
 
   async function facture(montant: number): Promise<number> {

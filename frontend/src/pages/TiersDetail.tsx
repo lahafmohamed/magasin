@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   Archive,
@@ -24,7 +24,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { acompteFournisseurService, acompteService, caisseService, crmService, tiersService } from '../services/api';
+import { acompteFournisseurService, acompteService, caisseService, crmService, tiersService, type FacturesCompensables } from '../services/api';
 import { useAuth } from '@/lib/AuthContext';
 import { PageShell } from '@/components/ui/page-shell';
 import { Button } from '@/components/ui/button';
@@ -49,6 +49,8 @@ import { DocumentCode } from '@/components/ui/document-code';
 import { KeyValue, KeyValueList } from '@/components/ui/key-value';
 import { FieldError, fieldErrorProps } from '@/components/ui/field-error';
 import { RequiredMark } from '@/components/ui/required-mark';
+import { Checkbox } from '@/components/ui/checkbox';
+import { cn } from '@/lib/utils';
 import { useConfirm } from '@/components/ui/confirm-dialog';
 import { StatusBadge } from '@/components/StatusBadge';
 import { TiersRoleBadge } from '@/components/TiersRoleBadge';
@@ -143,6 +145,9 @@ interface Compensation {
   date_compensation: string;
   montant: Amount;
   notes: string | null;
+  /** Lot 04-J : une compensation annulée reste listée. */
+  statut?: 'valide' | 'annule' | string;
+  numero_piece?: string | null;
 }
 
 interface Interaction {
@@ -319,6 +324,14 @@ export default function TiersDetail() {
   const [showCompensation, setShowCompensation] = useState(false);
   const [compForm, setCompForm] = useState({ date: today(), montant: '', notes: '' });
   const [compError, setCompError] = useState<string | undefined>();
+  // Lot 04-J : les factures éteintes, choisies des deux côtés.
+  const [compFactures, setCompFactures] = useState<FacturesCompensables | null>(null);
+  const [compFacturesError, setCompFacturesError] = useState<unknown>(null);
+  const [compSelClient, setCompSelClient] = useState<ReadonlySet<number>>(new Set());
+  const [compSelFourn, setCompSelFourn] = useState<ReadonlySet<number>>(new Set());
+  const [compAnnulee, setCompAnnulee] = useState<Compensation | null>(null);
+  const [compMotif, setCompMotif] = useState('');
+  const [compMotifError, setCompMotifError] = useState<string | undefined>();
   const [refundTarget, setRefundTarget] = useState<{ kind: AcompteKind; acompte: Acompte } | null>(null);
   const [refundForm, setRefundForm] = useState({ montant: '', methode: 'espece', notes: '' });
   const [refundError, setRefundError] = useState<string | undefined>();
@@ -440,6 +453,24 @@ export default function TiersDetail() {
     currentLedgerPage * LEDGER_PAGE_SIZE
   );
 
+  // Lot 04-J : « Compenser depuis la fiche du contact » (fiche facture) ouvre
+  // la compensation dès que le compte est chargé, puis le paramètre est retiré.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const veutCompenser = searchParams.get('compensation') === '1';
+  const ouvrirCompensationDemandee = useRef<() => void>(() => {});
+  useEffect(() => {
+    if (!veutCompenser || !compte) return;
+    ouvrirCompensationDemandee.current();
+    setSearchParams(
+      (prec) => {
+        const suivant = new URLSearchParams(prec);
+        suivant.delete('compensation');
+        return suivant;
+      },
+      { replace: true }
+    );
+  }, [veutCompenser, compte, setSearchParams]);
+
   /* ---------------- Premier chargement / introuvable / erreur ---------------- */
 
   if (!compte) {
@@ -503,7 +534,6 @@ export default function TiersDetail() {
     (releveClient != null && (releveClient.solde_cloture !== 0 || (releveClient.solde_ouverture ?? 0) !== 0));
   const soldeFourn = totaux.fournisseur.solde_fournisseur;
   const canCompensate = isMixed && soldeClient > 0 && soldeFourn > 0;
-  const maxComp = canCompensate ? Math.min(soldeClient, soldeFourn) : 0;
   // Lot 06-A : le crédit se donne. NULL = sans limite, 0 = pas de crédit.
   const estComptoir = tiers.code === 'PASS';
   const sansLimite = tiers.credit_max === null;
@@ -525,14 +555,25 @@ export default function TiersDetail() {
     setAcompteKind(kind);
   };
 
+  /**
+   * Lots 04-E et 18-B : tout acompte (reçu d'un client, versé à un fournisseur)
+   * passe par la caisse ouverte de sa boutique, quel que soit le mode.
+   */
+  const boutiqueObligatoire = acompteKind !== null;
+
   const handleAcompte = async (e: FormEvent) => {
     e.preventDefault();
     if (!acompteKind) return;
     const montant = Number.parseFloat(acompteForm.montant);
     const errors: { montant?: string; magasin?: string } = {};
     if (!(montant > 0)) errors.montant = 'Saisissez un montant supérieur à 0.';
-    if (acompteForm.methode === 'espece' && !acompteForm.magasin_id) {
-      errors.magasin = 'Choisissez le magasin dont la caisse reçoit ou verse les espèces.';
+    // Lot 04-E : un acompte client entre dans la caisse de sa boutique, quel
+    // que soit le mode ; côté fournisseur, seules les espèces sortent du tiroir.
+    if (boutiqueObligatoire && !acompteForm.magasin_id) {
+      errors.magasin =
+        acompteKind === 'client'
+          ? 'Choisissez la boutique où l’acompte est reçu.'
+          : 'Choisissez la caisse d’où sort l’acompte.';
     }
     setAcompteErrors(errors);
     if (errors.montant || errors.magasin) {
@@ -552,8 +593,10 @@ export default function TiersDetail() {
     };
     try {
       if (acompteKind === 'client') {
-        await tiersService.recordAcompteClient(tiersId, payload);
+        const enregistre = await tiersService.recordAcompteClient(tiersId, payload);
         toast.success(`Acompte de ${formatCurrency(montant)} encaissé`);
+        // Lot 07-F : la même référence a déjà payé dans les dernières 24 heures.
+        if (enregistre?.avertissement) toast.warning(enregistre.avertissement);
       } else {
         await tiersService.recordAcompteFournisseur(tiersId, payload);
         toast.success(`Acompte de ${formatCurrency(montant)} versé au fournisseur`);
@@ -568,17 +611,65 @@ export default function TiersDetail() {
     }
   };
 
+  // Lot 04-J : ce que les factures choisies permettent de compenser.
+  const sommeChoisie = (liste: Array<{ id: number; reste: number }> | undefined, choix: ReadonlySet<number>) =>
+    (liste ?? []).filter((f) => choix.has(f.id)).reduce((s, f) => s + (toNumber(f.reste) ?? 0), 0);
+  const resteClientChoisi = sommeChoisie(compFactures?.client, compSelClient);
+  const resteFournChoisi = sommeChoisie(compFactures?.fournisseur, compSelFourn);
+  const maxCompChoisi = Math.floor(Math.min(resteClientChoisi, resteFournChoisi));
+
+  ouvrirCompensationDemandee.current = () => {
+    if (canCompensate) openCompensation();
+  };
+
   const openCompensation = () => {
     setCompError(undefined);
-    setCompForm({ date: today(), montant: String(Math.round(maxComp)), notes: '' });
+    setCompFactures(null);
+    setCompFacturesError(null);
+    setCompSelClient(new Set());
+    setCompSelFourn(new Set());
+    setCompForm({ date: today(), montant: '', notes: '' });
     setShowCompensation(true);
+    tiersService
+      .getFacturesCompensables(tiersId)
+      .then((f) => {
+        setCompFactures(f);
+        // Toutes cochées : le cas courant est de tout compenser ; on décoche.
+        const client = new Set(f.client.map((x) => x.id));
+        const fourn = new Set(f.fournisseur.map((x) => x.id));
+        setCompSelClient(client);
+        setCompSelFourn(fourn);
+        const max = Math.floor(Math.min(sommeChoisie(f.client, client), sommeChoisie(f.fournisseur, fourn)));
+        setCompForm((p) => ({ ...p, montant: max > 0 ? String(max) : '' }));
+      })
+      .catch((err) => setCompFacturesError(err));
+  };
+
+  const basculerFacture = (cote: 'client' | 'fournisseur', id: number) => {
+    const maj = (prec: ReadonlySet<number>) => {
+      const suivant = new Set(prec);
+      if (suivant.has(id)) suivant.delete(id);
+      else suivant.add(id);
+      return suivant;
+    };
+    const client = cote === 'client' ? maj(compSelClient) : compSelClient;
+    const fourn = cote === 'fournisseur' ? maj(compSelFourn) : compSelFourn;
+    setCompSelClient(client);
+    setCompSelFourn(fourn);
+    const max = Math.floor(Math.min(sommeChoisie(compFactures?.client, client), sommeChoisie(compFactures?.fournisseur, fourn)));
+    setCompForm((p) => ({ ...p, montant: max > 0 ? String(max) : '' }));
+    setCompError(undefined);
   };
 
   const handleCompensation = async (e: FormEvent) => {
     e.preventDefault();
     const montant = Number.parseFloat(compForm.montant);
-    if (!(montant > 0) || montant > maxComp) {
-      setCompError(`Saisissez un montant entre 1 et ${formatCurrency(maxComp)}.`);
+    if (compSelClient.size === 0 || compSelFourn.size === 0) {
+      setCompError('Cochez au moins une facture de chaque côté.');
+      return;
+    }
+    if (!(montant > 0) || montant > maxCompChoisi) {
+      setCompError(`Saisissez un montant entre 1 et ${formatCurrency(maxCompChoisi)}.`);
       requestAnimationFrame(() => document.getElementById('comp-montant')?.focus());
       return;
     }
@@ -589,6 +680,8 @@ export default function TiersDetail() {
         date_compensation: compForm.date,
         montant,
         notes: compForm.notes,
+        factures_client_ids: [...compSelClient],
+        factures_fournisseur_ids: [...compSelFourn],
       });
       toast.success(`Compensation de ${formatCurrency(montant)} enregistrée`);
       setShowCompensation(false);
@@ -596,6 +689,29 @@ export default function TiersDetail() {
       void loadCompensations();
     } catch (err) {
       toast.error(getErrorMessage(err, 'Impossible d’enregistrer la compensation.'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Lot 04-J : annuler une compensation (motif obligatoire) défait tout d'un geste.
+  const handleAnnulerCompensation = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!compAnnulee) return;
+    if (compMotif.trim().length < 3) {
+      setCompMotifError('Indiquez pourquoi la compensation est annulée.');
+      document.getElementById('comp-motif')?.focus();
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await tiersService.annulerCompensation(tiersId, compAnnulee.id, compMotif.trim());
+      toast.success(`Compensation de ${formatCurrency(compAnnulee.montant)} annulée : les factures redeviennent dues`);
+      setCompAnnulee(null);
+      void loadCompte();
+      void loadCompensations();
+    } catch (err) {
+      setCompMotifError(getErrorMessage(err, 'Impossible d’annuler la compensation.'));
     } finally {
       setSubmitting(false);
     }
@@ -1394,6 +1510,9 @@ export default function TiersDetail() {
                     <TableHead>Date</TableHead>
                     <TableHead numeric>Montant</TableHead>
                     <TableHead>Notes</TableHead>
+                    <TableHead>
+                      <span className="sr-only">Actions</span>
+                    </TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -1403,7 +1522,25 @@ export default function TiersDetail() {
                       <TableCell numeric>
                         <Money value={c.montant} />
                       </TableCell>
-                      <TableCell className="text-muted-foreground">{c.notes || '—'}</TableCell>
+                      <TableCell className="text-muted-foreground">
+                        {c.statut === 'annule' && <span className="mr-1 font-medium text-foreground">Annulée.</span>}
+                        {c.notes || '—'}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        {c.statut !== 'annule' && canArchive && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                              setCompAnnulee(c);
+                              setCompMotif('');
+                              setCompMotifError(undefined);
+                            }}
+                          >
+                            Annuler
+                          </Button>
+                        )}
+                      </TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
@@ -1769,9 +1906,10 @@ export default function TiersDetail() {
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1.5">
+            {/* Lot 04-E : une seule boutique, le champ est déjà rempli et caché. */}
+            <div className={cn('space-y-1.5', magasins.length === 1 && !magasinsError && 'hidden')}>
               <Label htmlFor="acompte-magasin">
-                Magasin {acompteForm.methode === 'espece' && <RequiredMark />}
+                Magasin {boutiqueObligatoire && <RequiredMark />}
               </Label>
               <Select
                 value={acompteForm.magasin_id || undefined}
@@ -1799,19 +1937,21 @@ export default function TiersDetail() {
               {magasinsError ? (
                 <p className="text-xs text-danger-700">Impossible de charger les magasins. Rechargez la page.</p>
               ) : (
-                acompteForm.methode === 'espece' && (
+                boutiqueObligatoire && (
                   <p className="text-xs text-muted-foreground">La caisse de ce magasin doit être ouverte</p>
                 )
               )}
             </div>
             {acompteForm.methode !== 'espece' && (
               <div className="space-y-1.5">
-                <Label htmlFor="acompte-reference">Référence (chèque ou virement)</Label>
+                <Label htmlFor="acompte-reference">
+                  Référence <span className="font-normal text-muted-foreground">(facultatif)</span>
+                </Label>
                 <Input
                   id="acompte-reference"
                   value={acompteForm.reference_number}
                   onChange={(e) => setAcompteForm((p) => ({ ...p, reference_number: e.target.value }))}
-                  placeholder="N° de pièce"
+                  placeholder="N° de transaction, de chèque ou de virement"
                 />
               </div>
             )}
@@ -1878,24 +2018,61 @@ export default function TiersDetail() {
 
       {/* ---------- Dialogue : compensation ---------- */}
       <Dialog open={showCompensation} onOpenChange={setShowCompensation}>
-        <DialogContent className="max-w-md">
+        {/* Deux listes côte à côte dès le format tablette : la fenêtre s'élargit
+            (en 448 px, montants et cases se chevauchaient — round 3). */}
+        <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle>Compensation client / fournisseur</DialogTitle>
             <DialogDescription>
               La créance du client et votre dette envers le fournisseur diminuent du même montant
             </DialogDescription>
           </DialogHeader>
-          <KeyValueList columns={1} className="rounded-md border bg-muted/40 p-3">
-            <KeyValue label="Créance client" numeric>
-              <Money value={soldeClient} />
-            </KeyValue>
-            <KeyValue label="Dette fournisseur" numeric>
-              <Money value={soldeFourn} />
-            </KeyValue>
-            <KeyValue label="Maximum compensable" numeric>
-              <Money value={maxComp} emphasis />
-            </KeyValue>
-          </KeyValueList>
+          {/* Lot 04-J : on choisit les factures éteintes, des deux côtés. */}
+          {compFacturesError ? (
+            <QueryErrorState
+              error={compFacturesError}
+              title="Impossible de charger les factures"
+              onRetry={openCompensation}
+              className="py-4"
+            />
+          ) : !compFactures ? (
+            <ListSkeleton items={3} />
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              {(
+                [
+                  { cote: 'client' as const, titre: 'Factures client dues', liste: compFactures.client, choix: compSelClient, total: resteClientChoisi },
+                  { cote: 'fournisseur' as const, titre: 'Factures fournisseur à payer', liste: compFactures.fournisseur, choix: compSelFourn, total: resteFournChoisi },
+                ]
+              ).map(({ cote, titre, liste, choix, total }) => (
+                <fieldset key={cote} className="space-y-1.5 rounded-md border p-3">
+                  <legend className="px-1 text-sm font-medium">{titre}</legend>
+                  {liste.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">Aucune facture due</p>
+                  ) : (
+                    <ul className="max-h-48 space-y-1 overflow-y-auto">
+                      {liste.map((f) => (
+                        <li key={f.id}>
+                          <label className="flex cursor-pointer items-center gap-2 text-sm">
+                            <Checkbox checked={choix.has(f.id)} onChange={() => basculerFacture(cote, f.id)} />
+                            <span className="min-w-0 truncate" title={f.numero}>
+                              <DocumentCode>{f.numero}</DocumentCode>
+                            </span>
+                            <span className="ms-auto shrink-0 whitespace-nowrap ps-2">
+                              <Money value={f.reste} />
+                            </span>
+                          </label>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <p className="text-xs text-muted-foreground">
+                    Cochées : <Money value={total} />
+                  </p>
+                </fieldset>
+              ))}
+            </div>
+          )}
           <form onSubmit={handleCompensation} className="space-y-3" noValidate>
             <div className="space-y-1.5">
               <Label htmlFor="comp-date">
@@ -1925,7 +2102,7 @@ export default function TiersDetail() {
                 aria-invalid={compError ? true : undefined}
               />
               <p id="comp-montant-help" className="text-xs text-muted-foreground">
-                Maximum : {formatCurrency(maxComp)}
+                Maximum avec les factures cochées : {formatCurrency(maxCompChoisi)}
               </p>
               <FieldError id="comp-montant">{compError}</FieldError>
             </div>
@@ -1937,8 +2114,46 @@ export default function TiersDetail() {
               <Button type="button" variant="outline" onClick={() => setShowCompensation(false)}>
                 Annuler
               </Button>
-              <Button type="submit" disabled={submitting}>
+              <Button type="submit" disabled={submitting || !compFactures}>
                 {submitting ? 'Enregistrement…' : 'Enregistrer la compensation'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* ---------- Dialogue : annuler une compensation (lot 04-J) ---------- */}
+      <Dialog open={compAnnulee !== null} onOpenChange={(o) => !o && !submitting && setCompAnnulee(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Annuler la compensation</DialogTitle>
+            <DialogDescription>
+              Les factures des deux côtés redeviennent dues pour <Money value={compAnnulee?.montant} /> ; la trace reste
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleAnnulerCompensation} className="space-y-3" noValidate>
+            <div className="space-y-1.5">
+              <Label htmlFor="comp-motif">
+                Motif <RequiredMark />
+              </Label>
+              <Input
+                id="comp-motif"
+                value={compMotif}
+                onChange={(e) => {
+                  setCompMotif(e.target.value);
+                  setCompMotifError(undefined);
+                }}
+                maxLength={500}
+                {...fieldErrorProps('comp-motif', compMotifError)}
+              />
+              <FieldError id="comp-motif">{compMotifError}</FieldError>
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setCompAnnulee(null)} disabled={submitting}>
+                Garder la compensation
+              </Button>
+              <Button type="submit" variant="destructive" disabled={submitting}>
+                {submitting ? 'Annulation…' : 'Annuler la compensation'}
               </Button>
             </DialogFooter>
           </form>

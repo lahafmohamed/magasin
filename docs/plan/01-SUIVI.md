@@ -218,19 +218,19 @@ Vague 1 : 45 défauts rejoués, 35 confirmés, 10 nuancés, 0 faux. Vague 2 : 48
 2. Vente au kilo ou au litre dès le premier client alimentaire ?
 3. Sous le prix plancher : bloquer sauf accord du gérant, ou avertir ?
 4. Prix saisis TTC ou HT pour un client assujetti à la TVA ?
-5. Une caisse par magasin, ou un tiroir par caissier ?
+5. Une caisse par magasin, ou un tiroir par caissier ? → **Une caisse par boutique** (2026-12-10).
 6. Le vendeur peut-il vendre à crédit seul, dans la limite du plafond ? (fiche 06 : oui, dans le plafond posé par le gérant)
-7. Référence mobile money : facultative, ou obligatoire au-dessus d'un montant ?
+7. Référence mobile money : facultative, ou obligatoire au-dessus d'un montant ? → **Facultative**, sans seuil (2026-12-10).
 8. Le vendeur peut-il annuler sa propre facture du jour ?
 9. Article présent en rayon mais à zéro dans l'ERP : refuser, ou laisser le gérant forcer ?
 10. Garde-t-on la comptabilité ? (fiche 22 et contre-expertise : oui, cachée au commerçant, calcul juste et export pour le cabinet)
 11. Le dépôt ajuste-t-il le stock, ou compte-t-il seulement ?
 12. Combien de niveaux de prix au départ ? (proposé : trois)
-13. Acompte d'un client : déduit automatiquement d'une nouvelle facture (décision d'octobre), ou seulement proposé ?
-14. Garde-t-on la compensation client/fournisseur ? (fiche 18 : oui, réduite ; elle n'est juste qu'après 16-A)
-15. Clôture de caisse à l'aveugle (le caissier ne voit pas l'attendu) pour tous ?
-16. Plafond d'une sortie d'argent sans accord du gérant (proposé : 25 000 F) et écart de caisse maximum (proposé : 5 000 F) ?
-17. Un manquant de caisse : simple constat, ou dette du caissier ?
+13. Acompte d'un client : déduit automatiquement d'une nouvelle facture (décision d'octobre), ou seulement proposé ? → **Proposé**, jamais déduit d'office (2026-12-10) ; remplace la décision d'octobre.
+14. Garde-t-on la compensation client/fournisseur ? (fiche 18 : oui, réduite ; elle n'est juste qu'après 16-A) → **Oui, réduite** (2026-12-10) : lot 04-J.
+15. Clôture de caisse à l'aveugle (le caissier ne voit pas l'attendu) pour tous ? → **Oui, pour tous** (2026-12-10) ; s'applique à 08-C étape 2, hors de l'étape 6.
+16. Plafond d'une sortie d'argent sans accord du gérant (proposé : 25 000 F) et écart de caisse maximum (proposé : 5 000 F) ? → **Oui : 25 000 F et 5 000 F** (2026-12-10).
+17. Un manquant de caisse : simple constat, ou dette du caissier ? → **Simple constat** (2026-12-10 ; réponse « shortage », lue comme la proposition : le manquant est constaté, pas mis à la charge du caissier).
 18. Le vendeur peut-il saisir une dépense ?
 19. Salaire en dépense : on enregistre ce qui est payé, ou ce qui est dû ?
 20. Titre imprimé du devis : « Facture proforma » ou « Devis » ?
@@ -243,7 +243,7 @@ Vague 1 : 45 défauts rejoués, 35 confirmés, 10 nuancés, 0 faux. Vague 2 : 48
 27. Un seul écran « Achat » pour la boutique (réception, facture et paiement en une fois), commande fournisseur cachée hors grossiste et informatique ?
 28. Acompte fournisseur : rattaché à une commande et proposé à la facture, comme pour le client (question 13) ?
 29. Rapprochement commande, réception, facture : le garder, le réduire à un avertissement, ou le retirer ?
-30. Le caissier peut-il payer un fournisseur ou un livreur depuis le tiroir, sous un plafond ? Le vendeur peut-il recevoir une livraison ?
+30. Le caissier peut-il payer un fournisseur ou un livreur depuis le tiroir, sous un plafond ? Le vendeur peut-il recevoir une livraison ? → **Oui** aux deux (2026-12-10).
 31. Carton abîmé à l'arrivée : toujours refusé, ou gardé pour une vente au rabais ? Un surplus (45 livrés pour 43) est-il accepté ?
 32. Frais d'approche (transport, douane) répartis selon la valeur ou la quantité ? Prix d'achat en dollars dès le premier client informatique ?
 33. Date de péremption dès le premier client alimentaire ? Retour fournisseur dès le premier mois ?

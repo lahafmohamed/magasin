@@ -6,7 +6,7 @@ import app from '../server';
 import pool from '../db/connection';
 import { FactureService } from './FactureService';
 import { costedStockIn } from './StockCostingService';
-import { TestDB } from '../test/helpers';
+import { TestDB, assurerCaissesOuvertes } from '../test/helpers';
 
 const factureService = new FactureService();
 const VERIFIER = path.join(__dirname, '../../scripts/verifier-base.mjs');
@@ -123,6 +123,8 @@ describe('Avoirs : rembourser ce qui est payé, déduire ce qui est dû (lot 05-
     );
     locationId = loc.id;
     tiersId = await TestDB.createTestClient({ nom: `Client 05-B ${suffix}` });
+    // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+    await assurerCaissesOuvertes();
   });
 
   afterAll(async () => {
@@ -433,21 +435,22 @@ describe('Avoirs : rembourser ce qui est payé, déduire ce qui est dû (lot 05-
     const remb = await rembourser(avoirId, { montant: 30000, reste_lu: 40000 });
     expect(remb.status, JSON.stringify(remb.body)).toBe(201);
 
+    // Lot 08-D : un paiement par virement est dans la caisse — son montant ne
+    // se modifie plus (il se supprime et se ressaisit) ; baisser ou corriger : 409.
     const baisse = await request(app).put(`/api/paiements/${paiementId}`).set(auth()).send({ montant: 20000 });
     expect(baisse.status, JSON.stringify(baisse.body)).toBe(409);
-    expect(baisse.body.code).toBe('ARGENT_DEJA_RENDU');
-    expect(plain(baisse.body.error)).toContain(numero);
-    expect(plain(baisse.body.error)).toContain('30 000 FCFA');
-    expect(plain(baisse.body.error)).toContain(f.numero);
 
     const suppr = await request(app).delete(`/api/paiements/${paiementId}`).set(auth());
     expect(suppr.status, JSON.stringify(suppr.body)).toBe(409);
     expect(suppr.body.code).toBe('ARGENT_DEJA_RENDU');
+    expect(plain(suppr.body.error)).toContain(numero);
+    expect(plain(suppr.body.error)).toContain('30 000 FCFA');
+    expect(plain(suppr.body.error)).toContain(f.numero);
     expect(await etatFacture(f.id)).toEqual({ paye: 40000, reste: 0, statut: 'payee' });
 
     const correction = await request(app).put(`/api/paiements/${paiementId}`).set(auth()).send({ montant: 35000 });
-    expect(correction.status, JSON.stringify(correction.body)).toBe(200);
-    expect(await etatFacture(f.id)).toMatchObject({ paye: 35000, reste: 5000 });
+    expect(correction.status, JSON.stringify(correction.body)).toBe(409);
+    expect(await etatFacture(f.id)).toEqual({ paye: 40000, reste: 0, statut: 'payee' });
   });
 
   it('annuler l’avoir défait ses déductions ; la facture qu’il a soldée ne s’annule pas avant lui', async () => {

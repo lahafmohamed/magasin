@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { PaiementController } from '../controllers/PaiementController';
 import { validateBody } from '../middleware/validation';
-import { createPaiementSchema, updatePaiementSchema } from '../validation/schemas';
+import { changerModePaiementSchema, createPaiementSchema, updatePaiementSchema } from '../validation/schemas';
 import { authenticate, authorize } from '../middleware/auth';
 
 const router = Router();
@@ -29,6 +29,9 @@ router.put('/:id', authorize(MANAGERS), validateBody(updatePaiementSchema), Paie
 
 // Delete a payment (admin only)
 router.delete('/:id', authorize(['admin']), PaiementController.delete);
+
+// Lot 08-K : changer le mode d'un paiement (gérant, admin), motif obligatoire.
+router.post('/:id/changer-mode', authorize(MANAGERS), validateBody(changerModePaiementSchema), PaiementController.changerMode);
 
 // Create standalone payment
 router.post('/', authorize(SALES), validateBody(createPaiementSchema), PaiementController.create);

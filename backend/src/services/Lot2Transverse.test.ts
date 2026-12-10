@@ -113,11 +113,22 @@ describe('Lot 2 — transverse', () => {
       const { rows: [mvt] } = await pool.query('SELECT solde_apres FROM mouvements_caisse WHERE id = $1', [fiche.body.data.mouvement_caisse_id]);
       expect(Number(fiche.body.data.solde_caisse_apres)).toBe(Number(mvt.solde_apres));
 
-      const virement = await depense({ magasin_id: magasinFerme, montant: 2000, methode_paiement: 'virement' });
+      // Lot 08-D : une dépense par virement sort aussi de la caisse ouverte —
+      // caisse fermée, refusée (409) ; caisse ouverte, rattachée à la session.
+      const refusee = await depense({ magasin_id: magasinFerme, montant: 2000, methode_paiement: 'virement' });
+      expect(refusee.status, JSON.stringify(refusee.body)).toBe(409);
+      expect(refusee.body.code).toBe('CAISSE_FERMEE');
+      expect(refusee.body.error).toContain(magasinFermeNom);
+      const virement = await depense({ magasin_id: magasinOuvert, montant: 2000, methode_paiement: 'virement' });
       expect(virement.status, JSON.stringify(virement.body)).toBe(201);
       const fiche2 = await request(app).get(`/api/depenses/${virement.body.data.id}`).set(auth());
       expect(fiche2.status).toBe(200);
-      expect(fiche2.body.data).toMatchObject({ session_caisse_id: null, session_statut: null, createur_nom: adminNom });
+      expect(fiche2.body.data).toMatchObject({ session_caisse_id: sessionOuverte, session_statut: 'ouverte', createur_nom: adminNom });
+      const { rows: mvtVirement } = await pool.query(
+        'SELECT methode_paiement, type, montant FROM mouvements_caisse WHERE id = $1',
+        [fiche2.body.data.mouvement_caisse_id]
+      );
+      expect(mvtVirement).toEqual([{ methode_paiement: 'virement', type: 'decaissement', montant: '2000.00' }]);
     });
 
     it('une dépense d’une période close ne se modifie ni ne se supprime, et rien ne s’y déplace', async () => {
@@ -128,9 +139,10 @@ describe('Lot 2 — transverse', () => {
       const debut = iso(new Date(an, mois - 1, 1));
       const fin = iso(new Date(an, mois, 0));
 
-      const ancienne = await depense({ magasin_id: magasinFerme, montant: 3000, methode_paiement: 'virement', date_depense: iso(moisClos) });
+      // Lot 08-D : une dépense par virement sort de la caisse ouverte de sa boutique.
+      const ancienne = await depense({ magasin_id: magasinOuvert, montant: 3000, methode_paiement: 'virement', date_depense: iso(moisClos) });
       expect(ancienne.status, JSON.stringify(ancienne.body)).toBe(201);
-      const recente = await depense({ magasin_id: magasinFerme, montant: 3500, methode_paiement: 'virement' });
+      const recente = await depense({ magasin_id: magasinOuvert, montant: 3500, methode_paiement: 'virement' });
       expect(recente.status, JSON.stringify(recente.body)).toBe(201);
 
       const { rows: avant } = await pool.query(
@@ -184,12 +196,23 @@ describe('Lot 2 — transverse', () => {
 
     it('client : un virement se rembourse caisse fermée, sans mouvement de tiroir ; les espèces restent refusées', async () => {
       const tiersId = await nouveauClient('virement');
+      // Lot 04-E : l'acompte par virement entre dans la caisse ouverte de sa
+      // boutique ; la caisse est fermée ensuite, avant le remboursement.
+      const { rows: [session] } = await pool.query(
+        `INSERT INTO sessions_caisse (magasin_id, ouverte_par_user_id, fond_initial, statut)
+         VALUES ($1, (SELECT id FROM utilisateurs WHERE username = 'admin'), 0, 'ouverte') RETURNING id`,
+        [magasinFerme]
+      );
       const cree = await request(app)
         .post(`/api/tiers/${tiersId}/acomptes-client`)
         .set(auth())
         .send({ montant: 10000, methode_paiement: 'virement', magasin_id: magasinFerme });
       expect(cree.status, JSON.stringify(cree.body)).toBe(201);
       const acompteId = cree.body.data.id;
+      await pool.query(
+        `UPDATE sessions_caisse SET statut = 'cloturee', date_cloture = CURRENT_TIMESTAMP, fond_final_compte = 0 WHERE id = $1`,
+        [session.id]
+      );
 
       // Espèces : la caisse de la boutique est fermée — 409, rien d'écrit.
       const especes = await request(app).post(`/api/acomptes/${acompteId}/refund`).set(auth()).send({ montant: 4000, methode_paiement: 'espece' });
@@ -206,7 +229,9 @@ describe('Lot 2 — transverse', () => {
       ({ rows: [ac] } = await pool.query('SELECT montant_restant, montant_rembourse FROM acomptes_clients WHERE id = $1', [acompteId]));
       expect(Number(ac.montant_restant)).toBe(6000);
       expect(Number(ac.montant_rembourse)).toBe(4000);
-      expect(await mouvementsDe('acompte', acompteId)).toEqual([]);
+      // Seul le mouvement d'entrée de l'acompte (caisse alors ouverte) : le
+      // remboursement caisse fermée n'en écrit pas (décision en attente).
+      expect(await mouvementsDe('acompte', acompteId)).toEqual([{ type: 'encaissement', methode_paiement: 'virement' }]);
       const { rows: ligne } = await pool.query(
         `SELECT montant_debit FROM compte_client_lignes WHERE tiers_id = $1 AND document_numero = $2`,
         [tiersId, `REMB-ACO-${acompteId}`]
@@ -231,17 +256,27 @@ describe('Lot 2 — transverse', () => {
       expect(mvts.reduce((s, m) => s + Number(m.debit) - Number(m.credit), 0)).toBe(solde);
     });
 
-    it('client sans magasin : les espèces sont refusées avec une raison, le virement passe', async () => {
+    it('client sans magasin (ancien acompte) : les espèces sont refusées avec une raison, le Wave passe', async () => {
       const tiersId = await nouveauClient('sans-magasin');
-      const cree = await request(app).post(`/api/tiers/${tiersId}/acomptes-client`).set(auth()).send({ montant: 5000, methode_paiement: 'mobile_money' });
-      expect(cree.status, JSON.stringify(cree.body)).toBe(201);
-      const acompteId = cree.body.data.id;
+      // Lot 04-E : un acompte neuf a toujours sa boutique ; seul un ancien
+      // acompte (d'avant le lot) peut n'en avoir aucune — écrit ici en SQL.
+      const { rows: [ancien] } = await pool.query(
+        `INSERT INTO acomptes_clients (tiers_id, montant, montant_restant, methode_paiement, statut)
+         VALUES ($1, 5000, 5000, 'mobile_money', 'disponible') RETURNING id`,
+        [tiersId]
+      );
+      await pool.query(
+        `INSERT INTO compte_client_lignes (tiers_id, type_operation, document_id, document_numero, montant_debit, montant_credit)
+         VALUES ($1, 'acompte', $2, $3, 0, 5000)`,
+        [tiersId, ancien.id, `ACO-${ancien.id}`]
+      );
+      const acompteId = ancien.id;
 
       const especes = await request(app).post(`/api/acomptes/${acompteId}/refund`).set(auth()).send({ montant: 5000, methode_paiement: 'espece' });
       expect(especes.status).toBe(422);
       expect(especes.body.error).toMatch(/rattaché à aucun magasin/);
 
-      const mobile = await request(app).post(`/api/acomptes/${acompteId}/refund`).set(auth()).send({ montant: 5000, methode_paiement: 'mobile_money' });
+      const mobile = await request(app).post(`/api/acomptes/${acompteId}/refund`).set(auth()).send({ montant: 5000, methode_paiement: 'wave' });
       expect(mobile.status, JSON.stringify(mobile.body)).toBe(201);
       expect(mobile.body).toMatchObject({ nouveau_restant: 0, statut: 'rembourse', mouvement_caisse_id: null });
     });
@@ -265,12 +300,23 @@ describe('Lot 2 — transverse', () => {
 
     it('fournisseur : un chèque se rembourse caisse fermée ; les espèces restent refusées', async () => {
       const tiersId = await nouveauFournisseur('cheque');
+      // Lot 18-B : l'acompte par virement sort de la caisse ouverte de sa
+      // boutique ; la caisse est fermée ensuite, avant le remboursement.
+      const { rows: [session] } = await pool.query(
+        `INSERT INTO sessions_caisse (magasin_id, ouverte_par_user_id, fond_initial, statut)
+         VALUES ($1, (SELECT id FROM utilisateurs WHERE username = 'admin'), 0, 'ouverte') RETURNING id`,
+        [magasinFerme]
+      );
       const cree = await request(app)
         .post(`/api/tiers/${tiersId}/acomptes-fournisseur`)
         .set(auth())
         .send({ montant: 20000, methode_paiement: 'virement', magasin_id: magasinFerme });
       expect(cree.status, JSON.stringify(cree.body)).toBe(201);
       const acompteId = cree.body.data.id;
+      await pool.query(
+        `UPDATE sessions_caisse SET statut = 'cloturee', date_cloture = CURRENT_TIMESTAMP, fond_final_compte = 0 WHERE id = $1`,
+        [session.id]
+      );
 
       const especes = await request(app).post(`/api/acomptes/fournisseur/${acompteId}/refund`).set(auth()).send({ montant: 5000, methode_paiement: 'espece' });
       expect(especes.status, JSON.stringify(especes.body)).toBe(409);
@@ -284,7 +330,9 @@ describe('Lot 2 — transverse', () => {
       ({ rows: [ac] } = await pool.query('SELECT montant_restant, montant_rembourse FROM acomptes_fournisseur WHERE id = $1', [acompteId]));
       expect(Number(ac.montant_restant)).toBe(15000);
       expect(Number(ac.montant_rembourse)).toBe(5000);
-      expect(await mouvementsDe('acompte_fournisseur', acompteId)).toEqual([]);
+      // Seul le décaissement du versement (caisse alors ouverte) ; le
+      // remboursement caisse fermée n'écrit rien (décision en attente).
+      expect(await mouvementsDe('acompte_fournisseur', acompteId)).toEqual([{ type: 'decaissement', methode_paiement: 'virement' }]);
     });
   });
 

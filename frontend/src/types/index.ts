@@ -98,7 +98,7 @@ export interface Paiement {
   facture_id: number;
   montant: number;
   /** `avoir` : déduction d'un avoir (lot 05-B), écrite par le serveur, jamais saisie. */
-  methode_paiement: 'espece' | 'carte' | 'cheque' | 'virement' | 'mobile_money' | 'orange_money' | 'mtn_money' | 'wave' | 'avoir';
+  methode_paiement: 'espece' | 'carte' | 'cheque' | 'virement' | 'mobile_money' | 'orange_money' | 'mtn_money' | 'wave' | 'moov_money' | 'avoir';
   date_paiement: string;
   reference: string | null;
   notes: string | null;
@@ -227,7 +227,7 @@ import { PAYMENT_METHOD_LABELS, type PaymentMethod } from '../utils/paymentMetho
 /**
  * Display metadata for every method a payment row can carry.
  *
- * Covers all eight selectable methods plus `acompte` and `avoir`, which are
+ * Covers every method (the legacy `mobile_money` included) plus `acompte` and `avoir`, which are
  * display-only: they label a payment sourced from an advance application or
  * the deduction of a credit note (lot 05-B), never something a user can pick. Build selectable option lists from `PAYMENT_METHOD_OPTIONS`
  * in utils/paymentMethod, not from this map's keys.
@@ -251,6 +251,7 @@ export const METHODES_PAIEMENT: Record<
   wave: { label: PAYMENT_METHOD_LABELS.wave, Icon: Smartphone },
   orange_money: { label: PAYMENT_METHOD_LABELS.orange_money, Icon: Smartphone },
   mtn_money: { label: PAYMENT_METHOD_LABELS.mtn_money, Icon: Smartphone },
+  moov_money: { label: PAYMENT_METHOD_LABELS.moov_money, Icon: Smartphone },
 };
 
 export const FALLBACK_PAIEMENT_ICON: LucideIcon = Wallet;

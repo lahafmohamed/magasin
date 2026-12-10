@@ -52,7 +52,14 @@ import { cn } from '@/lib/utils';
 import { useRouteAccess } from '@/hooks/useRouteAccess';
 import { getErrorMessage } from '@/utils/errors';
 import { formatCurrency, formatDate, formatNumber, formatPercent, toNumber } from '@/utils/format';
-import { formatPaymentMethod, paymentMethodHue } from '@/utils/paymentMethod';
+import {
+  formatPaymentMethod,
+  PAYMENT_METHOD_OPTIONS,
+  paymentMethodHue,
+  paymentMethodPhrase,
+  type PaymentMethod,
+} from '@/utils/paymentMethod';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { arrondiFranc, lineGross } from '@/utils/salesPrice';
 
 interface LigneFacture extends FactureLigne {
@@ -143,10 +150,6 @@ export default function FactureDetail() {
   const [acomptesDispo, setAcomptesDispo] = useState<AcompteDisponible[]>([]);
   const [soldeFourn, setSoldeFourn] = useState(0);
 
-  const [showCompensationModal, setShowCompensationModal] = useState(false);
-  const [compensationMontant, setCompensationMontant] = useState('');
-  const [compensationError, setCompensationError] = useState<string | null>(null);
-  const [compensationLoading, setCompensationLoading] = useState(false);
 
   const [acompteToApply, setAcompteToApply] = useState<AcompteDisponible | null>(null);
   const [applyMontant, setApplyMontant] = useState('');
@@ -272,7 +275,45 @@ export default function FactureDetail() {
         }`;
     const recuId = result.direct_paiement_id;
     toast.success(message, recuId ? { action: { label: 'Imprimer le reçu', onClick: () => void downloadRecu(recuId) } } : undefined);
+    if (result.avertissement) toast.warning(result.avertissement);
     await loadFacture();
+  };
+
+  // Lot 08-K : changer le mode d'un paiement (gérant, admin), motif obligatoire.
+  const [modeAChanger, setModeAChanger] = useState<Paiement | null>(null);
+  const [nouveauMode, setNouveauMode] = useState<PaymentMethod | ''>('');
+  const [motifMode, setMotifMode] = useState('');
+  const [modeError, setModeError] = useState<string | null>(null);
+  const [modeLoading, setModeLoading] = useState(false);
+
+  const ouvrirChangerMode = (paiement: Paiement) => {
+    setModeAChanger(paiement);
+    setNouveauMode('');
+    setMotifMode('');
+    setModeError(null);
+  };
+
+  const handleChangerMode = async () => {
+    if (!modeAChanger) return;
+    if (!nouveauMode) {
+      setModeError('Choisissez le bon mode de paiement.');
+      return;
+    }
+    if (motifMode.trim().length < 3) {
+      setModeError('Indiquez pourquoi le mode change.');
+      return;
+    }
+    setModeLoading(true);
+    try {
+      const res = await paiementService.changerMode(modeAChanger.id, { methode_paiement: nouveauMode, motif: motifMode.trim() });
+      toast.success(res.message || 'Mode de paiement corrigé');
+      setModeAChanger(null);
+      await loadFacture();
+    } catch (err) {
+      setModeError(getErrorMessage(err, 'Impossible de changer le mode. Réessayez.'));
+    } finally {
+      setModeLoading(false);
+    }
   };
 
   const handleDeletePayment = async (paiement: Paiement) => {
@@ -294,46 +335,6 @@ export default function FactureDetail() {
   };
 
   const maxCompensable = Math.min(remainingDue, soldeFourn);
-
-  const openCompensation = () => {
-    setCompensationMontant(String(Math.floor(maxCompensable)));
-    setCompensationError(null);
-    setShowCompensationModal(true);
-  };
-
-  const handleCompensation = async () => {
-    if (!facture) return;
-    const tiersId = facture.tiers_id ?? facture.client_id;
-    const montant = Number(compensationMontant);
-    if (!compensationMontant || !Number.isFinite(montant) || montant <= 0) {
-      setCompensationError('Saisissez un montant supérieur à 0 FCFA.');
-      return;
-    }
-    if (!Number.isInteger(montant)) {
-      setCompensationError('Saisissez un montant en francs entiers, sans centimes.');
-      return;
-    }
-    if (montant > maxCompensable + 0.005) {
-      setCompensationError(`Le montant dépasse le maximum compensable (${formatCurrency(maxCompensable)}).`);
-      return;
-    }
-    if (!tiersId) return;
-    setCompensationLoading(true);
-    try {
-      await tiersService.createCompensation(tiersId, {
-        date_compensation: new Date().toISOString().split('T')[0],
-        montant,
-        notes: `Compensation sur facture ${facture.numero_facture}`,
-      });
-      toast.success(`Compensation de ${formatCurrency(montant)} enregistrée sur la facture ${facture.numero_facture}`);
-      setShowCompensationModal(false);
-      await loadFacture();
-    } catch (e) {
-      setCompensationError(getErrorMessage(e, 'Impossible d’enregistrer la compensation. Réessayez.'));
-    } finally {
-      setCompensationLoading(false);
-    }
-  };
 
   const acompteMaxApply = acompteToApply ? Math.min(restantAcompte(acompteToApply), remainingDue) : 0;
 
@@ -462,6 +463,8 @@ export default function FactureDetail() {
   const profit = total - totalCost;
   const marginPercentage = total > 0 ? (profit / total) * 100 : 0;
   const showCompensation = isManager && soldeFourn > 0 && isOpenForPayment;
+  const contactId = facture?.tiers_id ?? facture?.client_id ?? null;
+  const compensationHref = contactId && canOpen(`/tiers/${contactId}`) ? `/tiers/${contactId}?compensation=1` : null;
   // Lot 03-B : prix, remise et net, ligne par ligne ; les totaux reprennent les
   // montants enregistrés (sous-total, remise sur le total d'une facture
   // ancienne ou arrondie au franc par la migration 130, total).
@@ -679,12 +682,16 @@ export default function FactureDetail() {
             <p className="text-sm">
               Ce client est aussi votre fournisseur : vous lui devez{' '}
               <Money value={soldeFourn} className="font-medium" />. Vous pouvez compenser jusqu’à{' '}
-              <Money value={maxCompensable} className="font-medium" /> sur cette facture.
+              <Money value={maxCompensable} className="font-medium" /> sur cette facture, en la choisissant sur la fiche du
+              contact.
             </p>
           </div>
-          <Button variant="outline" size="touch" className="shrink-0 self-start sm:self-auto" onClick={openCompensation}>
-            Compenser
-          </Button>
+          {/* Lot 04-J : la compensation se fait sur la fiche du contact, factures choisies des deux côtés. */}
+          {compensationHref && (
+            <Link to={compensationHref} className={cn(buttonVariants({ variant: 'outline', size: 'touch' }), 'shrink-0 self-start sm:self-auto')}>
+              Compenser depuis la fiche du contact
+            </Link>
+          )}
         </div>
       )}
 
@@ -755,6 +762,7 @@ export default function FactureDetail() {
           <PaymentHistory
             paiements={paiements}
             onDelete={isAdmin ? handleDeletePayment : undefined}
+            onChangerMode={isManager && !isCancelled ? ouvrirChangerMode : undefined}
             reports={{
               excedent_reporte: facture.excedent_reporte,
               recu_par_report: facture.recu_par_report,
@@ -770,9 +778,8 @@ export default function FactureDetail() {
           <CardHeader>
             <CardTitle>Acomptes disponibles</CardTitle>
             <CardDescription>
-              {formatCurrency(acomptesTotal)} versés d’avance par ce client. Pour les déduire de cette facture,
-              utilisez « Appliquer ». Sinon, ils régleront automatiquement ses factures les plus anciennes lors de
-              sa prochaine facture, de son prochain avoir ou de la prochaine compensation.
+              {formatCurrency(acomptesTotal)} versés d’avance par ce client. Ils restent sur son compte tant que
+              vous ne les appliquez pas : « Appliquer l’acompte » déduit de cette facture le montant que vous choisissez.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -809,7 +816,7 @@ export default function FactureDetail() {
                               onClick={() => openApplyAcompte(a)}
                               aria-label={`Appliquer l’acompte n° ${a.id} à la facture`}
                             >
-                              Appliquer
+                              Appliquer l’acompte
                             </Button>
                           </div>
                         </TableCell>
@@ -848,71 +855,63 @@ export default function FactureDetail() {
 
       <AttachmentPanel entityType="facture" entityId={facture.id} />
 
-      {/* Compensation client / fournisseur */}
+      {/* Lot 08-K : changer le mode d'un paiement, sans rien effacer. */}
       <Dialog
-        open={showCompensationModal}
+        open={modeAChanger !== null}
         onOpenChange={(open) => {
-          if (!compensationLoading) setShowCompensationModal(open);
+          if (!open && !modeLoading) setModeAChanger(null);
         }}
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>Compenser avec ce que vous devez à ce fournisseur</DialogTitle>
+            <DialogTitle>Changer le mode de paiement</DialogTitle>
             <DialogDescription>
-              Le montant sera déduit à la fois de ce que le client vous doit sur cette facture et de ce que vous lui
-              devez comme fournisseur
+              Paiement de <Money value={modeAChanger?.montant} /> enregistré {paymentMethodPhrase(modeAChanger?.methode_paiement)}. La
+              caisse garde la trace : l’ancien mouvement est contre-passé, ou corrigé dans la caisse ouverte si la journée est close
             </DialogDescription>
           </DialogHeader>
-          <dl className="grid grid-cols-2 gap-3 text-sm">
-            <div>
-              <dt className="text-xs text-muted-foreground">Reste dû sur la facture</dt>
-              <dd className="mt-0.5 font-medium">
-                <Money value={remainingDue} />
-              </dd>
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="mode-nouveau">Bon mode de paiement</Label>
+              <Select value={nouveauMode || undefined} onValueChange={(v) => setNouveauMode(v as PaymentMethod)}>
+                <SelectTrigger id="mode-nouveau">
+                  <SelectValue placeholder="Choisir" />
+                </SelectTrigger>
+                <SelectContent>
+                  {PAYMENT_METHOD_OPTIONS.filter((o) => o.value !== modeAChanger?.methode_paiement).map((o) => (
+                    <SelectItem key={o.value} value={o.value}>
+                      {o.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">Ce que vous devez à ce fournisseur</dt>
-              <dd className="mt-0.5 font-medium">
-                <Money value={soldeFourn} />
-              </dd>
+            <div className="space-y-1.5">
+              <Label htmlFor="mode-motif">Motif</Label>
+              <Input
+                id="mode-motif"
+                value={motifMode}
+                onChange={(e) => {
+                  setMotifMode(e.target.value);
+                  setModeError(null);
+                }}
+                placeholder="Ex. : le client a payé par Wave"
+                maxLength={500}
+              />
             </div>
-          </dl>
-          <div className="space-y-1.5">
-            <Label htmlFor="compensation-montant">Montant à compenser</Label>
-            <Input
-              id="compensation-montant"
-              type="number"
-              inputMode="numeric"
-              value={compensationMontant}
-              onChange={(e) => {
-                setCompensationMontant(e.target.value);
-                setCompensationError(null);
-              }}
-              min={1}
-              max={maxCompensable}
-              step={1}
-              {...fieldErrorProps('compensation-montant', compensationError)}
-              aria-describedby={['compensation-montant-help', compensationError ? 'compensation-montant-error' : null]
-                .filter(Boolean)
-                .join(' ')}
-            />
-            <p id="compensation-montant-help" className="text-xs text-muted-foreground tabular-nums">
-              Maximum : {formatCurrency(maxCompensable)}
-            </p>
-            <FieldError id="compensation-montant">{compensationError}</FieldError>
+            {modeError && (
+              <p role="alert" className="text-sm text-danger-700">
+                {modeError}
+              </p>
+            )}
           </div>
           <DialogFooter className="gap-2 sm:gap-0">
-            <Button
-              variant="outline"
-              size="touch"
-              onClick={() => setShowCompensationModal(false)}
-              disabled={compensationLoading}
-            >
+            <Button variant="outline" size="touch" onClick={() => setModeAChanger(null)} disabled={modeLoading}>
               Annuler
             </Button>
-            <Button size="touch" onClick={handleCompensation} disabled={compensationLoading} className="gap-2">
-              {compensationLoading && <Spinner />}
-              Compenser {formatCurrency(Number(compensationMontant) || 0)}
+            <Button size="touch" onClick={handleChangerMode} disabled={modeLoading} className="gap-2">
+              {modeLoading && <Spinner />}
+              Changer le mode
             </Button>
           </DialogFooter>
         </DialogContent>

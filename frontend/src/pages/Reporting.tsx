@@ -14,7 +14,7 @@ import {
   YAxis,
 } from 'recharts';
 import { toast } from 'sonner';
-import { reportService, stockLocationService } from '@/services/api';
+import { reportService, stockLocationService, type ChiffresPeriode } from '@/services/api';
 import { PageShell } from '@/components/ui/page-shell';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { DatePicker } from '@/components/ui/date-picker';
@@ -22,6 +22,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Money } from '@/components/ui/money';
+import { Tag } from '@/components/ui/tag';
 import { StatGrid, StatTile } from '@/components/ui/stat-tile';
 import { KeyValue, KeyValueList } from '@/components/ui/key-value';
 import { Pagination } from '@/components/ui/pagination';
@@ -34,6 +35,7 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { Skeleton, TableSkeleton } from '@/components/ui/skeleton';
 import { Spinner } from '@/components/ui/loading';
 import { getErrorMessage } from '@/utils/errors';
+import { formatPaymentMethod, paymentMethodHue } from '@/utils/paymentMethod';
 import { downloadCsv } from '@/utils/csv';
 import { formatCurrency, formatNumber, formatPercent, toNumber } from '@/utils/format';
 import { RECEIVABLE_BUCKETS, type ReceivableBucket, type ReceivableRow } from '@/utils/receivables';
@@ -105,6 +107,10 @@ interface PeriodData {
   categories: CategorySales[];
   products: ProductPerformance[];
   margins: MarginsReport | null;
+  /** Lot 23-C : l'argent de la période (une seule définition, `GET /reports/chiffres`). */
+  chiffres: ChiffresPeriode | null;
+  /** Son échec ne cache pas le reste de la période : la carte le dit seule. */
+  chiffresError: unknown;
 }
 
 interface ReceivableLocation {
@@ -265,11 +271,15 @@ export default function Reporting() {
     setPeriodError(null);
     const params = { date_debut: dateDebut, date_fin: dateFin };
     try {
-      const [pnl, categories, products, margins] = await Promise.all([
+      const [pnl, categories, products, margins, chiffres] = await Promise.all([
         reportService.getPnl(params),
         reportService.getSalesByCategory(params),
         reportService.getProductPerformance({ ...params, limit: 10 }),
         reportService.getMargins(params),
+        reportService.getChiffres(params).then(
+          (data) => ({ data, error: null as unknown }),
+          (error: unknown) => ({ data: null, error })
+        ),
       ]);
       if (req !== periodReq.current) return; // dates modifiées entre-temps
       setPeriod({
@@ -277,6 +287,8 @@ export default function Reporting() {
         categories: asArray<CategorySales>(categories),
         products: asArray<ProductPerformance>(products),
         margins: (margins ?? null) as MarginsReport | null,
+        chiffres: chiffres.data,
+        chiffresError: chiffres.error,
       });
     } catch (err) {
       if (req !== periodReq.current) return;
@@ -756,6 +768,71 @@ export default function Reporting() {
                     </KeyValueList>
                   ) : (
                     <EmptyState compact title="Compte de résultat indisponible" description="Aucune donnée pour cette période" />
+                  )}
+                </CardContent>
+              </Card>
+
+              {/* Lot 23-C : l'argent de la période, avec les définitions de l'accueil
+                  et de la caisse (reçu des clients à sa date, sans les acomptes
+                  appliqués, les avoirs déduits ni les compensations). */}
+              <Card>
+                <CardHeader>
+                  <CardTitle>Argent de la période</CardTitle>
+                  <CardDescription>Reçu des clients à sa date, rendu, dépensé, et ce qui reste dû sur les ventes</CardDescription>
+                </CardHeader>
+                <CardContent>
+                  {period?.chiffresError ? (
+                    <QueryErrorState
+                      error={period.chiffresError}
+                      title="Impossible de charger l’argent de la période"
+                      onRetry={() => void loadPeriod()}
+                      className="py-4"
+                    />
+                  ) : period?.chiffres ? (
+                    <div className="space-y-4">
+                      <KeyValueList columns={2} className="lg:grid-cols-4">
+                        <KeyValue label="Encaissé" numeric>
+                          <Money value={period.chiffres.encaisse.total} emphasis />
+                        </KeyValue>
+                        <KeyValue label="Remboursé aux clients" numeric>
+                          <Money value={period.chiffres.rembourse.total} emphasis />
+                          {period.chiffres.rembourse.acomptes > 0 && period.chiffres.rembourse.avoirs > 0 && (
+                            <span className="mt-0.5 block text-xs font-normal text-muted-foreground">
+                              Acomptes <Money value={period.chiffres.rembourse.acomptes} />, avoirs{' '}
+                              <Money value={period.chiffres.rembourse.avoirs} />
+                            </span>
+                          )}
+                        </KeyValue>
+                        <KeyValue label="Dépenses payées" numeric>
+                          <Money value={period.chiffres.sorti.depenses} emphasis />
+                        </KeyValue>
+                        <KeyValue label="Vendu à crédit" numeric>
+                          <Money value={period.chiffres.vendu_a_credit} emphasis />
+                          <span className="mt-0.5 block text-xs font-normal text-muted-foreground">
+                            Reste dû aujourd’hui sur les ventes de la période
+                          </span>
+                        </KeyValue>
+                      </KeyValueList>
+                      {period.chiffres.encaisse.par_mode.length > 0 ? (
+                        <ul className="space-y-1.5 border-t pt-3" aria-label="Encaissé par mode de paiement">
+                          {period.chiffres.encaisse.par_mode.map((m) => (
+                            <li key={m.methode_paiement} className="flex items-center justify-between gap-3 text-sm">
+                              <span className="inline-flex flex-wrap items-center gap-x-2">
+                                <Tag hue={paymentMethodHue(m.methode_paiement)}>{formatPaymentMethod(m.methode_paiement)}</Tag>
+                                <span className="text-xs text-muted-foreground">
+                                  {formatNumber(m.nombre)} {m.nombre > 1 ? 'encaissements' : 'encaissement'}
+                                </span>
+                              </span>
+                              <Money value={m.montant} />
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="border-t pt-3 text-sm text-muted-foreground">Aucun encaissement sur la période</p>
+                      )}
+                    </div>
+                  ) : (
+                    <EmptyState compact title="Argent de la période indisponible" description="Aucune donnée pour cette période" />
                   )}
                 </CardContent>
               </Card>

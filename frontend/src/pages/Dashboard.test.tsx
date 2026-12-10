@@ -20,6 +20,7 @@ vi.mock('../services/api', () => ({
   commandeService: { getStats: vi.fn() },
   paiementService: { getStats: vi.fn() },
   reportService: {
+    getChiffres: vi.fn(),
     getAlerts: vi.fn(),
     getRevenueForecast: vi.fn(),
     getYoYComparison: vi.fn(),
@@ -149,6 +150,7 @@ function primeHappyPath() {
   vi.mocked(produitService.getAll).mockResolvedValue(page([]));
   vi.mocked(commandeService.getStats).mockResolvedValue({ en_attente: '1', validee: '1', expediee: '0', livree: '4' });
   vi.mocked(paiementService.getStats).mockResolvedValue({ par_methode: [], aujourdhui: { nombre: '0', total: '0' } });
+  vi.mocked(reportService.getChiffres).mockResolvedValue(chiffresDuJour([]));
   vi.mocked(reportService.getAlerts).mockResolvedValue({ low_stock: [], overdue_invoices: [], pending_orders: [] });
   vi.mocked(reportService.getRevenueForecast).mockResolvedValue(null);
   vi.mocked(reportService.getYoYComparison).mockResolvedValue(null);
@@ -210,6 +212,26 @@ function cardOf(name: RegExp): HTMLElement {
 /** Lien « Tout voir » d'une carte (le contexte est pour les lecteurs d'écran). */
 function seeAll(context: string) {
   return screen.getByRole('link', { name: new RegExp(`^Tout voir\\s*: ${context}$`) });
+}
+
+/** Lot 23-C : réponse de `GET /reports/chiffres` pour la journée, avec ses encaissements par mode. */
+function chiffresDuJour(parMode: Array<{ methode_paiement: string; nombre: number; montant: number }>) {
+  const total = parMode.reduce((s, m) => s + m.montant, 0);
+  return {
+    date_debut: '2026-12-10',
+    date_fin: '2026-12-10',
+    location_id: null,
+    vendu: 0,
+    nombre_ventes: 0,
+    panier_moyen: null,
+    encaisse: { total, par_mode: parMode },
+    rembourse: { total: 0, acomptes: 0, avoirs: 0 },
+    sorti: { depenses: 0 },
+    vendu_a_credit: 0,
+    cout: 0,
+    marge: 0,
+    taux_marge: null,
+  };
 }
 
 describe('Dashboard — hub gérant / administrateur', () => {
@@ -282,7 +304,7 @@ describe('Dashboard — hub gérant / administrateur', () => {
   });
 
   it('keeps a failed request inside its own card: « Indisponible », never 0', async () => {
-    vi.mocked(paiementService.getStats).mockRejectedValue(new Error('boom'));
+    vi.mocked(reportService.getChiffres).mockRejectedValue(new Error('boom'));
     vi.mocked(factureService.getRevenueTrends).mockResolvedValue([
       { date: daysAgo(0), total: '1114500', count: '3' },
     ]);
@@ -323,13 +345,13 @@ describe('Dashboard — hub gérant / administrateur', () => {
   });
 
   it('shows the payment mix as one bar and a list ranked by amount, with each share', async () => {
-    vi.mocked(paiementService.getStats).mockResolvedValue({
-      par_methode: [
-        { methode_paiement: 'espece', nombre: '4', total: '100000' },
-        { methode_paiement: 'wave', nombre: '19', total: '300000' },
-      ],
-      aujourdhui: { nombre: '0', total: '0' },
-    });
+    // Lot 23-C : l'encaissé du jour vient de `/reports/chiffres`.
+    vi.mocked(reportService.getChiffres).mockResolvedValue(
+      chiffresDuJour([
+        { methode_paiement: 'espece', nombre: 4, montant: 100000 },
+        { methode_paiement: 'wave', nombre: 19, montant: 300000 },
+      ])
+    );
     render(<Dashboard />);
     await settled();
     expect(
@@ -377,14 +399,14 @@ describe('Dashboard — hub gérant / administrateur', () => {
   });
 
   it('labels payment methods from `methode_paiement` / `nombre`', async () => {
-    vi.mocked(paiementService.getStats).mockResolvedValue({
-      par_methode: [{ methode_paiement: 'espece', nombre: '412', total: '186450000' }],
-      aujourdhui: { nombre: '0', total: '0' },
-    });
+    vi.mocked(reportService.getChiffres).mockResolvedValue(
+      chiffresDuJour([{ methode_paiement: 'espece', nombre: 412, montant: 186450000 }])
+    );
     render(<Dashboard />);
     await settled();
     expect(screen.getByText('Espèces')).toBeInTheDocument();
-    expect(screen.getByText('412 paiements')).toBeInTheDocument();
+    // Lot 23-C : la tuile « Encaissé aujourd’hui » et la répartition lisent la même journée.
+    expect(screen.getAllByText('412 paiements')).toHaveLength(2);
   });
 
   it('lot 23-A : prévision sur les mois complets, classement des produits sur 30 jours', async () => {
@@ -416,6 +438,24 @@ describe('Dashboard — hub caissier', () => {
     vi.clearAllMocks();
     auth.role = 'caissier';
     primeHappyPath();
+  });
+
+  it('lists « Encaissé depuis l’ouverture » as client takings, net of cancellations (lot 23-C)', async () => {
+    vi.mocked(caisseService.getSessionActive).mockResolvedValue({
+      ...OPEN_SESSION,
+      par_methode: [
+        // Un paiement de 20 000 supprimé (aller et retour) et un apport de 50 000.
+        { methode_paiement: 'espece', total_encaissements: 700900, total_decaissements: 84900, nb: 11, encaisse_clients: 630900, autres_entrees: 50000, sorties: 64900 },
+        { methode_paiement: 'wave', total_encaissements: 150000, total_decaissements: 0, nb: 1, encaisse_clients: 150000, autres_entrees: 0, sorties: 0 },
+      ],
+    });
+    render(<Dashboard />);
+    await settled();
+    const liste = screen.getByText('Encaissé depuis l’ouverture').parentElement;
+    const texte = liste?.textContent ?? '';
+    expect(texte).toMatch(/630\s900\sFCFA/);
+    expect(texte).toMatch(/150\s000\sFCFA/);
+    expect(texte).not.toMatch(/700\s900/);
   });
 
   it('shows « Ma caisse » with the cash the drawer should hold, and no business analytics', async () => {
@@ -488,7 +528,7 @@ describe('Dashboard — hub caissier', () => {
   it('offers « Ouvrir la caisse » first when the till is closed', async () => {
     render(<Dashboard />);
     await settled();
-    expect(screen.getByText('La caisse est fermée. Ouvrez-la pour encaisser des espèces.')).toBeInTheDocument();
+    expect(screen.getByText('La caisse est fermée. Ouvrez-la pour encaisser, quel que soit le mode de paiement.')).toBeInTheDocument();
     expect(screen.getByText('Ouvrir la caisse').closest('a')).toHaveAttribute('href', '/caisse');
     // Aucune facture : « Ventes du jour » le dit, « Reste à encaisser » ne le répète pas.
     expect(tileHint('Ventes du jour')).toBe('Aucune facture pour le moment');
@@ -616,7 +656,7 @@ describe('Dashboard — hub dépôt', () => {
     expect(document.body.textContent).not.toMatch(/FCFA/);
     expect(factureService.getRevenueTrends).not.toHaveBeenCalled();
     expect(factureService.getTopClients).not.toHaveBeenCalled();
-    expect(paiementService.getStats).not.toHaveBeenCalled();
+    expect(reportService.getChiffres).not.toHaveBeenCalled();
     expect(reportService.getAlerts).not.toHaveBeenCalled();
     expect(caisseService.getMagasins).not.toHaveBeenCalled();
 

@@ -4,7 +4,7 @@ import path from 'path';
 import request from 'supertest';
 import app from '../server';
 import pool from '../db/connection';
-import { TestDB } from '../test/helpers';
+import { TestDB, assurerCaissesOuvertes } from '../test/helpers';
 import { produitService } from './ProduitService';
 import bonLivraisonService from './BonLivraisonService';
 import { returnService } from './ReturnService';
@@ -77,6 +77,8 @@ describe('Lot 03-B : FCFA entiers et remises visibles', () => {
     produitA = await produit('Souris', 3500, 300);
     produitB = await produit('Portable', 100000, 20);
     produitC = await produit('Imprimante', 55000, 20);
+    // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+    await assurerCaissesOuvertes();
   });
 
   afterAll(async () => {
@@ -335,6 +337,8 @@ describe('Lot 03-B : FCFA entiers et remises visibles', () => {
       expect(await factureRow(legacy.reste)).toMatchObject({ statut: 'partielle', remaining_due: 0.5 });
 
       await pool.query(fs.readFileSync(path.join(__dirname, '..', 'db', '130_francs_entiers.sql'), 'utf8'));
+      // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+      await assurerCaissesOuvertes();
     });
 
     it('arrondit au franc inférieur, en faveur du client : remise globale, reste, statut, solde', async () => {

@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { consoleError } from '../utils/logError';
 import { ReceivableBucket, reportingService } from '../services/ReportingService';
 import { EXPORT_MAX_ROWS, parsePagination } from '../utils/pagination';
+import { chiffresService } from '../services/ChiffresService';
 
 export class ReportingController {
 
@@ -26,6 +27,26 @@ export class ReportingController {
       res.json({ success: true, data });
     } catch (error) {
       consoleError('GET /api/reports/pnl', error);
+      res.status(500).json({ success: false, error: 'Erreur serveur' });
+    }
+  }
+
+  /**
+   * Lot 23-C : les chiffres d'une période (gérant, admin) — une seule
+   * définition, lue par l'accueil et les rapports. Même requête que les pertes
+   * (`date_debut`, `date_fin`, `location_id` facultatif).
+   */
+  static async getChiffres(req: Request, res: Response): Promise<void> {
+    try {
+      const { date_debut, date_fin, location_id } = req.query as Record<string, unknown>;
+      const data = await chiffresService.chiffres(
+        String(date_debut),
+        String(date_fin),
+        location_id === undefined || location_id === '' ? null : Number(location_id)
+      );
+      res.json({ success: true, data });
+    } catch (error) {
+      consoleError('GET /api/reports/chiffres', error);
       res.status(500).json({ success: false, error: 'Erreur serveur' });
     }
   }

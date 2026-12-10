@@ -5,7 +5,7 @@ import app from '../server';
 import pool from '../db/connection';
 import { FactureService } from './FactureService';
 import { costedStockIn } from './StockCostingService';
-import { TestDB } from '../test/helpers';
+import { TestDB, assurerCaissesOuvertes } from '../test/helpers';
 import { formatDatePdf, relevePdf } from './PDFService';
 
 const factureService = new FactureService();
@@ -140,6 +140,8 @@ describe('Relevé client : le PDF dit ce que dit l’écran (lot 27-B1)', () => 
       [`T27B-${suffix}`.slice(0, 20), `Test 27-B1 ${suffix}`]
     );
     locationId = loc.id;
+    // Lot 08-D : tout argent (virement, chèque compris) entre dans la caisse ouverte de la boutique.
+    await assurerCaissesOuvertes();
     tiersId = await TestDB.createTestClient({ nom: `Client 27-B1 ${suffix}`, telephone: '07 07 07 07 07' });
     const { rows: [fo] } = await pool.query(
       `INSERT INTO tiers (raison_sociale, est_client, est_fournisseur) VALUES ($1, false, true) RETURNING id`,

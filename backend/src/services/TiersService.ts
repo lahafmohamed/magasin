@@ -566,7 +566,10 @@ export class TiersService extends BaseService<TiersRecord> {
           COALESCE(reference_number, 'AF-'||id),
           CASE WHEN methode_paiement = 'compensation' THEN 'Compensation fournisseur' ELSE 'Acompte fourn.' END,
           montant, 0, NULL::numeric, id, NULL::integer, 'Fournisseur', 13, id
+        -- Lot 04-J : l'acompte d'une compensation annulée est supprimé : il ne
+        -- figure plus au relevé (comme côté client, mouvements_client).
         FROM acomptes_fournisseur WHERE tiers_id=$1 AND statut IN ('disponible','partiellement_utilise','utilise')
+          AND deleted_at IS NULL
       )
       SELECT date::text, type, ref as reference, libelle, debit, credit, montant_mention, id as document_id, facture_id, role
       FROM mouvements

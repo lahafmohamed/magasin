@@ -3,7 +3,7 @@ import { TiersController } from '../controllers/TiersController';
 import pool from '../db/connection';
 import { AuthRequest, authenticate, authorize } from '../middleware/auth';
 import { validateBody } from '../middleware/validation';
-import { createTiersSchema, updateTiersSchema, createCompensationSchema, recordAcompteSchema, recordAcompteClientSchema, recomputeAllocationsSchema } from '../validation/schemas';
+import { createTiersSchema, updateTiersSchema, createCompensationSchema, annulerCompensationSchema, recordAcompteSchema, recordAcompteClientSchema, recomputeAllocationsSchema } from '../validation/schemas';
 
 const router = Router();
 router.use(authenticate);
@@ -140,6 +140,10 @@ router.get('/:id/acomptes-client/disponibles', authorize(SALES), async (req, res
 // Compensation (netting)
 router.get('/:id/compensations', authorize(MANAGERS), TiersController.getCompensations);
 router.post('/:id/compensation', authorize(MANAGERS), validateBody(createCompensationSchema), TiersController.createCompensation);
+// Lot 04-J : les factures dues des deux côtés, pour choisir ce qui se compense.
+router.get('/:id/compensation/factures', authorize(MANAGERS), TiersController.getFacturesCompensables);
+// Lot 04-J : une compensation s'annule d'un geste, motif obligatoire.
+router.post('/:id/compensations/:compensationId/annuler', authorize(MANAGERS), validateBody(annulerCompensationSchema), TiersController.annulerCompensation);
 
 // Payment re-spread (admin): one client, or every client once after the E1
 // deploy (simulation unless `appliquer: true`) — see ClientAllocationService.

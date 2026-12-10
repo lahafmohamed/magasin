@@ -107,5 +107,47 @@ describe('Historique des caisses', () => {
       expect(within(dialog).getByText('Clôturée par')).toBeInTheDocument();
       expect(text).toContain('m.kone');
     });
+
+    const ouvrirDetail = async () => {
+      renderAt('/caisse/historique');
+      const table = await screen.findByRole('table', { name: 'Sessions de caisse clôturées' });
+      fireEvent.click(within(table).getByRole('button', { name: /n° 7/ }));
+      const dialog = await screen.findByRole('dialog');
+      return within(dialog).getByRole('table', { name: 'Totaux par mode de paiement' });
+    };
+    const lignes = (table: HTMLElement) =>
+      within(table)
+        .getAllByRole('row')
+        .map((r) => (r.textContent ?? '').replace(/\s+/g, ' ').trim());
+
+    it('lot 23-C : une clôture récente dit l’encaissé net, les autres entrées et les sorties', async () => {
+      vi.mocked(caisseService.getHistorique).mockResolvedValue({
+        // Un paiement de 20 000 supprimé : 700 900 entrés et 84 900 sortis bruts,
+        // 630 900 encaissés et 64 900 de sorties nets, plus un apport de 50 000.
+        data: [
+          {
+            ...session,
+            totaux_par_methode: {
+              espece: { in: 700900, out: 84900, encaisse: 630900, autres: 50000, sorties: 64900 },
+            },
+          },
+        ],
+        pagination: { page: 1, limit: 20, total: 1, totalPages: 1 },
+      });
+      const table = await ouvrirDetail();
+      expect(lignes(table)).toEqual([
+        'Mode de paiementEncaisséAutres entréesSorties',
+        'Espèces630 900 FCFA50 000 FCFA64 900 FCFA',
+      ]);
+    });
+
+    it('lot 23-C : une clôture d’avant le lot garde ses entrées et sorties brutes, sans les appeler « Encaissé »', async () => {
+      vi.mocked(caisseService.getHistorique).mockResolvedValue({
+        data: [{ ...session, totaux_par_methode: { espece: { in: 680900, out: 64900 } } }],
+        pagination: { page: 1, limit: 20, total: 1, totalPages: 1 },
+      });
+      const table = await ouvrirDetail();
+      expect(lignes(table)).toEqual(['Mode de paiementEntréesSorties', 'Espèces680 900 FCFA64 900 FCFA']);
+    });
   });
 });

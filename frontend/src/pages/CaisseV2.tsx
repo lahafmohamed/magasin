@@ -46,7 +46,7 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { ListSkeleton, TableSkeleton } from '@/components/ui/skeleton';
 import { Spinner } from '@/components/ui/loading';
 import { StatusBadge } from '@/components/StatusBadge';
-import { caisseService, type CaisseMouvement, type CaisseParMethode } from '@/services/api';
+import { caisseService, type CaisseMouvement, type CaisseOuverture, type CaisseParMethode } from '@/services/api';
 import { useAuth } from '@/lib/AuthContext';
 import { PRODUCT_NAME } from '@/lib/brand';
 import { useRouteAccess } from '@/hooks/useRouteAccess';
@@ -56,6 +56,7 @@ import { tillGapTone, type TillGapTone } from '@/utils/tillGap';
 import { previousDayTill } from '@/utils/tillSession';
 import { libelleMouvementLisible } from '@/utils/caisseLibelle';
 import {
+  getErrorCode,
   getErrorMessage,
   HORS_LIGNE_ECRITURE,
   issueIncertaine,
@@ -96,6 +97,8 @@ interface SessionCaisse {
   fond_initial: number | string;
   total_encaissements?: number | string;
   total_decaissements?: number | string;
+  /** Lot 23-C : l'argent reçu des clients, tous modes, net des annulations — l'« Encaissé » de l'accueil. */
+  encaisse_clients?: number | string;
   /** Tous modes confondus : ce n'est PAS le contenu du tiroir (U-03). */
   solde_theorique?: number | string;
   /** Fonds + espèces encaissées − espèces décaissées : ce que le tiroir doit contenir. */
@@ -111,6 +114,8 @@ interface SessionCaisse {
   ouvert_par_nom?: string | null;
   session_age_hours?: number;
   requires_manager_action?: boolean;
+  /** Lot 08-B : plafond d'une sortie sans accord du gérant (25 000 F par défaut). */
+  plafond_sortie_caisse?: number | string;
 }
 
 type MouvementCaisse = CaisseMouvement;
@@ -139,6 +144,8 @@ interface ClosurePreview {
   par_methode: CaisseParMethode[];
   orphan_mouvements: Array<{ id: number; categorie: string; montant: number | string; libelle: string | null }>;
   can_close: boolean;
+  /** Lot 08-C : dernier mouvement de la session au moment de l'aperçu (`null` : aucun). */
+  dernier_mouvement_id?: number | null;
 }
 
 type DiversType = 'encaissement' | 'decaissement';
@@ -150,6 +157,10 @@ interface CloseDialogState {
   fondFinal: string;
   preview: ClosurePreview | null;
   commentaire: string;
+  /** Lot 08-B : laissé dans le tiroir pour demain (vide : tout le compté reste). */
+  laisse: string;
+  /** Lot 08-B : à qui le reste est remis. */
+  remisA: string;
   loading: boolean;
   error: string | null;
 }
@@ -160,12 +171,16 @@ type CloseDialogAction =
   | { type: 'previewLoaded'; preview: ClosurePreview }
   | { type: 'previewError'; error: string }
   | { type: 'setCommentaire'; value: string }
+  | { type: 'setLaisse'; value: string }
+  | { type: 'setRemisA'; value: string }
   | { type: 'reset' };
 
 const initialCloseDialogState: CloseDialogState = {
   fondFinal: '',
   preview: null,
   commentaire: '',
+  laisse: '',
+  remisA: '',
   loading: false,
   error: null,
 };
@@ -182,6 +197,10 @@ function closeDialogReducer(state: CloseDialogState, action: CloseDialogAction):
       return { ...state, loading: false, error: action.error };
     case 'setCommentaire':
       return { ...state, commentaire: action.value };
+    case 'setLaisse':
+      return { ...state, laisse: action.value };
+    case 'setRemisA':
+      return { ...state, remisA: action.value };
     case 'reset':
       return initialCloseDialogState;
     default:
@@ -201,6 +220,8 @@ const CATEGORY_LABELS: Record<string, string> = {
   retrait_banque: 'Dépôt à la banque',
   remboursement_client: 'Remboursement client',
   autre_sortie: 'Autre sortie',
+  // Lot 08-K : correction d'une journée close (hors espèces attendues du jour).
+  correction: 'Correction d’une journée close',
 };
 
 const categoryLabel = (code: string) =>
@@ -448,6 +469,20 @@ function AmountRow({
 }
 
 /** Totaux par mode de paiement (session ouverte et aperçu de clôture). */
+/**
+ * Lot 07-F : un paiement mobile sans référence ne se retrouve pas sur le relevé
+ * de l'opérateur — la ligne du mode le dit au moment de compter.
+ */
+function SansReference({ row }: { row: CaisseParMethode }) {
+  const nb = toNumber(row.nb_sans_reference) ?? 0;
+  if (nb <= 0) return null;
+  return (
+    <span className="whitespace-nowrap text-xs text-warning-700">
+      dont {nb} sans référence (<Money value={row.montant_sans_reference} />)
+    </span>
+  );
+}
+
 function ParMethodeTable({ rows, label }: { rows: CaisseParMethode[]; label: string }) {
   if (rows.length === 0) {
     return (
@@ -472,18 +507,27 @@ function ParMethodeTable({ rows, label }: { rows: CaisseParMethode[]; label: str
                 <span className="whitespace-nowrap text-xs text-muted-foreground">
                   {nb} {plural(nb, 'opération', 'opérations')}
                 </span>
+                <SansReference row={p} />
               </div>
               <dl className="flex flex-wrap gap-x-4 gap-y-0.5 text-sm">
                 <div className="flex items-baseline gap-1.5">
                   <dt className="text-muted-foreground">Encaissé</dt>
                   <dd>
-                    <Money value={p.total_encaissements} />
+                    <Money value={p.encaisse_clients} />
                   </dd>
                 </div>
+                {(toNumber(p.autres_entrees) ?? 0) !== 0 && (
+                  <div className="flex items-baseline gap-1.5">
+                    <dt className="text-muted-foreground">Autres entrées</dt>
+                    <dd>
+                      <Money value={p.autres_entrees} />
+                    </dd>
+                  </div>
+                )}
                 <div className="flex items-baseline gap-1.5">
-                  <dt className="text-muted-foreground">Décaissé</dt>
+                  <dt className="text-muted-foreground">Sorties</dt>
                   <dd>
-                    <Money value={p.total_decaissements} />
+                    <Money value={p.sorties} />
                   </dd>
                 </div>
               </dl>
@@ -497,7 +541,8 @@ function ParMethodeTable({ rows, label }: { rows: CaisseParMethode[]; label: str
             <TableRow>
               <TableHead>Mode de paiement</TableHead>
               <TableHead numeric>Encaissé</TableHead>
-              <TableHead numeric>Décaissé</TableHead>
+              <TableHead numeric>Autres entrées</TableHead>
+              <TableHead numeric>Sorties</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -511,13 +556,17 @@ function ParMethodeTable({ rows, label }: { rows: CaisseParMethode[]; label: str
                       <span className="whitespace-nowrap text-xs text-muted-foreground">
                         {nb} {plural(nb, 'opération', 'opérations')}
                       </span>
+                      <SansReference row={p} />
                     </span>
                   </TableCell>
                   <TableCell numeric>
-                    <Money value={p.total_encaissements} />
+                    <Money value={p.encaisse_clients} />
                   </TableCell>
                   <TableCell numeric>
-                    <Money value={p.total_decaissements} />
+                    <Money value={p.autres_entrees} />
+                  </TableCell>
+                  <TableCell numeric>
+                    <Money value={p.sorties} />
                   </TableCell>
                 </TableRow>
               );
@@ -574,6 +623,11 @@ function MouvementLabel({ m, canOpen }: { m: MouvementCaisse; canOpen: (path: st
           {client}
         </span>
       )}
+      {m.reference_externe && (
+        <span className="block truncate text-xs text-muted-foreground" title={m.reference_externe}>
+          Réf. <span className="font-mono">{m.reference_externe}</span>
+        </span>
+      )}
     </div>
   );
 }
@@ -621,6 +675,11 @@ export default function CaisseV2() {
   const [fondInitial, setFondInitial] = useState('');
   const [fondInitialError, setFondInitialError] = useState<string | null>(null);
   const [commentaireOuverture, setCommentaireOuverture] = useState('');
+  // Lot 08-B : ce que la dernière clôture a laissé dans le tiroir, et le motif
+  // d'un fonds compté différent.
+  const [ouverture, setOuverture] = useState<CaisseOuverture | null>(null);
+  const [motifEcartOuverture, setMotifEcartOuverture] = useState('');
+  const [motifEcartError, setMotifEcartError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
   const fondInitialRef = useRef<HTMLInputElement>(null);
 
@@ -634,6 +693,8 @@ export default function CaisseV2() {
   const { online } = useNetworkStatus();
   const [countError, setCountError] = useState<string | null>(null);
   const [commentError, setCommentError] = useState<string | null>(null);
+  const [laisseError, setLaisseError] = useState<string | null>(null);
+  const [remisAError, setRemisAError] = useState<string | null>(null);
   const previewReqId = useRef(0);
   const countRef = useRef<HTMLInputElement>(null);
   const commentRef = useRef<HTMLTextAreaElement>(null);
@@ -650,6 +711,8 @@ export default function CaisseV2() {
   // Clé d'idempotence stable pour la durée de vie du dialogue : un nouvel envoi
   // après une erreur réseau réutilise la même clé (pas de doublon côté serveur).
   const diversKeyRef = useRef('');
+  // Lot 08-C : une clé par ouverture de la fenêtre de clôture — un renvoi rend la même clôture.
+  const clotureKeyRef = useRef('');
   const diversMontantRef = useRef<HTMLInputElement>(null);
   const diversLibelleRef = useRef<HTMLInputElement>(null);
 
@@ -749,8 +812,30 @@ export default function CaisseV2() {
     setFondInitial('');
     setFondInitialError(null);
     setCommentaireOuverture('');
+    setOuverture(null);
+    setMotifEcartOuverture('');
+    setMotifEcartError(null);
     setOpenDialog(true);
+    if (selectedMagasin) {
+      const magasinId = selectedMagasin;
+      caisseService
+        .getOuverture(magasinId)
+        .then((o) => {
+          setOuverture(o);
+          // Le fonds laissé hier est proposé : le caissier compte et corrige.
+          if (o.fond_attendu !== null) setFondInitial((v) => (v === '' ? String(o.fond_attendu) : v));
+        })
+        .catch(() => {
+          /* sans l'attendu, le serveur tranche (motif demandé s'il le faut) */
+        });
+    }
   };
+
+  const fondAttendu = ouverture?.fond_attendu ?? null;
+  const ecartOuverture =
+    fondAttendu !== null && fondInitial !== '' && !Number.isNaN(Number(fondInitial))
+      ? Number(fondInitial) - fondAttendu
+      : 0;
 
   /**
    * Lot 29-B : relit la session du magasin. Ouverture : une session ouverte =
@@ -828,12 +913,18 @@ export default function CaisseV2() {
       fondInitialRef.current?.focus();
       return;
     }
+    if (ecartOuverture !== 0 && motifEcartOuverture.trim().length < 3) {
+      setMotifEcartError('Le fonds compté diffère de celui laissé à la dernière clôture : indiquez pourquoi.');
+      document.getElementById('caisse-motif-ecart-ouverture')?.focus();
+      return;
+    }
     setOpening(true);
     try {
       await caisseService.ouvrir({
         magasin_id: selectedMagasin,
         fond_initial: Number(fondInitial),
         commentaire_ouverture: commentaireOuverture.trim() || undefined,
+        motif_ecart_ouverture: ecartOuverture !== 0 ? motifEcartOuverture.trim() : undefined,
       });
       toast.success(`Caisse ouverte avec un fonds de ${formatCurrency(fondInitial)}`);
       setOpenDialog(false);
@@ -848,6 +939,8 @@ export default function CaisseV2() {
         void loadSession(selectedMagasin);
       } else if (status === 403) {
         toast.error('Vous ne pouvez pas ouvrir cette caisse. Demandez à un gérant.');
+      } else if (getErrorCode(error) === 'MOTIF_ECART_OUVERTURE') {
+        setMotifEcartError(getErrorMessage(error, 'Indiquez pourquoi le fonds compté diffère de celui laissé à la dernière clôture.'));
       } else {
         toast.error(getErrorMessage(error, 'Impossible d’ouvrir la caisse. Réessayez.'));
       }
@@ -875,9 +968,12 @@ export default function CaisseV2() {
   const openCloseDialog = () => {
     if (!session) return;
     previewReqId.current++;
+    clotureKeyRef.current = `cloture-${session.id}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
     dispatchClose({ type: 'reset' });
     setCountError(null);
     setCommentError(null);
+    setLaisseError(null);
+    setRemisAError(null);
     setCloseDialog(true);
     void loadClosurePreview(session.id);
   };
@@ -917,6 +1013,10 @@ export default function CaisseV2() {
   const previewMatchesCount =
     preview !== null && countNumber !== null && toNumber(preview.fond_final_compte) === countNumber;
   const ecart = previewMatchesCount ? preview.ecart : null;
+  // Lot 08-B : compté = laissé dans le tiroir + remis. Vide : tout reste dans le tiroir.
+  const laisseNumber = closeState.laisse === '' ? null : Number(closeState.laisse);
+  const remisMontant = countNumber !== null && laisseNumber !== null ? countNumber - laisseNumber : 0;
+  const laisseInvalide = countNumber !== null && laisseNumber !== null && (laisseNumber < 0 || laisseNumber > countNumber);
   const ecartNonNul = ecart !== null && Math.round(ecart) !== 0;
   const orphans = preview?.orphan_mouvements ?? [];
 
@@ -938,17 +1038,39 @@ export default function CaisseV2() {
       commentRef.current?.focus();
       return;
     }
+    if (laisseInvalide) {
+      setLaisseError(`Vous ne pouvez pas laisser plus que ce que vous avez compté (${formatCurrency(countNumber)}).`);
+      document.getElementById('caisse-fond-laisse')?.focus();
+      return;
+    }
+    if (remisMontant > 0 && closeState.remisA.trim().length < 3) {
+      setRemisAError(`Vous remettez ${formatCurrency(remisMontant)} : dites à qui (patron, gérant…).`);
+      document.getElementById('caisse-remis-a')?.focus();
+      return;
+    }
     setClosing(true);
     try {
       const result = (await caisseService.cloturer(session.id, {
         fond_final_compte: countNumber,
         commentaire_cloture: closeState.commentaire.trim() || undefined,
+        fond_laisse: laisseNumber ?? undefined,
+        remis_a: remisMontant > 0 ? closeState.remisA.trim() : undefined,
+        // Lot 08-C : ce que l'écran a vu ; une vente passée depuis fait recompter.
+        dernier_mouvement_id: preview.dernier_mouvement_id ?? null,
+        cle_cloture: clotureKeyRef.current || undefined,
       })) as { message?: unknown } | null;
       const message = typeof result?.message === 'string' && result.message ? result.message : 'Caisse clôturée';
       toast.success(message);
       closeCloseDialog();
       void loadSession(selectedMagasin, true);
     } catch (error) {
+      // Lot 08-C : une opération est passée pendant le comptage — l'aperçu est
+      // relu, le caissier recompte ; rien n'est clôturé.
+      if (getErrorCode(error) === 'MOUVEMENT_PENDANT_COMPTAGE') {
+        toast.error(getErrorMessage(error, 'Une opération est passée pendant le comptage : recomptez le tiroir.'));
+        void loadClosurePreview(session.id, countNumber ?? undefined);
+        return;
+      }
       // Lot 29-B : coupure, ou 409 « déjà clôturée » quand le navigateur a
       // renvoyé seul la requête après une première clôture réussie.
       if (issueIncertaine(error) || httpStatus(error) === 409) {
@@ -1083,7 +1205,8 @@ export default function CaisseV2() {
     if (!session) return map;
     let cents = Math.round((toNumber(session.fond_initial) ?? 0) * 100);
     for (const m of chronological) {
-      if (m.methode_paiement !== 'espece') continue;
+      // Lot 08-K : la correction d'une journée close ne touche pas le tiroir du jour.
+      if (m.methode_paiement !== 'espece' || m.categorie === 'correction') continue;
       const amount = Math.round((toNumber(m.montant) ?? 0) * 100);
       cents += m.type === 'encaissement' ? amount : -amount;
       map.set(m.id, cents / 100);
@@ -1101,7 +1224,12 @@ export default function CaisseV2() {
   };
 
   const cashCell = (m: MouvementCaisse) =>
-    m.methode_paiement === 'espece' ? (
+    m.categorie === 'correction' ? (
+      <span className="text-muted-foreground" title="Correction d’une journée close : sans effet sur le tiroir du jour">
+        <span aria-hidden="true">—</span>
+        <span className="sr-only">Sans effet sur le tiroir du jour</span>
+      </span>
+    ) : m.methode_paiement === 'espece' ? (
       <Money value={cashAfter.get(m.id) ?? null} />
     ) : (
       <span className="text-muted-foreground" title="Hors espèces : sans effet sur le tiroir">
@@ -1287,8 +1415,43 @@ export default function CaisseV2() {
                   {...fieldErrorProps('caisse-fond-initial', fondInitialError)}
                 />
                 <FieldError id="caisse-fond-initial">{fondInitialError}</FieldError>
-                <p className="mt-1 text-sm text-muted-foreground">Espèces comptées à l’ouverture</p>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  {fondAttendu !== null && ouverture?.session_precedente ? (
+                    <>
+                      Laissé à la dernière clôture
+                      {ouverture.session_precedente.date_cloture
+                        ? ` (${formatDateTime(ouverture.session_precedente.date_cloture)}${
+                            ouverture.session_precedente.cloture_par_nom ? `, ${ouverture.session_precedente.cloture_par_nom}` : ''
+                          })`
+                        : ''}{' '}
+                      : <Money value={fondAttendu} />. Comptez le tiroir.
+                    </>
+                  ) : (
+                    'Espèces comptées à l’ouverture'
+                  )}
+                </p>
               </div>
+              {ecartOuverture !== 0 && (
+                <div>
+                  <Label htmlFor="caisse-motif-ecart-ouverture">
+                    Motif de l’écart ({formatSignedCurrency(ecartOuverture)})
+                    <RequiredMark />
+                  </Label>
+                  <Input
+                    id="caisse-motif-ecart-ouverture"
+                    value={motifEcartOuverture}
+                    onChange={(e) => {
+                      setMotifEcartOuverture(e.target.value);
+                      if (motifEcartError) setMotifEcartError(null);
+                    }}
+                    placeholder="Ex. : 5 000 F pris pour la monnaie"
+                    maxLength={500}
+                    className="mt-1"
+                    {...fieldErrorProps('caisse-motif-ecart-ouverture', motifEcartError)}
+                  />
+                  <FieldError id="caisse-motif-ecart-ouverture">{motifEcartError}</FieldError>
+                </div>
+              )}
               <div>
                 <Label htmlFor="caisse-commentaire-ouverture">Commentaire (facultatif)</Label>
                 <Input
@@ -1448,6 +1611,57 @@ export default function CaisseV2() {
                   {...fieldErrorProps('caisse-especes-comptees', countError)}
                 />
                 <FieldError id="caisse-especes-comptees">{countError}</FieldError>
+              </div>
+
+              {/* Lot 08-B : ce qui reste dans le tiroir pour demain, et à qui le reste est remis. */}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <Label htmlFor="caisse-fond-laisse">
+                    Laissé dans le tiroir <span className="font-normal text-muted-foreground">(pour demain)</span>
+                  </Label>
+                  <MoneyInput
+                    id="caisse-fond-laisse"
+                    value={closeState.laisse}
+                    onChange={(v) => {
+                      dispatchClose({ type: 'setLaisse', value: v });
+                      if (laisseError) setLaisseError(null);
+                    }}
+                    placeholder={countNumber !== null ? formatCurrency(countNumber).replace(/\s?FCFA$/, '') : 'Tout le compté'}
+                    className="mt-1"
+                    {...fieldErrorProps('caisse-fond-laisse', laisseError)}
+                  />
+                  <FieldError id="caisse-fond-laisse">{laisseError}</FieldError>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {remisMontant > 0 ? (
+                      <>
+                        Remis : <Money value={remisMontant} />
+                      </>
+                    ) : (
+                      'Vide : tout le compté reste dans le tiroir'
+                    )}
+                  </p>
+                </div>
+                {remisMontant > 0 && (
+                  <div>
+                    <Label htmlFor="caisse-remis-a">
+                      Remis à
+                      <RequiredMark />
+                    </Label>
+                    <Input
+                      id="caisse-remis-a"
+                      value={closeState.remisA}
+                      onChange={(e) => {
+                        dispatchClose({ type: 'setRemisA', value: e.target.value });
+                        if (remisAError) setRemisAError(null);
+                      }}
+                      placeholder="Patron, gérant…"
+                      maxLength={150}
+                      className="mt-1"
+                      {...fieldErrorProps('caisse-remis-a', remisAError)}
+                    />
+                    <FieldError id="caisse-remis-a">{remisAError}</FieldError>
+                  </div>
+                )}
               </div>
 
               <div aria-live="polite">
@@ -1631,6 +1845,21 @@ export default function CaisseV2() {
                   {...fieldErrorProps('divers-montant', diversErrors.montant)}
                 />
                 <FieldError id="divers-montant">{diversErrors.montant}</FieldError>
+                {/* Lot 08-B : une sortie d'espèces ne dépasse pas le tiroir ; au-delà du plafond, le gérant. */}
+                {diversType === 'decaissement' && (
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    {diversMethode === 'espece' && (
+                      <>
+                        Dans le tiroir : <Money value={session?.expected_cash} />.{' '}
+                      </>
+                    )}
+                    {!isManager && toNumber(session?.plafond_sortie_caisse) !== null && (
+                      <>
+                        Au-delà de <Money value={session?.plafond_sortie_caisse} />, un gérant enregistre la sortie.
+                      </>
+                    )}
+                  </p>
+                )}
               </div>
               <div>
                 <Label htmlFor="divers-motif">
@@ -1679,8 +1908,8 @@ export default function CaisseV2() {
       <div className="space-y-4" aria-busy="true">
         <StatGrid className={KPI_GRID}>
           <StatTile label="Espèces attendues en caisse" size="lg" loading className="min-[360px]:col-span-2" />
-          <StatTile label="Encaissements, tous modes" loading />
-          <StatTile label="Décaissements, tous modes" loading />
+          <StatTile label="Encaissé, tous modes" loading />
+          <StatTile label="Sorties, tous modes" loading />
           <StatTile label="Hors espèces, pas dans le tiroir" loading />
         </StatGrid>
         <ListSkeleton items={4} />
@@ -1707,7 +1936,7 @@ export default function CaisseV2() {
           <EmptyState
             icon={Lock}
             title={magasinCourant ? `Caisse fermée — ${magasinLabel(magasinCourant)}` : 'Caisse fermée'}
-            description="Ouvrez la caisse pour encaisser des espèces : comptez d’abord le fonds de caisse du tiroir"
+            description="Ouvrez la caisse pour encaisser, quel que soit le mode de paiement : comptez d’abord le fonds du tiroir"
             action={
               <Button size="touch" onClick={openOpenDialog}>
                 <LockOpen className="mr-2 h-4 w-4" aria-hidden="true" />
@@ -1735,9 +1964,13 @@ export default function CaisseV2() {
   const especesDec = toNumber(session.especes_decaissees);
   const horsEspecesEnc = toNumber(session.hors_especes_encaissees);
   const horsEspecesDec = toNumber(session.hors_especes_decaissees) ?? 0;
-  const nonCash = (session.par_methode ?? []).filter(
-    (p) => p.methode_paiement !== 'espece' && (toNumber(p.total_encaissements) ?? 0) !== 0
-  );
+  // Lot 23-C : l'encaissé des clients (net des annulations), la même définition
+  // que l'accueil et les rapports ; les entrées d'un mode = encaissé + autres entrées.
+  const encaisseClients = toNumber(session.encaisse_clients);
+  const especesClients =
+    toNumber((session.par_methode ?? []).find((p) => p.methode_paiement === 'espece')?.encaisse_clients) ?? 0;
+  const entreesDuMode = (p: CaisseParMethode) => (toNumber(p.encaisse_clients) ?? 0) + (toNumber(p.autres_entrees) ?? 0);
+  const nonCash = (session.par_methode ?? []).filter((p) => p.methode_paiement !== 'espece' && entreesDuMode(p) !== 0);
 
   return shell(
     <>
@@ -1784,14 +2017,20 @@ export default function CaisseV2() {
           attendues={expectedCash}
         />
         <StatTile
-          label="Encaissements, tous modes"
+          label="Encaissé, tous modes"
           format="money"
-          value={totalEnc ?? undefined}
-          unavailable={totalEnc === null}
-          hint={especesEnc !== null ? `dont ${formatCurrency(especesEnc)} en espèces` : undefined}
+          value={encaisseClients ?? undefined}
+          unavailable={encaisseClients === null}
+          hint={
+            encaisseClients === null
+              ? undefined
+              : totalEnc !== null && Math.round(totalEnc - encaisseClients) !== 0
+                ? `dont ${formatCurrency(especesClients)} en espèces, plus ${formatCurrency(totalEnc - encaisseClients)} d’autres entrées`
+                : `dont ${formatCurrency(especesClients)} en espèces`
+          }
         />
         <StatTile
-          label="Décaissements, tous modes"
+          label="Sorties, tous modes"
           format="money"
           value={totalDec ?? undefined}
           unavailable={totalDec === null}
@@ -1815,7 +2054,7 @@ export default function CaisseV2() {
                 {nonCash.map((p) => (
                   <div key={p.methode_paiement} className="flex flex-wrap items-baseline justify-between gap-x-2">
                     <dt className="text-muted-foreground">{formatPaymentMethod(p.methode_paiement)}</dt>
-                    <dd className="whitespace-nowrap tabular-nums">{formatCurrency(p.total_encaissements)}</dd>
+                    <dd className="whitespace-nowrap tabular-nums">{formatCurrency(entreesDuMode(p))}</dd>
                   </div>
                 ))}
               </dl>

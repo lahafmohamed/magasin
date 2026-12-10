@@ -39,7 +39,13 @@ import { verifierApresCoupure } from '@/utils/apresCoupure';
 import { useNetworkStatus } from '@/hooks/useNetworkStatus';
 import { signalerSaisieEnCours } from '@/utils/chargementPage';
 import { formatCurrency, toNumber } from '@/utils/format';
-import { formatPaymentMethod, PAYMENT_METHOD_OPTIONS, type PaymentMethod } from '@/utils/paymentMethod';
+import {
+  formatPaymentMethod,
+  MOBILE_MONEY_METHODS,
+  PAYMENT_METHOD_OPTIONS,
+  paymentMethodPhrase,
+  type PaymentMethod,
+} from '@/utils/paymentMethod';
 import { getValidSalePrice, lineTotal, saleDisabledReason } from '@/utils/salesPrice';
 import { insufficientStockMessage, lineFieldLabel, plural } from '@/validation/salesForms';
 import { printTicket } from '@/utils/ticket';
@@ -53,12 +59,7 @@ const AUTO_PRINT_KEY = 'vente-comptoir:impression-auto';
  * Paiements mobiles : leur numéro de transaction se note à la vente (facultatif)
  * et s'imprime sur le ticket (« Wave · réf. … »).
  */
-const MOBILE_MONEY: ReadonlySet<PaymentMethod> = new Set<PaymentMethod>([
-  'wave',
-  'orange_money',
-  'mtn_money',
-  'mobile_money',
-]);
+const MOBILE_MONEY = MOBILE_MONEY_METHODS;
 /** Longueur acceptée par l'API (`paiements[].reference`). */
 const REFERENCE_MAX = 100;
 
@@ -239,7 +240,9 @@ export default function VenteComptoir() {
   const especesRecues = methode === 'espece' ? recuNum ?? total : null;
   const monnaie = methode === 'espece' && especesRecues !== null ? especesRecues - total : 0;
   const recuInsuffisant = methode === 'espece' && recuNum !== null && recuNum < total;
-  const especesBloquees = methode === 'espece' && caisse.status === 'fermee';
+  // Lot 07-F : tout argent passe par la caisse ouverte, quel que soit le mode
+  // (le serveur refuse un Wave caisse fermée comme des espèces).
+  const caisseFermee = caisse.status === 'fermee';
   const paiementMobile = MOBILE_MONEY.has(methode);
   // Envoyée seulement pour un paiement mobile, et jamais vide (schéma strict).
   const referencePaiement = paiementMobile ? reference.trim() : '';
@@ -252,7 +255,7 @@ export default function VenteComptoir() {
     quantitesValides &&
     total > 0 &&
     !recuInsuffisant &&
-    !especesBloquees &&
+    !caisseFermee &&
     !surStock &&
     stock.state !== 'loading' &&
     online &&
@@ -375,6 +378,8 @@ export default function VenteComptoir() {
       const terminee: VenteTerminee = { result, especesRecues: especesVente };
       setVente(terminee);
       setAnnounce(result.message);
+      // Lot 07-F : la même référence a déjà payé dans les dernières 24 heures.
+      for (const avertissement of result.avertissements ?? []) toast.warning(avertissement);
       if (autoPrint) void imprimer(terminee);
     } catch (err) {
       // Lot 07-A : cette clé a déjà enregistré une vente (le panier a changé
@@ -631,11 +636,11 @@ export default function VenteComptoir() {
               </div>
             )}
 
-            {especesBloquees && (
+            {caisseFermee && (
               <InlineNotice tone="warning">
                 <span>
                   La caisse{caisse.status === 'fermee' && caisse.magasinNom ? ` de ${caisse.magasinNom}` : ''} est fermée :
-                  ouvrez-la pour encaisser des espèces.
+                  ouvrez-la pour encaisser {paymentMethodPhrase(methode)}.
                   {caisseHref && (
                     <>
                       {' '}

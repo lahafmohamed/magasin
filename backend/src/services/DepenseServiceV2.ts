@@ -61,6 +61,33 @@ function jourDeDepense(value?: string | null): Date {
 }
 
 /**
+ * Lot 08-D : session ouverte de la boutique d'une dépense, verrouillée
+ * (`FOR NO KEY UPDATE`, comme un mouvement), pour tout mode de paiement — une
+ * dépense payée par Wave sort du Wave de la session : le soir, Wave attendu =
+ * Wave réel. Fermée : 409 `CAISSE_FERMEE`, qui nomme la boutique.
+ */
+async function sessionOuverteDuMagasin(
+  client: { query: (t: string, p?: any[]) => Promise<{ rows: any[] }> },
+  magasinId: number,
+  methode: PaymentMethod
+): Promise<number> {
+  const { rows } = await client.query(
+    `SELECT s.id FROM sessions_caisse s
+      WHERE s.magasin_id = $1 AND s.statut = 'ouverte'
+      ORDER BY s.date_ouverture DESC LIMIT 1 FOR NO KEY UPDATE`,
+    [magasinId]
+  );
+  if (rows[0]) return Number(rows[0].id);
+  const { rows: mag } = await client.query('SELECT nom FROM magasins WHERE id = $1', [magasinId]);
+  const caisse = mag[0]?.nom ? `La caisse de ${mag[0].nom}` : 'La caisse de ce magasin';
+  throw businessError(
+    409,
+    `${caisse} est fermée : ouvrez-la avant d’enregistrer une dépense payée ${paymentMethodPhrase(methode)}.`,
+    'CAISSE_FERMEE'
+  );
+}
+
+/**
  * Lot 21-A (absorbe 09-D) : une dépense se saisit le jour où l'argent sort.
  * Une date future en ferait une « dépense prévue » que rien ne paie : refusée,
  * jugée sur la date de la base (le fuseau du serveur ne décale rien).
@@ -162,23 +189,11 @@ export class DepenseServiceV2 {
       }
       const categorieNom = catRows[0].nom;
 
-      let sessionCaisseId: number | null = null;
-      let mouvementCaisseId: number | null = null;
-
-      // Espèces : la session ouverte est lue ET verrouillée dans la transaction,
-      // avant l'insertion (lot 09-A ; elle était lue hors transaction, et deux
-      // écrans pouvaient sortir l'argent d'une caisse qu'on clôturait).
-      if (methode_paiement === 'espece') {
-        const { rows: sessions } = await client.query(
-          `SELECT id FROM sessions_caisse WHERE magasin_id = $1 AND statut = 'ouverte'
-            ORDER BY date_ouverture DESC LIMIT 1 FOR NO KEY UPDATE`,
-          [magasin_id]
-        );
-        if (!sessions[0]) {
-          throw businessError(422, 'Caisse fermée — ouvrez la caisse du magasin avant d\'enregistrer cette dépense.', 'CAISSE_FERMEE');
-        }
-        sessionCaisseId = sessions[0].id;
-      }
+      // La session ouverte est lue ET verrouillée dans la transaction, avant
+      // l'insertion (lot 09-A ; elle était lue hors transaction, et deux écrans
+      // pouvaient sortir l'argent d'une caisse qu'on clôturait). Lot 08-D :
+      // pour tout mode, plus seulement les espèces.
+      const sessionCaisseId = await sessionOuverteDuMagasin(client, magasin_id, methode_paiement);
 
       // Numéro pris après les contrôles : une dépense refusée ne brûle plus de numéro.
       const { rows: seqRows } = await client.query("SELECT nextval('depense_seq') as num");
@@ -203,28 +218,24 @@ export class DepenseServiceV2 {
 
       const depenseId = depResult[0].id;
 
-      // Now create cash movement with the real depenseId as reference
-      if (methode_paiement === 'espece' && sessionCaisseId) {
-        const mouvement = await caisseMagasinService.enregistrerMouvement(client, {
-          session_caisse_id: sessionCaisseId,
-          type: 'decaissement',
-          categorie: 'depense',
-          montant,
-          methode_paiement: 'espece',
-          reference_type: 'depense',
-          reference_id: depenseId,
-          libelle: mouvementLibelle(`Dépense ${numeroDepense}`, categorieNom),
-          user_id: cree_par
-        });
+      // Le mouvement de caisse, pour tout mode (lot 08-D), rattaché à la dépense.
+      const mouvement = await caisseMagasinService.enregistrerMouvement(client, {
+        session_caisse_id: sessionCaisseId,
+        type: 'decaissement',
+        categorie: 'depense',
+        montant,
+        methode_paiement,
+        reference_type: 'depense',
+        reference_id: depenseId,
+        libelle: mouvementLibelle(`Dépense ${numeroDepense}`, categorieNom),
+        user_id: cree_par
+      });
+      const mouvementCaisseId: number = mouvement.id;
 
-        mouvementCaisseId = mouvement.id;
-
-        // Link the movement back to the expense
-        await client.query(
-          'UPDATE depenses SET mouvement_caisse_id = $1 WHERE id = $2',
-          [mouvementCaisseId, depenseId]
-        );
-      }
+      await client.query(
+        'UPDATE depenses SET mouvement_caisse_id = $1 WHERE id = $2',
+        [mouvementCaisseId, depenseId]
+      );
 
       await client.query('COMMIT');
 
@@ -300,90 +311,62 @@ export class DepenseServiceV2 {
         throw businessError(422, 'Cette dépense est dans une session clôturée - modification impossible.', 'SESSION_CLOTUREE');
       }
 
-      // Check if amount or payment method changed for cash expenses
       const oldMontant = parseFloat(existing.montant);
-      const oldMethode = existing.methode_paiement;
-      const newMontant = input.montant !== undefined ? input.montant : oldMontant;
-      const newMethode = input.methode_paiement || oldMethode;
+      const oldMethode: PaymentMethod = existing.methode_paiement;
+      const newMontant = input.montant !== undefined ? Number(input.montant) : oldMontant;
+      const newMethode: PaymentMethod = input.methode_paiement || oldMethode;
 
-      // Handle cash payment changes
-      if (oldMethode === 'espece' && newMethode === 'espece') {
-        // Still cash, check if amount changed
-        if (input.montant !== undefined && input.montant !== oldMontant) {
-          // Create reverse movement for old amount
-          await caisseMagasinService.enregistrerMouvement(client, {
-            session_caisse_id: existing.session_caisse_id,
-            type: 'encaissement', // Reverse = credit
+      // Lot 08-D : tout mode passe par la session. Un changement de montant ou
+      // de mode contre-passe l'ancien mouvement (avec son mode à lui) et écrit
+      // le nouveau, dans la session encore ouverte de la dépense ; une ancienne
+      // dépense hors caisse (payée autrement qu'en espèces avant le lot, sans
+      // session) prend la session ouverte de sa boutique. Avant : seules les
+      // espèces bougeaient, une dépense Wave corrigée laissait l'ancien Wave.
+      if (newMontant !== oldMontant || newMethode !== oldMethode) {
+        const sessionId = existing.session_caisse_id
+          ? Number(existing.session_caisse_id)
+          : await sessionOuverteDuMagasin(client, existing.magasin_id, newMethode);
+
+        if (existing.mouvement_caisse_id) {
+          const inverse = await caisseMagasinService.enregistrerMouvement(client, {
+            session_caisse_id: Number(existing.session_caisse_id ?? sessionId),
+            type: 'encaissement',
             categorie: 'depense',
             montant: oldMontant,
-            methode_paiement: 'espece',
+            methode_paiement: oldMethode,
             reference_type: 'depense',
             reference_id: id,
-            libelle: `Correction de la dépense ${existing.numero_depense} — ancien montant`,
-            user_id: input.modifie_par
+            reverses_mouvement_id: Number(existing.mouvement_caisse_id),
+            libelle:
+              newMethode !== oldMethode
+                ? `Dépense ${existing.numero_depense} désormais payée ${isPaymentMethod(newMethode) ? paymentMethodPhrase(newMethode) : 'par un autre mode de paiement'} : sortie ${isPaymentMethod(oldMethode) ? paymentMethodPhrase(oldMethode) : ''} annulée`
+                : `Correction de la dépense ${existing.numero_depense} — ancien montant`,
+            user_id: input.modifie_par,
           });
-
-          // Create new movement for new amount
-          const newMouvement = await caisseMagasinService.enregistrerMouvement(client, {
-            session_caisse_id: existing.session_caisse_id,
-            type: 'decaissement',
-            categorie: 'depense',
-            montant: newMontant,
-            methode_paiement: 'espece',
-            reference_type: 'depense',
-            reference_id: id,
-            libelle: `Dépense ${existing.numero_depense} — montant corrigé`,
-            user_id: input.modifie_par
-          });
-
-          // Update mouvement_caisse_id link
-          await client.query(
-            'UPDATE depenses SET mouvement_caisse_id = $1 WHERE id = $2',
-            [newMouvement.id, id]
-          );
-        }
-      } else if (oldMethode === 'espece' && newMethode !== 'espece') {
-        // Changed from cash to non-cash: reverse the cash movement
-        await caisseMagasinService.enregistrerMouvement(client, {
-          session_caisse_id: existing.session_caisse_id,
-          type: 'encaissement',
-          categorie: 'depense',
-          montant: oldMontant,
-          methode_paiement: 'espece',
-          reference_type: 'depense',
-          reference_id: id,
-          libelle: `Dépense ${existing.numero_depense} désormais payée ${isPaymentMethod(newMethode) ? paymentMethodPhrase(newMethode) : 'par un autre mode de paiement'} : sortie de caisse annulée`,
-          user_id: input.modifie_par
-        });
-
-        // Clear caisse links
-        await client.query(
-          'UPDATE depenses SET session_caisse_id = NULL, mouvement_caisse_id = NULL WHERE id = $1',
-          [id]
-        );
-      } else if (oldMethode !== 'espece' && newMethode === 'espece') {
-        // Changed from non-cash to cash: check caisse is open
-        const session = await caisseMagasinService.getSessionActive(existing.magasin_id);
-        if (!session) {
-          throw businessError(422, 'Caisse fermée — impossible de passer cette dépense en espèces.', 'CAISSE_FERMEE');
+          await client.query('UPDATE mouvements_caisse SET reversed_by_mouvement_id = $1 WHERE id = $2', [
+            inverse.id,
+            existing.mouvement_caisse_id,
+          ]);
         }
 
-        const newMouvement = await caisseMagasinService.enregistrerMouvement(client, {
-          session_caisse_id: session.id,
+        const nouveau = await caisseMagasinService.enregistrerMouvement(client, {
+          session_caisse_id: sessionId,
           type: 'decaissement',
           categorie: 'depense',
           montant: newMontant,
-          methode_paiement: 'espece',
+          methode_paiement: newMethode,
           reference_type: 'depense',
           reference_id: id,
-          libelle: `Dépense ${existing.numero_depense} désormais payée en espèces`,
-          user_id: input.modifie_par
+          libelle:
+            newMethode !== oldMethode
+              ? `Dépense ${existing.numero_depense} désormais payée ${isPaymentMethod(newMethode) ? paymentMethodPhrase(newMethode) : 'par un autre mode de paiement'}`
+              : `Dépense ${existing.numero_depense} — montant corrigé`,
+          user_id: input.modifie_par,
         });
 
-        // Update caisse links
         await client.query(
           'UPDATE depenses SET session_caisse_id = $1, mouvement_caisse_id = $2 WHERE id = $3',
-          [session.id, newMouvement.id, id]
+          [sessionId, nouveau.id, id]
         );
       }
 
@@ -496,19 +479,26 @@ export class DepenseServiceV2 {
         throw businessError(422, 'Cette dépense est dans une session clôturée - suppression impossible.', 'SESSION_CLOTUREE');
       }
 
-      // If cash expense, create reverse movement
-      if (expense.methode_paiement === 'espece' && expense.session_caisse_id) {
-        await caisseMagasinService.enregistrerMouvement(client, {
+      // Lot 08-D : le mouvement de la dépense est contre-passé, quel que soit
+      // son mode (avant : espèces seulement — une dépense Wave supprimée
+      // laissait sa sortie dans la session).
+      if (expense.mouvement_caisse_id && expense.session_caisse_id) {
+        const inverse = await caisseMagasinService.enregistrerMouvement(client, {
           session_caisse_id: expense.session_caisse_id,
           type: 'encaissement', // Reverse the decaissement
           categorie: 'depense',
           montant: parseFloat(expense.montant),
-          methode_paiement: 'espece',
+          methode_paiement: expense.methode_paiement,
           reference_type: 'depense',
           reference_id: id,
+          reverses_mouvement_id: Number(expense.mouvement_caisse_id),
           libelle: `Annulation de la dépense ${expense.numero_depense}`,
           user_id: userId
         });
+        await client.query('UPDATE mouvements_caisse SET reversed_by_mouvement_id = $1 WHERE id = $2', [
+          inverse.id,
+          expense.mouvement_caisse_id,
+        ]);
       }
 
       // Soft delete

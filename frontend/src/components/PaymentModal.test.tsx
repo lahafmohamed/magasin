@@ -191,15 +191,15 @@ describe('PaymentModal', () => {
     expect(onSubmit.mock.calls[0][0]).toMatchObject({ montant: 25000, methode_paiement: 'carte' });
   });
 
-  it('warns upfront that the till is closed for cash, with a link to open it (U-23)', () => {
+  it('warns upfront that the till is closed, for every mode, with a link to open it (U-23, lot 08-D)', () => {
     renderModal({ cashTill: 'closed', caisseHref: '/caisse' });
 
-    expect(screen.getByText('La caisse est fermée : ouvrez-la pour encaisser des espèces.')).toBeInTheDocument();
+    expect(screen.getByText('La caisse est fermée : ouvrez-la pour encaisser en espèces.')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Ouvrir la caisse' })).toHaveAttribute('href', '/caisse');
 
-    // Un paiement par carte ne passe pas par le tiroir : plus d'avertissement.
+    // Lot 08-D : une carte aussi entre dans la session — l'avertissement reste.
     fireEvent.click(screen.getByRole('radio', { name: 'Carte' }));
-    expect(screen.queryByText(/La caisse est fermée/)).not.toBeInTheDocument();
+    expect(screen.getByText('La caisse est fermée : ouvrez-la pour encaisser par carte.')).toBeInTheDocument();
   });
 
   it('hides the till link when the role cannot open the till page', () => {
@@ -225,7 +225,7 @@ describe('PaymentModal', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Enregistrer le paiement' }));
 
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('La caisse est fermée : ouvrez-la pour encaisser des espèces.');
+    expect(alert).toHaveTextContent('La caisse est fermée : ouvrez-la pour encaisser en espèces.');
     expect(screen.getByRole('link', { name: 'Ouvrir la caisse' })).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
   });

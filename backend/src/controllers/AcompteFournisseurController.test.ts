@@ -1,8 +1,11 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import app from '../server';
+import { assurerCaissesOuvertes, magasinPrincipal } from '../test/helpers';
 
 let authToken: string;
+/** Lot 18-B : un acompte fournisseur sort de la caisse ouverte de la boutique principale. */
+let magasinId: number;
 
 async function getAuthToken(): Promise<string> {
   const res = await request(app).post('/api/auth/login').send({
@@ -28,6 +31,8 @@ async function createTestFournisseur(): Promise<number> {
 describe('Acomptes Fournisseur API (Integration)', () => {
   beforeAll(async () => {
     authToken = await getAuthToken();
+    await assurerCaissesOuvertes();
+    magasinId = await magasinPrincipal();
   });
 
   describe('POST /api/tiers/:id/acomptes-fournisseur', () => {
@@ -72,7 +77,7 @@ describe('Acomptes Fournisseur API (Integration)', () => {
         .set('Authorization', `Bearer ${authToken}`)
         .send({ montant: 1000, methode_paiement: 'espece' });
       expect(res.status).toBe(422);
-      expect(res.body.error).toMatch(/magasin|session/);
+      expect(res.body.code).toBe('MAGASIN_REQUIS');
     });
 
     it('creates non-cash acompte fournisseur', async () => {
@@ -84,17 +89,19 @@ describe('Acomptes Fournisseur API (Integration)', () => {
           montant: 5000,
           methode_paiement: 'virement',
           reference_number: 'VIR-TEST-1',
+          magasin_id: magasinId,
         });
-      expect(res.status).toBe(201);
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
       expect(res.body.data?.id).toBeDefined();
       expect(parseFloat(res.body.data.montant_restant)).toBe(5000);
-      expect(res.body.data.mouvement_caisse_id).toBeNull();
+      // Lot 18-B / 08-D : un virement au fournisseur sort aussi de la session (décaissement virement).
+      expect(res.body.data.mouvement_caisse_id).toEqual(expect.any(Number));
     });
 
     it('honors idempotency_key on duplicate POST', async () => {
       const tiersId = await createTestFournisseur();
       const key = `idem-${Date.now()}`;
-      const payload = { montant: 2000, methode_paiement: 'cheque', idempotency_key: key };
+      const payload = { montant: 2000, methode_paiement: 'cheque', idempotency_key: key, magasin_id: magasinId };
 
       const r1 = await request(app)
         .post(`/api/tiers/${tiersId}/acomptes-fournisseur`)
@@ -119,7 +126,7 @@ describe('Acomptes Fournisseur API (Integration)', () => {
       await request(app)
         .post(`/api/tiers/${tiersId}/acomptes-fournisseur`)
         .set('Authorization', `Bearer ${authToken}`)
-        .send({ montant: 7500, methode_paiement: 'virement' });
+        .send({ montant: 7500, methode_paiement: 'virement', magasin_id: magasinId });
 
       const res = await request(app)
         .get(`/api/tiers/${tiersId}/acomptes-fournisseur/disponibles`)

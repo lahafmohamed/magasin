@@ -10,6 +10,7 @@ vi.mock('@/services/api', () => ({
     getSessionActive: vi.fn(),
     getMouvements: vi.fn(),
     getCloturePreview: vi.fn(),
+    getOuverture: vi.fn(),
     ouvrir: vi.fn(),
     cloturer: vi.fn(),
     mouvementDivers: vi.fn(),
@@ -41,15 +42,43 @@ const session = {
   ouvert_par_username: 'a.yao',
   total_encaissements: 1461530,
   total_decaissements: 64900,
+  encaisse_clients: 1411530,
   solde_theorique: 1446630,
   expected_cash: 666000,
   especes_encaissees: 680900,
   especes_decaissees: 64900,
   hors_especes_encaissees: 780630,
   hors_especes_decaissees: 0,
+  // Lot 23-C : un paiement de 20 000 en espèces supprimé (aller et retour dans
+  // les flux bruts, rien dans les nets) et un apport de 50 000.
   par_methode: [
-    { methode_paiement: 'espece', total_encaissements: 680900, total_decaissements: 64900, nb: 9 },
-    { methode_paiement: 'virement', total_encaissements: 630630, total_decaissements: 0, nb: 1 },
+    {
+      methode_paiement: 'espece',
+      total_encaissements: 700900,
+      total_decaissements: 84900,
+      nb: 11,
+      encaisse_clients: 630900,
+      autres_entrees: 50000,
+      sorties: 64900,
+    },
+    {
+      methode_paiement: 'virement',
+      total_encaissements: 630630,
+      total_decaissements: 0,
+      nb: 1,
+      encaisse_clients: 630630,
+      autres_entrees: 0,
+      sorties: 0,
+    },
+    {
+      methode_paiement: 'wave',
+      total_encaissements: 150000,
+      total_decaissements: 0,
+      nb: 1,
+      encaisse_clients: 150000,
+      autres_entrees: 0,
+      sorties: 0,
+    },
   ],
   session_age_hours: 6,
   requires_manager_action: false,
@@ -107,6 +136,12 @@ describe('CaisseV2', () => {
     ]);
     (caisseService.getSessionActive as ReturnType<typeof vi.fn>).mockResolvedValue(session);
     (caisseService.getMouvements as ReturnType<typeof vi.fn>).mockResolvedValue(mouvements);
+    // Lot 08-B : la fenêtre d'ouverture lit le fonds laissé à la dernière clôture.
+    (caisseService.getOuverture as ReturnType<typeof vi.fn>).mockResolvedValue({
+      magasin_id: 1,
+      fond_attendu: null,
+      session_precedente: null,
+    });
   });
 
   it('heads the till with the cash the drawer must hold (expected_cash), not the all-methods balance', async () => {
@@ -125,6 +160,20 @@ describe('CaisseV2', () => {
     // Hors espèces affiché à part.
     const horsEspeces = screen.getByText('Hors espèces, pas dans le tiroir').closest('.rounded-lg');
     expect(textOf(horsEspeces)).toContain('780 630');
+  });
+
+  it('says « Encaissé » with the definition of the home page: client takings, net of cancellations (lot 23-C)', async () => {
+    renderPage();
+    await waitFor(() =>
+      expect(textOf(screen.getByText('Espèces attendues en caisse').closest('.rounded-lg'))).toContain('666 000')
+    );
+    const texte = textOf(screen.getByText('Encaissé, tous modes').closest('.rounded-lg'));
+    expect(texte).toContain('1 411 530');
+    expect(texte).toContain('dont 630 900 FCFA en espèces, plus 50 000 FCFA d’autres entrées');
+    // Ni les flux bruts (le paiement supprimé gonflerait les entrées), ni l'ancien libellé.
+    expect(texte).not.toContain('1 461 530');
+    expect(screen.queryByText('Encaissements, tous modes')).not.toBeInTheDocument();
+    expect(textOf(screen.getByText('Sorties, tous modes').closest('.rounded-lg'))).toContain('64 900');
   });
 
   it('shows the running cash balance only for cash movements', async () => {

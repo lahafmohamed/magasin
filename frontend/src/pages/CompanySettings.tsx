@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import { MoneyInput } from '@/components/ui/money-input';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
 import { ChoiceGroup } from '@/components/ui/choice-chips';
@@ -19,6 +20,7 @@ import { RequiredMark } from '@/components/ui/required-mark';
 import { useConfirm } from '@/components/ui/confirm-dialog';
 import { MODULES, CATEGORIES_MODULES } from '@/config/modules';
 import { useModules } from '@/lib/ModulesContext';
+import { useAuth } from '@/lib/AuthContext';
 import { PROFILS_ACTIVITE, differeDuProfil, modulesDuProfil, profilActivite } from '@/config/profilsActivite';
 
 type TextKey = 'nom' | 'telephone' | 'email' | 'site_web' | 'nif' | 'rc' | 'ai' | 'cb';
@@ -64,11 +66,15 @@ const INITIAL: CompanySettings = {
   modules_desactives: [],
   type_activite: 'general',
   ticket_message: null,
+  plafond_sortie_caisse: 25000,
 };
 
 const TICKET_MESSAGE_MAX = 300;
 
 export default function CompanySettingsPage() {
+  // Lot 08-B : seul l'administrateur change le plafond des sorties de caisse.
+  const { hasRole } = useAuth();
+  const plafondModifiable = hasRole('admin');
   const { rafraichir: rafraichirModules } = useModules();
   const confirm = useConfirm();
   const [loading, setLoading] = useState(true);
@@ -396,6 +402,22 @@ export default function CompanySettingsPage() {
                 <p id="ticket_message-help" className="text-xs text-muted-foreground">
                   Imprimé en bas du ticket 80 mm de la vente comptoir. {(settings.ticket_message ?? '').length}/
                   {TICKET_MESSAGE_MAX} caractères
+                </p>
+              </div>
+
+              <div className="space-y-1.5 border-t pt-4">
+                <Label htmlFor="plafond_sortie_caisse">Plafond d’une sortie de caisse sans le gérant</Label>
+                <MoneyInput
+                  id="plafond_sortie_caisse"
+                  value={settings.plafond_sortie_caisse === undefined || settings.plafond_sortie_caisse === null ? '' : String(Math.round(Number(settings.plafond_sortie_caisse)))}
+                  onChange={(v) => updateSettings({ plafond_sortie_caisse: v === '' ? 0 : Number(v) })}
+                  className="max-w-xs"
+                  disabled={!plafondModifiable}
+                  aria-describedby="plafond_sortie_caisse-help"
+                />
+                <p id="plafond_sortie_caisse-help" className="text-xs text-muted-foreground">
+                  Au-delà, un caissier ou un vendeur ne peut pas sortir d’argent du tiroir : le gérant s’en charge
+                  {!plafondModifiable && '. Seul l’administrateur le change'}
                 </p>
               </div>
 

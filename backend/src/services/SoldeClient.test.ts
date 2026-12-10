@@ -7,7 +7,7 @@ import app from '../server';
 import pool from '../db/connection';
 import { costedStockIn } from './StockCostingService';
 import { creditService } from './CreditService';
-import { TestDB } from '../test/helpers';
+import { TestDB, assurerCaissesOuvertes } from '../test/helpers';
 
 const VERIFIER = path.join(__dirname, '../../scripts/verifier-base.mjs');
 const MIGRATION = path.join(__dirname, '../db/136_solde_client_unique.sql');
@@ -127,8 +127,26 @@ describe('Un seul solde client, juste partout (lot 04-A)', () => {
     // Créé validé ; depuis le lot 05-B, déduit d'office de ce que sa facture doit encore.
     return Number(a.avoir_id);
   }
-  const compenser = (tiersId: number, montant: number) =>
-    request(app).post(`/api/tiers/${tiersId}/compensation`).set(auth()).send({ date_compensation: jour(0), montant });
+  /**
+   * Lot 04-J : la compensation porte sur des factures choisies des deux côtés —
+   * par défaut, toutes les factures dues du contact (lues avant l'envoi).
+   */
+  async function compenser(tiersId: number, montant: number, ids?: { client: number[]; fournisseur: number[] }) {
+    const choix =
+      ids ??
+      (await (async () => {
+        const f = (await request(app).get(`/api/tiers/${tiersId}/compensation/factures`).set(auth())).body.data;
+        return {
+          client: f.client.map((x: { id: number }) => x.id),
+          fournisseur: f.fournisseur.map((x: { id: number }) => x.id),
+        };
+      })());
+    const res = await request(app)
+      .post(`/api/tiers/${tiersId}/compensation`)
+      .set(auth())
+      .send({ date_compensation: jour(0), montant, factures_client_ids: choix.client, factures_fournisseur_ids: choix.fournisseur });
+    return Object.assign(res, { choix });
+  }
 
   /** Le solde du client dans chaque vue. */
   async function vues(tiersId: number) {
@@ -179,6 +197,8 @@ describe('Un seul solde client, juste partout (lot 04-A)', () => {
     magasinId = (await pool.query('SELECT id FROM magasins WHERE location_id = $1', [locationId])).rows[0].id;
     produitId = await TestDB.createTestProduct({ reference: `TEST-REF-04A-${suffix}`, prix_vente: 5000, stock: 0 });
     await costedStockIn(pool, { produitId, locationId, quantite: 80, unitCost: 1000 });
+    // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+    await assurerCaissesOuvertes();
   });
 
   afterAll(async () => {
@@ -237,8 +257,9 @@ describe('Un seul solde client, juste partout (lot 04-A)', () => {
     const f = await facture(partiel, 40000);
     const ac = await acompte(partiel, 100000);
     await appliquer(ac, f, 40000);
-    // Un remboursement d'acompte sort toujours par la caisse de sa boutique.
-    ok(await request(app).post('/api/caisse/ouvrir').set(auth()).send({ magasin_id: magasinId, fond_initial: 100000 }), 'ouverture caisse');
+    // Un remboursement d'acompte sort par la caisse de sa boutique, déjà
+    // ouverte (lot 08-D : l'acompte par virement y est entré).
+    await assurerCaissesOuvertes();
     ok(
       await request(app).post(`/api/acomptes/${ac}/refund`).set(auth()).send({ montant: 30000, methode_paiement: 'virement', notes: 'Lot 04-A' }),
       'remboursement'
@@ -287,14 +308,15 @@ describe('Un seul solde client, juste partout (lot 04-A)', () => {
         }),
       'facture fournisseur'
     );
-    ok(await compenser(mixte, 50000), 'compensation 50 000');
+    const premiere = await compenser(mixte, 50000);
+    ok(premiere, 'compensation 50 000');
     expect(await vues(mixte)).toEqual(partout(50000));
     // Il doit encore 50 000, on lui doit 30 000 : les 30 000 se compensent (500 avant le lot).
     const reste = await compenser(mixte, 30000);
     expect(reste.status, JSON.stringify(reste.body)).toBe(201);
     expect(await vues(mixte)).toEqual(partout(20000));
-    // Au-delà de ce qu'il doit : refus en français, pas une erreur serveur.
-    const trop = await compenser(mixte, 1000);
+    // Lot 04-J : sur une facture fournisseur déjà réglée, refus en français, pas une erreur serveur.
+    const trop = await compenser(mixte, 1000, premiere.choix);
     expect(trop.status, JSON.stringify(trop.body)).toBe(422);
     expect(trop.body.error).toMatch(/fournisseur/);
   });
@@ -345,11 +367,12 @@ describe('Un seul solde client, juste partout (lot 04-A)', () => {
       .send({ tiers_id: b5, location_id: locationId, lignes: [{ produit_id: produitId, quantite: 1, prix_unitaire: 120000 }] });
     expect(refus.status, JSON.stringify(refus.body)).toBe(422);
     expect(refus.body.code).toBe('CREDIT_LIMIT_EXCEEDED');
-    expect(refus.body).toMatchObject({ plafond: 100000, encours: 85000, factures_dues: 95000, acomptes_disponibles: 10000, avoirs_disponibles: 0, apres: 205000 });
+    // Lot 04-B : l'acompte n'est plus déduit d'office de la facture — il reste disponible ; l'encours net est le même.
+    expect(refus.body).toMatchObject({ plafond: 100000, encours: 85000, factures_dues: 105000, acomptes_disponibles: 20000, avoirs_disponibles: 0, apres: 205000 });
     // Montants en espaces insécables (formatMontantFcfa) ; le nom garde ses espaces.
     expect(refus.body.error).toBe(
       `Plafond de crédit dépassé pour 04A B5 ${suffix} : ` +
-        'encours 85 000 FCFA, après 10 000 FCFA d’acomptes et d’avoirs déduits ; avec cette facture, 205 000 FCFA pour un plafond de 100 000 FCFA.'.replace(
+        'encours 85 000 FCFA, après 20 000 FCFA d’acomptes et d’avoirs déduits ; avec cette facture, 205 000 FCFA pour un plafond de 100 000 FCFA.'.replace(
           /(?<=\d) (?=\d|FCFA)/g,
           '\u00a0'
         )
@@ -370,7 +393,8 @@ describe('Un seul solde client, juste partout (lot 04-A)', () => {
       .send({ tiers_id: sansCredit, location_id: locationId, lignes: [{ produit_id: produitId, quantite: 1, prix_unitaire: 80000 }] });
     expect(nonCouverte.status, JSON.stringify(nonCouverte.body)).toBe(422);
     expect(nonCouverte.body.code).toBe('CREDIT_NON_ACCORDE');
-    expect(nonCouverte.body.error).toMatch(/ne couvrent pas cette facture/);
+    // Lot 04-B : la première facture n'a pas consommé l'acompte (il se propose) : le message compte ce qu'il doit déjà.
+    expect(nonCouverte.body.error).toMatch(/ne couvrent pas/);
   });
 
   it('relevé : solde d’ouverture, période, application en mention', async () => {

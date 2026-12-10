@@ -7,6 +7,9 @@ import { checkPeriodIsOpen } from './PeriodService';
 import { businessError, businessStatusOf } from '../utils/errors';
 import { computeLineTotals } from './PricingService';
 import { SupplierAllocationService } from './SupplierAllocationService';
+import { caisseMagasinService } from './CaisseMagasinService';
+import { isPaymentMethod } from '../utils/paymentMethods';
+import { mouvementLibelle, tiersNomSql } from '../utils/caisseLibelle';
 
 type Queryable = Pool | PoolClient;
 
@@ -474,7 +477,12 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
     reference?: string,
     effectuePar?: number,
     req?: any,
-    idempotencyKey?: string | null
+    idempotencyKey?: string | null,
+    /**
+     * Lot 18-B : la caisse d'où sort l'argent (session, sinon caisse ; sinon
+     * la seule caisse active) et la date du paiement (contrôle de période).
+     */
+    caisse: { sessionCaisseId?: number | null; magasinId?: number | null; datePaiement?: string | null } = {}
   ): Promise<PaiementFournisseurResult> {
     const cle = idempotencyKey?.trim() || null;
     // En centimes entiers : le montant contrôlé est exactement celui qui est écrit.
@@ -528,13 +536,60 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
         );
       }
 
+      // Lot 18-B : une période close ne reçoit plus de paiement (date du paiement).
+      await checkPeriodIsOpen(caisse.datePaiement ? new Date(caisse.datePaiement) : new Date(), client);
+
+      // Lot 18-B / 08-D : l'argent sort d'une caisse ouverte, quel que soit le
+      // mode (avant : aucun mouvement, le tiroir ne baissait pas — D7).
+      if (!isPaymentMethod(methodePaiement)) {
+        throw businessError(400, 'Mode de paiement invalide.');
+      }
+      const sortie = await caisseMagasinService.resoudreSessionOuverte(client, {
+        sessionCaisseId: caisse.sessionCaisseId,
+        magasinId: caisse.magasinId,
+        userId: effectuePar ?? null,
+        methode: methodePaiement,
+        geste: 'payer ce fournisseur',
+        messageMagasinRequis: 'Choisissez la caisse d’où sort l’argent du paiement.',
+      });
+
       // 4. Le paiement ; `trg_paiement_ff_iud` met la facture à jour.
       const { rows: [paiement] } = await client.query(
-        `INSERT INTO paiements_fournisseur (facture_id, montant, methode_paiement, reference, effectue_par, idempotency_key)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        `INSERT INTO paiements_fournisseur
+           (facture_id, montant, methode_paiement, reference, effectue_par, idempotency_key,
+            magasin_id, session_caisse_id, date_paiement)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9::timestamp, CURRENT_TIMESTAMP))
          RETURNING id`,
-        [factureId, montantPaiement, methodePaiement, reference || null, effectuePar || null, cle]
+        [
+          factureId, montantPaiement, methodePaiement, reference || null, effectuePar || null, cle,
+          sortie.magasinId, sortie.sessionId, caisse.datePaiement || null,
+        ]
       );
+
+      // Le décaissement, avec la référence ; espèces au-delà du tiroir : 422.
+      const { rows: [infos] } = await client.query(
+        `SELECT ff.numero_facture_fournisseur, ${tiersNomSql('t')} AS fournisseur
+           FROM factures_fournisseur ff LEFT JOIN tiers t ON t.id = ff.tiers_id
+          WHERE ff.id = $1`,
+        [factureId]
+      );
+      const mouvement = await caisseMagasinService.enregistrerMouvement(client, {
+        session_caisse_id: sortie.sessionId,
+        type: 'decaissement',
+        categorie: 'paiement_fournisseur',
+        montant: montantPaiement,
+        methode_paiement: methodePaiement,
+        reference_type: 'paiement_fournisseur',
+        reference_id: paiement.id,
+        reference_externe: reference?.trim() || null,
+        libelle: mouvementLibelle(`Paiement ${infos?.numero_facture_fournisseur ?? 'facture fournisseur'}`, infos?.fournisseur ?? null),
+        user_id: effectuePar ?? undefined,
+        idempotency_key: cle ? `${cle}:mvt` : undefined,
+      });
+      await client.query('UPDATE paiements_fournisseur SET mouvement_caisse_id = $1 WHERE id = $2', [
+        mouvement.id,
+        paiement.id,
+      ]);
 
       // Supplier ledger: debit entry (payment reduces AP liability)
       await client.query(

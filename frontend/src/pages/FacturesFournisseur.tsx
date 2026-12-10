@@ -5,6 +5,7 @@ import { AlertTriangle, FileBarChart, Plus, Trash2, Wallet } from 'lucide-react'
 import { toast } from 'sonner';
 import {
   acompteFournisseurService,
+  caisseService,
   factureFournisseurService,
   receptionService,
 } from '../services/api';
@@ -555,6 +556,10 @@ function PaiementDialog({
   const [reference, setReference] = useState('');
   const [error, setError] = useState<string | undefined>();
   const [submitting, setSubmitting] = useState(false);
+  // Lot 18-B : l'argent sort de la caisse ouverte d'une boutique, quel que soit le mode.
+  const [caisses, setCaisses] = useState<Array<{ id: number; nom: string; code?: string }>>([]);
+  const [caisseId, setCaisseId] = useState('');
+  const [caisseError, setCaisseError] = useState<string | undefined>();
   // Lot 1 (achats) : une clé par ouverture, gardée après un échec — un renvoi
   // (double clic, nouvel essai après une coupure) ne paie pas deux fois.
   const cleRef = useRef('');
@@ -569,8 +574,28 @@ function PaiementDialog({
       setMethode('virement');
       setReference('');
       setError(undefined);
+      setCaisseError(undefined);
     }
   }, [open, reste]);
+
+  useEffect(() => {
+    if (!open) return;
+    let actif = true;
+    caisseService
+      .getMagasins()
+      .then((liste) => {
+        if (!actif) return;
+        const rows = (liste ?? []).map((m: { id: number; nom: string; code?: string }) => ({ id: m.id, nom: m.nom, code: m.code }));
+        setCaisses(rows);
+        if (rows.length === 1) setCaisseId(String(rows[0].id));
+      })
+      .catch(() => {
+        /* sans la liste, le serveur choisit la seule caisse ou demande laquelle */
+      });
+    return () => {
+      actif = false;
+    };
+  }, [open]);
 
   const submit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -585,6 +610,11 @@ function PaiementDialog({
       document.getElementById('ff-paiement-montant')?.focus();
       return;
     }
+    if (caisses.length > 1 && !caisseId) {
+      setCaisseError('Choisissez la caisse d’où sort l’argent.');
+      document.getElementById('ff-paiement-caisse')?.focus();
+      return;
+    }
     setSubmitting(true);
     try {
       const paiement = await factureFournisseurService.recordPayment(facture.id, {
@@ -592,6 +622,7 @@ function PaiementDialog({
         methode_paiement: methode,
         reference: reference.trim() || undefined,
         idempotency_key: cleRef.current,
+        magasin_id: caisseId ? Number(caisseId) : undefined,
       });
       toast.success(
         paiement?.idempotent
@@ -649,6 +680,34 @@ function PaiementDialog({
               </SelectContent>
             </Select>
           </div>
+          {/* Lot 18-B : une seule caisse, déjà choisie et cachée. */}
+          {caisses.length > 1 && (
+            <div className="space-y-1.5">
+              <Label htmlFor="ff-paiement-caisse">
+                Caisse <RequiredMark />
+              </Label>
+              <Select
+                value={caisseId || undefined}
+                onValueChange={(v) => {
+                  setCaisseId(v);
+                  setCaisseError(undefined);
+                }}
+              >
+                <SelectTrigger id="ff-paiement-caisse" {...fieldErrorProps('ff-paiement-caisse', caisseError)}>
+                  <SelectValue placeholder="Choisir la caisse" />
+                </SelectTrigger>
+                <SelectContent>
+                  {caisses.map((c) => (
+                    <SelectItem key={c.id} value={String(c.id)}>
+                      {c.nom}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <FieldError id="ff-paiement-caisse">{caisseError}</FieldError>
+              <p className="text-xs text-muted-foreground">L’argent sort de cette caisse, qui doit être ouverte</p>
+            </div>
+          )}
           <div className="space-y-1.5">
             <Label htmlFor="ff-paiement-ref">Référence</Label>
             <Input

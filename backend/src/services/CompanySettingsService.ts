@@ -25,6 +25,8 @@ export interface CompanySettings {
   type_activite: TypeActivite;
   /** Message imprimé en bas du ticket de caisse 80 mm (migration 109). */
   ticket_message: string | null;
+  /** Lot 08-B : plafond d'une sortie d'argent sans accord du gérant (migration 145, 25 000 F). */
+  plafond_sortie_caisse: number;
 }
 
 export const TYPES_ACTIVITE = ['general', 'informatique', 'habillement', 'libre_service'] as const;
@@ -95,7 +97,8 @@ export class CompanySettingsService {
       taux_conversion = oldSettings.taux_conversion ?? 1,
       modules_desactives = oldSettings.modules_desactives ?? [],
       type_activite = oldSettings.type_activite ?? 'general',
-      ticket_message = oldSettings.ticket_message ?? null
+      ticket_message = oldSettings.ticket_message ?? null,
+      plafond_sortie_caisse = oldSettings.plafond_sortie_caisse ?? 25000
     } = settings;
 
     // Un message vide n'imprime rien : NULL plutôt qu'une chaîne blanche.
@@ -112,10 +115,10 @@ export class CompanySettingsService {
        SET nom = $1, adresse = $2, telephone = $3, email = $4, site_web = $5,
            nif = $6, rc = $7, ai = $8, cb = $9, devise = $10, logo_url = $11,
            taux_conversion = $12, modules_desactives = $13::jsonb,
-           type_activite = $14, ticket_message = $15
+           type_activite = $14, ticket_message = $15, plafond_sortie_caisse = $16
        WHERE id = 1
        RETURNING *`,
-      [nom, adresse, telephone, email, site_web, nif, rc, ai, cb, devise, logo_url, taux_conversion, JSON.stringify(modules), type_activite, ticketMessage]
+      [nom, adresse, telephone, email, site_web, nif, rc, ai, cb, devise, logo_url, taux_conversion, JSON.stringify(modules), type_activite, ticketMessage, plafond_sortie_caisse]
     );
 
     this.cachedSettings = rows[0];
@@ -125,7 +128,7 @@ export class CompanySettingsService {
     // image entière à chaque enregistrement) — seulement le fait qu'il a changé.
     // Sans auteur : le service ne le reçoit pas encore (lot 25-F).
     const champs = ['nom', 'adresse', 'telephone', 'email', 'site_web', 'nif', 'rc', 'ai', 'cb', 'devise',
-      'taux_conversion', 'modules_desactives', 'type_activite', 'ticket_message'];
+      'taux_conversion', 'modules_desactives', 'type_activite', 'ticket_message', 'plafond_sortie_caisse'];
     const diff = champsChanges(oldSettings ?? {}, rows[0], champs);
     const logoChange = (oldSettings?.logo_url ?? null) !== (rows[0].logo_url ?? null);
     if (diff || logoChange) {

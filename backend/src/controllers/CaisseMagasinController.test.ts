@@ -235,8 +235,9 @@ describe('Caisse magasin API (Integration)', () => {
     const open = await request(app)
       .post('/api/caisse/ouvrir')
       .set(auth())
-      .send({ magasin_id: magasinId, fond_initial: 1000 });
-    expect(open.status).toBeLessThan(300);
+      // Lot 08-B : un fonds différent de celui laissé à la clôture précédente demande un motif.
+      .send({ magasin_id: magasinId, fond_initial: 1000, motif_ecart_ouverture: 'Fonds remis à 1 000 pour le test' });
+    expect(open.status, JSON.stringify(open.body)).toBeLessThan(300);
     const sid = (open.body.data ?? open.body).id;
 
     const res = await request(app)

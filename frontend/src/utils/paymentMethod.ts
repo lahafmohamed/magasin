@@ -14,10 +14,26 @@ import type { TagHue } from '@/components/ui/tag';
  */
 export const PAYMENT_METHODS = [
   'espece', 'carte', 'cheque', 'virement',
-  'mobile_money', 'orange_money', 'mtn_money', 'wave',
+  'mobile_money', 'orange_money', 'mtn_money', 'wave', 'moov_money',
 ] as const;
 
 export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
+
+/**
+ * Lot 07-F : modes proposés à la saisie. « Mobile Money » sans opérateur reste
+ * lisible sur les anciennes lignes, mais ne se choisit plus (le serveur le
+ * refuse) : le soir, chaque opérateur se rapproche de son propre relevé.
+ */
+export const PAYMENT_METHODS_SAISIE = PAYMENT_METHODS.filter((m) => m !== 'mobile_money');
+
+/** Paiements mobiles : un numéro de transaction se note (facultatif, question 7). */
+export const MOBILE_MONEY_METHODS: ReadonlySet<PaymentMethod> = new Set<PaymentMethod>([
+  'wave',
+  'orange_money',
+  'mtn_money',
+  'moov_money',
+  'mobile_money',
+]);
 
 /**
  * Libellés français. `acompte` et `avoir` sont affichés seulement, jamais
@@ -34,12 +50,16 @@ export const PAYMENT_METHOD_LABELS: Record<PaymentMethod | 'acompte' | 'avoir', 
   wave: 'Wave',
   orange_money: 'Orange Money',
   mtn_money: 'MTN Money',
+  moov_money: 'Moov Money',
   mobile_money: 'Mobile Money',
 };
 
-/** Options prêtes pour un `<Select>` ou un groupe de choix, dans l'ordre canonique. */
+/**
+ * Options prêtes pour un `<Select>` ou un groupe de choix, dans l'ordre
+ * canonique — les modes de saisie seulement (sans l'ancien « Mobile Money »).
+ */
 export const PAYMENT_METHOD_OPTIONS: ReadonlyArray<{ value: PaymentMethod; label: string }> =
-  PAYMENT_METHODS.map((value) => ({ value, label: PAYMENT_METHOD_LABELS[value] }));
+  PAYMENT_METHODS_SAISIE.map((value) => ({ value, label: PAYMENT_METHOD_LABELS[value] }));
 
 /**
  * Teinte catégorielle (`<Tag hue>`) de chaque mode — distingue les modes entre
@@ -57,6 +77,9 @@ export const PAYMENT_METHOD_HUES: Record<PaymentMethod, TagHue> = {
   orange_money: 6,
   mtn_money: 8,
   wave: 3,
+  // Huit teintes pour neuf modes : Moov reprend celle de l'ancien « Mobile
+  // Money », qui ne se saisit plus et ne se croise presque jamais avec lui.
+  moov_money: 2,
 };
 
 export function paymentMethodHue(method?: string | null): TagHue | undefined {
@@ -73,6 +96,7 @@ const PAYMENT_METHOD_PHRASES: Record<PaymentMethod, string> = {
   orange_money: 'par Orange Money',
   mtn_money: 'par MTN Money',
   wave: 'par Wave',
+  moov_money: 'par Moov Money',
 };
 
 /** « remboursé en espèces », « payé par virement » ; code inconnu → « par un autre mode de paiement ». */

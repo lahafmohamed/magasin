@@ -59,7 +59,13 @@ export class PaiementController {
         });
         return;
       }
-      res.status(201).json({ success: true, data: result, message: result.message });
+      res.status(201).json({
+        success: true,
+        data: result,
+        message: result.message,
+        // Lot 07-F : référence déjà servie — avertir, jamais refuser.
+        ...(result.avertissement ? { avertissement: result.avertissement } : {}),
+      });
     } catch (error: any) {
       logger.error({ err: error }, 'Erreur POST /api/factures/:factureId/paiements');
       const status = businessStatusOf(error);
@@ -227,6 +233,29 @@ export class PaiementController {
     } catch (error) {
       logger.error({ err: error }, 'Erreur GET /api/paiements/stats');
       res.status(500).json({ success: false, error: 'Erreur serveur' });
+    }
+  }
+
+  /** Lot 08-K : POST /api/paiements/:id/changer-mode — corriger le mode d'un paiement sans rien effacer. */
+  static async changerMode(req: Request, res: Response): Promise<void> {
+    try {
+      const result = await rejouerSurInterblocage(() =>
+        paiementService.changerMode(Number(req.params.id), {
+          methode_paiement: req.body.methode_paiement,
+          motif: req.body.motif,
+          userId: (req as AuthRequest).user?.id ?? null,
+        })
+      );
+      res.json({ success: true, data: result, message: result.message });
+    } catch (error: any) {
+      const status = businessStatusOf(error);
+      if (!status) logger.error({ err: error }, 'Erreur POST /api/paiements/:id/changer-mode');
+      res.status(status ?? 500).json({
+        success: false,
+        error: status ? error.message : 'Erreur serveur',
+        ...(status && error.code ? { code: error.code } : {}),
+        ...(status && error.details ? error.details : {}),
+      });
     }
   }
 

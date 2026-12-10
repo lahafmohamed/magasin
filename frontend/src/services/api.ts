@@ -522,8 +522,26 @@ export const tiersService = {
     date_compensation: string;
     montant: number;
     notes?: string;
+    /** Lot 04-J : les factures éteintes, des deux côtés (au moins une de chaque). */
+    factures_client_ids: number[];
+    factures_fournisseur_ids: number[];
   }): Promise<any> => {
     const { data } = await api.post(`/tiers/${id}/compensation`, payload);
+    return data;
+  },
+
+  /** Lot 04-J : factures dues des deux côtés, pour choisir ce que la compensation éteint. */
+  getFacturesCompensables: async (id: number): Promise<FacturesCompensables> => {
+    const { data } = await api.get(`/tiers/${id}/compensation/factures`);
+    return {
+      client: Array.isArray(data?.client) ? data.client : [],
+      fournisseur: Array.isArray(data?.fournisseur) ? data.fournisseur : [],
+    };
+  },
+
+  /** Lot 04-J : défait une compensation d'un geste (motif obligatoire). */
+  annulerCompensation: async (id: number, compensationId: number, motif: string): Promise<any> => {
+    const { data } = await api.post(`/tiers/${id}/compensations/${compensationId}/annuler`, { motif });
     return data;
   },
 
@@ -799,6 +817,8 @@ export interface VenteComptoirResult {
   especes_recues: number | null;
   monnaie_rendue: number;
   message: string;
+  /** Lot 07-F : référence déjà servie dans les dernières 24 heures (jamais un refus). */
+  avertissements?: string[];
 }
 
 export interface PaiementResult {
@@ -825,6 +845,8 @@ export interface PaiementResult {
   acomptes_disponibles: number;
   /** Phrase de confirmation du serveur (« Paiement de 70 000 FCFA enregistré en espèces… »). */
   message: string;
+  /** Lot 07-F : la même référence a déjà servi dans les dernières 24 heures (jamais un refus). */
+  avertissement?: string | null;
 }
 
 export const paiementService = {
@@ -863,6 +885,20 @@ export const paiementService = {
 
   delete: async (id: number): Promise<void> => {
     await api.delete(`/paiements/${id}`);
+  },
+
+  /**
+   * Lot 08-K : changer le mode d'un paiement (gérant, admin). Caisse ouverte :
+   * contre-passation et nouveau mouvement ; journée close : correction dans la
+   * caisse ouverte, l'écart corrigé de la journée close à côté du sien.
+   */
+  changerMode: async (
+    id: number,
+    payload: { methode_paiement: PaymentMethod; motif: string }
+  ): Promise<{ ancien_mode: string; nouveau_mode: string; session_close: boolean; ecart_corrige: number | null; message: string }> => {
+    const { data: body } = await api.post(`/paiements/${id}/changer-mode`, payload, { keepEnvelope: true });
+    const result = (body && typeof body === 'object' && 'data' in body ? body.data : body) ?? {};
+    return { ...result, message: body?.message ?? result.message ?? '' };
   },
 
   /** Reçu de paiement (quittance) remis au client. */
@@ -1253,6 +1289,8 @@ export const factureFournisseurService = {
     reference?: string;
     /** Clé unique par ouverture du formulaire : un renvoi ne paie pas deux fois. */
     idempotency_key?: string;
+    /** Lot 18-B : la caisse d'où sort l'argent (obligatoire s'il y a plusieurs caisses). */
+    magasin_id?: number;
   }): Promise<PaiementFournisseurResult> => {
     const { data } = await api.post(`/factures-fournisseur/${factureId}/paiement`, payment);
     return data;
@@ -1799,6 +1837,22 @@ export interface CaisseParMethode {
   total_encaissements: number | string;
   total_decaissements: number | string;
   nb: number | string;
+  /**
+   * Lot 07-F, paiements mobiles seulement : encaissements saisis sans référence
+   * de transaction (introuvables sur le relevé de l'opérateur).
+   */
+  nb_sans_reference?: number | string;
+  montant_sans_reference?: number | string;
+  /**
+   * Lot 23-C : l'argent reçu des clients dans ce mode (paiements, acomptes),
+   * net des annulations de la session — l'« Encaissé » de l'accueil et des
+   * rapports. Encaissé + autres entrées − sorties = entrées − sorties.
+   */
+  encaisse_clients?: number | string;
+  /** Apports et autres entrées, nets de leurs annulations. */
+  autres_entrees?: number | string;
+  /** Sorties, nettes de leurs annulations (dépense supprimée). */
+  sorties?: number | string;
 }
 
 /**
@@ -1828,6 +1882,8 @@ export interface CaisseMouvement {
   tiers_id?: number | null;
   /** Client ou fournisseur concerné, quand le mouvement en a un. */
   tiers_nom?: string | null;
+  /** Lot 07-F : référence de la transaction (numéro Wave, Orange, chèque…). */
+  reference_externe?: string | null;
 }
 
 export interface CaisseCashBreakdown {
@@ -1841,6 +1897,28 @@ export interface CaisseCashBreakdown {
   par_methode?: CaisseParMethode[];
   /** Total tous modes confondus (historique, ne pas présenter comme le contenu du tiroir). */
   solde_theorique?: number | string;
+}
+
+/** Lot 08-B : réponse de `GET /caisse/ouverture/:magasin_id`. */
+export interface CaisseOuverture {
+  magasin_id: number;
+  /** Fonds laissé à la dernière clôture ; `null` le premier jour. */
+  fond_attendu: number | null;
+  session_precedente: {
+    id: number;
+    date_cloture: string | null;
+    fond_final_compte: number | null;
+    fond_laisse: number | null;
+    montant_remis: number | null;
+    remis_a: string | null;
+    cloture_par_nom: string | null;
+  } | null;
+}
+
+/** Lot 04-J : réponse de `GET /tiers/:id/compensation/factures`. */
+export interface FacturesCompensables {
+  client: Array<{ id: number; numero: string; date: string; reste: number }>;
+  fournisseur: Array<{ id: number; numero: string; numero_fournisseur: string | null; date: string; reste: number }>;
 }
 
 export const caisseService = {
@@ -1879,14 +1957,40 @@ export const caisseService = {
     return data;
   },
 
-  ouvrir: async (payload: { magasin_id: number; fond_initial: number; commentaire_ouverture?: string }): Promise<any> => {
+  /**
+   * Lot 08-B : ce que le tiroir doit contenir à l'ouverture — le fonds laissé à
+   * la dernière clôture (`fond_attendu`, `null` le premier jour).
+   */
+  getOuverture: async (magasinId: number): Promise<CaisseOuverture> => {
+    const { data } = await api.get(`/caisse/ouverture/${magasinId}`);
+    return data;
+  },
+
+  ouvrir: async (payload: {
+    magasin_id: number;
+    fond_initial: number;
+    commentaire_ouverture?: string;
+    /** Lot 08-B : obligatoire quand le fonds compté diffère du fonds laissé la veille. */
+    motif_ecart_ouverture?: string;
+  }): Promise<any> => {
     const { data } = await api.post('/caisse/ouvrir', payload);
     return data;
   },
 
   cloturer: async (
     sessionId: number,
-    payload: { fond_final_compte: number; commentaire_cloture?: string }
+    payload: {
+      fond_final_compte: number;
+      commentaire_cloture?: string;
+      /** Lot 08-B : laissé dans le tiroir pour demain (absent : tout le compté reste). */
+      fond_laisse?: number;
+      /** Lot 08-B : à qui le reste est remis (obligatoire quand il y a un reste). */
+      remis_a?: string;
+      /** Lot 08-C : dernier mouvement vu à l'écran (`null` : aucun) — 409 si un autre est passé depuis. */
+      dernier_mouvement_id?: number | null;
+      /** Lot 08-C : une clé par ouverture de la fenêtre — un renvoi rend la même clôture. */
+      cle_cloture?: string;
+    }
   ): Promise<any> => {
     const { data } = await api.post(`/caisse/cloturer/${sessionId}`, payload);
     return data;
@@ -2068,7 +2172,34 @@ export const adminUserService = {
 };
 
 // ========== REPORTS ==========
+/** Lot 23-C : réponse de `GET /reports/chiffres` — une seule définition par chiffre. */
+export interface ChiffresPeriode {
+  date_debut: string;
+  date_fin: string;
+  location_id: number | null;
+  vendu: number;
+  nombre_ventes: number;
+  panier_moyen: number | null;
+  encaisse: { total: number; par_mode: Array<{ methode_paiement: string; montant: number; nombre: number }> };
+  rembourse: { total: number; acomptes: number; avoirs: number };
+  sorti: { depenses: number };
+  vendu_a_credit: number;
+  cout: number;
+  marge: number;
+  taux_marge: number | null;
+}
+
 export const reportService = {
+  /**
+   * Lot 23-C : vendu, encaissé par mode (argent reçu, à sa date), remboursé,
+   * sorti, vendu à crédit et marge d'une période (jours entiers, bornes
+   * comprises), toutes boutiques ou une seule.
+   */
+  getChiffres: async (params: { date_debut: string; date_fin: string; location_id?: number }): Promise<ChiffresPeriode> => {
+    const { data } = await api.get('/reports/chiffres', { params });
+    return data;
+  },
+
   /**
    * Balance âgée des créances clients, paginée, avec `summary.montant_total`
    * (total dû sur tout le jeu filtré — Relances « Total à recouvrer »).
@@ -2288,6 +2419,8 @@ export interface CompanySettings {
   type_activite: TypeActivite;
   /** Message imprimé en bas du ticket de caisse (migration 109), `null` = aucun. */
   ticket_message: string | null;
+  /** Lot 08-B : plafond d'une sortie d'argent sans accord du gérant (migration 145, 25 000 F). */
+  plafond_sortie_caisse?: number | string;
 }
 
 export type TypeActivite = 'general' | 'informatique' | 'habillement' | 'libre_service';

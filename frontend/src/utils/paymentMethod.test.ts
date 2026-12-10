@@ -24,8 +24,10 @@ describe('formatPaymentMethod', () => {
 });
 
 describe('PAYMENT_METHOD_OPTIONS', () => {
-  it('lists the eight selectable modes, in canonical order, with their labels', () => {
-    expect(PAYMENT_METHOD_OPTIONS.map((o) => o.value)).toEqual([...PAYMENT_METHODS]);
+  it('lists the selectable modes, in canonical order, with their labels — Moov in, generic Mobile Money out (lot 07-F)', () => {
+    expect(PAYMENT_METHOD_OPTIONS.map((o) => o.value)).toEqual(PAYMENT_METHODS.filter((m) => m !== 'mobile_money'));
+    expect(PAYMENT_METHOD_OPTIONS.find((o) => o.value === 'moov_money')).toEqual({ value: 'moov_money', label: 'Moov Money' });
+    expect(formatPaymentMethod('mobile_money')).toBe('Mobile Money');
     expect(PAYMENT_METHOD_OPTIONS[0]).toEqual({ value: 'espece', label: 'Espèces' });
     expect(PAYMENT_METHOD_OPTIONS.some((o) => (o.value as string) === 'acompte')).toBe(false);
   });

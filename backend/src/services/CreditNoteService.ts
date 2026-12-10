@@ -1242,6 +1242,7 @@ export class CreditNoteService {
           methode_paiement,
           reference_type: 'avoir',
           reference_id: avoirId,
+          reference_externe: reference,
           libelle: mouvementLibelle(`Remboursement avoir ${numero}`, clientNom),
           user_id: userId ?? undefined,
         });

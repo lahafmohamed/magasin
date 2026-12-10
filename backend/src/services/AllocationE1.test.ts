@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import app from '../server';
 import pool from '../db/connection';
-import { TestDB } from '../test/helpers';
+import { TestDB, assurerCaissesOuvertes } from '../test/helpers';
 import { createRoleFixtures, removeRoleFixtures, RoleFixture } from '../test/roleFixtures';
 import { ClientAllocationService } from './ClientAllocationService';
 import { paiementService } from './PaiementService';
@@ -79,6 +79,8 @@ describe('E1 — un paiement règle la facture sur laquelle il est enregistré',
   beforeAll(async () => {
     const { rows } = await pool.query(`SELECT id FROM tiers WHERE code = 'PASS' AND deleted_at IS NULL`);
     comptoirId = rows[0].id;
+    // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+    await assurerCaissesOuvertes();
   });
 
   afterAll(async () => {

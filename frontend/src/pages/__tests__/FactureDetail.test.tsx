@@ -285,7 +285,7 @@ describe('FactureDetail', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Enregistrer un paiement' }));
     const dialog = await screen.findByRole('dialog');
     expect(
-      await within(dialog).findByText('La caisse est fermée : ouvrez-la pour encaisser des espèces.')
+      await within(dialog).findByText('La caisse est fermée : ouvrez-la pour encaisser en espèces.')
     ).toBeInTheDocument();
     expect(within(dialog).getByRole('link', { name: 'Ouvrir la caisse' })).toHaveAttribute('href', '/caisse');
     expect(caisseService.getSessionActive).toHaveBeenCalledWith(3);

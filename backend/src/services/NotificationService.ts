@@ -18,6 +18,7 @@ const LIBELLES_MODE_PAIEMENT: Record<PaymentMethod, string> = {
   orange_money: 'Orange Money',
   mtn_money: 'MTN Money',
   wave: 'Wave',
+  moov_money: 'Moov Money',
 };
 
 export function libelleModePaiement(methode: unknown): string {

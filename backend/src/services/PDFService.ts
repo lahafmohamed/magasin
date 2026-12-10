@@ -566,6 +566,7 @@ export class PDFService {
     const METHODE_LABELS: Record<string, string> = {
       espece: 'Espèces', carte: 'Carte bancaire', cheque: 'Chèque', virement: 'Virement',
       mobile_money: 'Mobile Money', orange_money: 'Orange Money', mtn_money: 'MTN Money', wave: 'Wave',
+      moov_money: 'Moov Money',
     };
     const fmt = (v: any) => formatNombrePdf(v);
 

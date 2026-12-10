@@ -1,5 +1,6 @@
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import pool from '../db/connection';
+import { approvisionnerCaisse, assurerCaissesOuvertes, magasinPrincipal } from '../test/helpers';
 import { factureFournisseurService } from './FactureFournisseurService';
 import { tiersService } from './TiersService';
 import { FactureFournisseurController } from '../controllers/FactureFournisseurController';
@@ -18,6 +19,15 @@ import { FactureFournisseurController } from '../controllers/FactureFournisseurC
 describe('Lot 1 — paiement fournisseur et solde fournisseur', () => {
   const tiersIds: number[] = [];
   const factureIds: number[] = [];
+  /** Lot 18-B : l'argent sort de la caisse ouverte de la boutique principale. */
+  let magasinId: number;
+
+  beforeAll(async () => {
+    const sessions = await assurerCaissesOuvertes();
+    magasinId = await magasinPrincipal();
+    // Des espèces dans le tiroir : un paiement en espèces n'en sort pas plus qu'il n'y en a (lot 08-B).
+    await approvisionnerCaisse(sessions.get(magasinId)!, 1_000_000);
+  });
 
   afterEach(async () => {
     // Ordre des clés étrangères : lignes de compte (factures et paiements),
@@ -158,7 +168,7 @@ describe('Lot 1 — paiement fournisseur et solde fournisseur', () => {
     await annulerCommeLa141(factureId);
 
     await expect(
-      factureFournisseurService.recordPayment(factureId, 1_000, 'virement')
+      factureFournisseurService.recordPayment(factureId, 1_000, 'virement', undefined, undefined, undefined, undefined, { magasinId })
     ).rejects.toMatchObject({
       statusCode: 409,
       code: 'FACTURE_ANNULEE',
@@ -185,9 +195,7 @@ describe('Lot 1 — paiement fournisseur et solde fournisseur', () => {
     const factureId = await creerFacture(tiersId, 100_000);
     const cle = `test-lot1-${suffixe()}`;
 
-    const premier = await factureFournisseurService.recordPayment(
-      factureId, 100_000, 'virement', 'VIR-001', undefined, undefined, cle
-    );
+    const premier = await factureFournisseurService.recordPayment(factureId, 100_000, 'virement', 'VIR-001', undefined, undefined, cle, { magasinId });
     expect(premier).toMatchObject({
       idempotent: false,
       facture_id: factureId,
@@ -198,9 +206,7 @@ describe('Lot 1 — paiement fournisseur et solde fournisseur', () => {
     });
 
     // La facture est soldée : le renvoi ne doit pas répondre « dépasse le reste dû ».
-    const renvoi = await factureFournisseurService.recordPayment(
-      factureId, 100_000, 'virement', 'VIR-001', undefined, undefined, cle
-    );
+    const renvoi = await factureFournisseurService.recordPayment(factureId, 100_000, 'virement', 'VIR-001', undefined, undefined, cle, { magasinId });
     expect(renvoi).toMatchObject({ idempotent: true, id: premier.id, montant: 100_000, statut: 'payee' });
 
     // Par l'API : 200, même paiement, message du rejeu.
@@ -226,20 +232,20 @@ describe('Lot 1 — paiement fournisseur et solde fournisseur', () => {
     const autreFactureId = await creerFacture(tiersId, 100_000);
     const cle = `test-lot1-${suffixe()}`;
 
-    await factureFournisseurService.recordPayment(factureId, 40_000, 'virement', undefined, undefined, undefined, cle);
+    await factureFournisseurService.recordPayment(factureId, 40_000, 'virement', undefined, undefined, undefined, cle, { magasinId });
 
     const conflit = { statusCode: 409, code: 'CLE_PAIEMENT_DEJA_UTILISEE' };
     // Autre montant sur la même facture.
     await expect(
-      factureFournisseurService.recordPayment(factureId, 30_000, 'virement', undefined, undefined, undefined, cle)
+      factureFournisseurService.recordPayment(factureId, 30_000, 'virement', undefined, undefined, undefined, cle, { magasinId })
     ).rejects.toMatchObject(conflit);
     // Autre mode de paiement.
     await expect(
-      factureFournisseurService.recordPayment(factureId, 40_000, 'cheque', undefined, undefined, undefined, cle)
+      factureFournisseurService.recordPayment(factureId, 40_000, 'cheque', undefined, undefined, undefined, cle, { magasinId })
     ).rejects.toMatchObject(conflit);
     // Autre facture.
     await expect(
-      factureFournisseurService.recordPayment(autreFactureId, 40_000, 'virement', undefined, undefined, undefined, cle)
+      factureFournisseurService.recordPayment(autreFactureId, 40_000, 'virement', undefined, undefined, undefined, cle, { magasinId })
     ).rejects.toMatchObject(conflit);
 
     expect((await paiementsDe(factureId)).map((p) => p.montant)).toEqual([40_000]);
@@ -252,8 +258,8 @@ describe('Lot 1 — paiement fournisseur et solde fournisseur', () => {
     const factureId = await creerFacture(tiersId, 100);
 
     const resultats = await enMemeTemps(factureId, [
-      () => factureFournisseurService.recordPayment(factureId, 60, 'virement'),
-      () => factureFournisseurService.recordPayment(factureId, 60, 'virement'),
+      () => factureFournisseurService.recordPayment(factureId, 60, 'virement', undefined, undefined, undefined, undefined, { magasinId }),
+      () => factureFournisseurService.recordPayment(factureId, 60, 'virement', undefined, undefined, undefined, undefined, { magasinId }),
     ]);
 
     expect(resultats.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
@@ -272,8 +278,8 @@ describe('Lot 1 — paiement fournisseur et solde fournisseur', () => {
     const factureId = await creerFacture(tiersId, 100);
 
     const resultats = await enMemeTemps(factureId, [
-      () => factureFournisseurService.recordPayment(factureId, 40, 'virement'),
-      () => factureFournisseurService.recordPayment(factureId, 40, 'espece'),
+      () => factureFournisseurService.recordPayment(factureId, 40, 'virement', undefined, undefined, undefined, undefined, { magasinId }),
+      () => factureFournisseurService.recordPayment(factureId, 40, 'espece', undefined, undefined, undefined, undefined, { magasinId }),
     ]);
 
     expect(resultats.every((r) => r.status === 'fulfilled')).toBe(true);
@@ -289,8 +295,8 @@ describe('Lot 1 — paiement fournisseur et solde fournisseur', () => {
     const cle = `test-lot1-${suffixe()}`;
 
     const resultats = await enMemeTemps(factureId, [
-      () => factureFournisseurService.recordPayment(factureId, 30, 'virement', undefined, undefined, undefined, cle),
-      () => factureFournisseurService.recordPayment(factureId, 30, 'virement', undefined, undefined, undefined, cle),
+      () => factureFournisseurService.recordPayment(factureId, 30, 'virement', undefined, undefined, undefined, cle, { magasinId }),
+      () => factureFournisseurService.recordPayment(factureId, 30, 'virement', undefined, undefined, undefined, cle, { magasinId }),
     ]);
 
     expect(resultats.every((r) => r.status === 'fulfilled')).toBe(true);
@@ -322,7 +328,7 @@ describe('Lot 1 — paiement fournisseur et solde fournisseur', () => {
   it('TiersService.getCompte : un paiement fournisseur supprimé ne compte ni dans le solde ni dans les mouvements', async () => {
     const tiersId = await creerFournisseur();
     const factureId = await creerFacture(tiersId, 10_000);
-    const vivant = await factureFournisseurService.recordPayment(factureId, 3_000, 'virement', 'VIR-VIVANT');
+    const vivant = await factureFournisseurService.recordPayment(factureId, 3_000, 'virement', 'VIR-VIVANT', undefined, undefined, undefined, { magasinId });
 
     // Comme la 141 : une application d'acompte retirée, et un paiement direct supprimé.
     await pool.query(

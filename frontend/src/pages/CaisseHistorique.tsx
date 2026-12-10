@@ -44,6 +44,12 @@ interface SessionRow {
   fond_final_compte: number | string | null;
   expected_cash?: number | string | null;
   ecart: number | string | null;
+  /** Lot 08-K : écart après correction d'un mode, à côté de l'écart d'origine. */
+  ecart_corrige?: number | string | null;
+  /** Lot 08-B : laissé dans le tiroir et remis, à qui. */
+  fond_laisse?: number | string | null;
+  montant_remis?: number | string | null;
+  remis_a?: string | null;
   commentaire_ouverture?: string | null;
   commentaire_cloture?: string | null;
   ouvert_par_username?: string | null;
@@ -51,7 +57,12 @@ interface SessionRow {
   /** Noms complets (CPG2-05) ; l'identifiant de connexion seulement à défaut. */
   ouvert_par_nom?: string | null;
   cloture_par_nom?: string | null;
-  totaux_par_methode?: Record<string, { in: number; out: number }> | null;
+  /**
+   * Gardés à la clôture. Depuis le lot 23-C : `encaisse` (reçu des clients, net
+   * des annulations), `autres` (autres entrées) et `sorties`, nets ; une clôture
+   * plus ancienne n'a que les flux bruts `in` / `out`.
+   */
+  totaux_par_methode?: Record<string, { in: number; out: number; encaisse?: number; autres?: number; sorties?: number }> | null;
 }
 
 const ouvertPar = (s: SessionRow) => s.ouvert_par_nom || s.ouvert_par_username || null;
@@ -61,6 +72,24 @@ interface Magasin {
   id: number;
   nom: string;
   code?: string;
+}
+
+/**
+ * Lot 08-K : l'écart d'une journée close reste celui du soir ; corrigée
+ * depuis (un paiement saisi dans le mauvais mode), la liste le dit aussi.
+ */
+function EcartListe({ s }: { s: SessionRow }) {
+  const corrige = toNumber(s.ecart_corrige);
+  return (
+    <span className="inline-flex flex-col items-end">
+      <Ecart value={s.ecart} statut={s.statut} />
+      {s.statut === 'cloturee' && corrige !== null && (
+        <span className="whitespace-nowrap text-xs text-muted-foreground">
+          corrigé : {formatSignedCurrency(Math.round(corrige))}
+        </span>
+      )}
+    </span>
+  );
 }
 
 interface HistoriquePage {
@@ -226,6 +255,9 @@ export default function CaisseHistorique() {
   };
 
   const detailMethodes = detail?.totaux_par_methode ? Object.entries(detail.totaux_par_methode) : [];
+  // Lot 23-C : « Encaissé » n'a qu'un sens (l'argent reçu des clients, net des
+  // annulations) ; une clôture d'avant n'a que des entrées et sorties brutes.
+  const detailNets = detailMethodes.some(([, t]) => t.encaisse !== undefined);
 
   return (
     <PageShell
@@ -337,7 +369,7 @@ export default function CaisseHistorique() {
                           <Money value={s.fond_final_compte} />
                         </TableCell>
                         <TableCell numeric>
-                          <Ecart value={s.ecart} statut={s.statut} />
+                          <EcartListe s={s} />
                         </TableCell>
                       </TableRow>
                     ))}
@@ -357,7 +389,7 @@ export default function CaisseHistorique() {
                   <DataCardRow label="Fonds initial" value={<Money value={s.fond_initial} />} numeric />
                   <DataCardRow label="Espèces attendues" value={<Money value={s.expected_cash ?? null} />} numeric />
                   <DataCardRow label="Espèces comptées" value={<Money value={s.fond_final_compte} />} numeric />
-                  <DataCardRow label="Écart" value={<Ecart value={s.ecart} statut={s.statut} />} numeric />
+                  <DataCardRow label="Écart" value={<EcartListe s={s} />} numeric />
                 </DataCard>
               ))}
             />
@@ -409,6 +441,21 @@ export default function CaisseHistorique() {
                 <KeyValue label="Écart" numeric>
                   <Ecart value={detail.ecart} statut={detail.statut} />
                 </KeyValue>
+                {toNumber(detail.ecart_corrige) !== null && (
+                  <KeyValue label="Écart corrigé" numeric>
+                    <Ecart value={detail.ecart_corrige ?? null} statut={detail.statut} />
+                  </KeyValue>
+                )}
+                {toNumber(detail.montant_remis) !== null && (toNumber(detail.montant_remis) ?? 0) > 0 && (
+                  <KeyValue label={`Remis${detail.remis_a ? ` à ${detail.remis_a}` : ''}`} numeric>
+                    <Money value={detail.montant_remis ?? null} />
+                  </KeyValue>
+                )}
+                {toNumber(detail.fond_laisse) !== null && (
+                  <KeyValue label="Laissé dans le tiroir" numeric>
+                    <Money value={detail.fond_laisse ?? null} />
+                  </KeyValue>
+                )}
               </KeyValueList>
 
               {detailMethodes.length > 0 && (
@@ -421,8 +468,18 @@ export default function CaisseHistorique() {
                       <TableHeader>
                         <TableRow>
                           <TableHead>Mode de paiement</TableHead>
-                          <TableHead numeric>Encaissé</TableHead>
-                          <TableHead numeric>Décaissé</TableHead>
+                          {detailNets ? (
+                            <>
+                              <TableHead numeric>Encaissé</TableHead>
+                              <TableHead numeric>Autres entrées</TableHead>
+                              <TableHead numeric>Sorties</TableHead>
+                            </>
+                          ) : (
+                            <>
+                              <TableHead numeric>Entrées</TableHead>
+                              <TableHead numeric>Sorties</TableHead>
+                            </>
+                          )}
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -431,12 +488,28 @@ export default function CaisseHistorique() {
                             <TableCell>
                               <Tag hue={paymentMethodHue(methode)}>{formatPaymentMethod(methode)}</Tag>
                             </TableCell>
-                            <TableCell numeric>
-                              <Money value={t.in} />
-                            </TableCell>
-                            <TableCell numeric>
-                              <Money value={t.out} />
-                            </TableCell>
+                            {detailNets ? (
+                              <>
+                                <TableCell numeric>
+                                  <Money value={t.encaisse ?? null} />
+                                </TableCell>
+                                <TableCell numeric>
+                                  <Money value={t.autres ?? null} />
+                                </TableCell>
+                                <TableCell numeric>
+                                  <Money value={t.sorties ?? null} />
+                                </TableCell>
+                              </>
+                            ) : (
+                              <>
+                                <TableCell numeric>
+                                  <Money value={t.in} />
+                                </TableCell>
+                                <TableCell numeric>
+                                  <Money value={t.out} />
+                                </TableCell>
+                              </>
+                            )}
                           </TableRow>
                         ))}
                       </TableBody>

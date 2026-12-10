@@ -3,7 +3,7 @@ import zlib from 'node:zlib';
 import request from 'supertest';
 import app from '../server';
 import pool from '../db/connection';
-import { TestDB } from '../test/helpers';
+import { TestDB, assurerCaissesOuvertes, retirerBoutiqueDeTest } from '../test/helpers';
 import { costedStockIn } from './StockCostingService';
 import { lignePourPdf, totauxPourPdf } from './PDFService';
 
@@ -88,6 +88,8 @@ beforeAll(async () => {
   );
   locationId = loc.id;
   tiersId = await TestDB.createTestClient({ nom: `Client papier ${suffix}` });
+  // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+  await assurerCaissesOuvertes();
 });
 
 afterAll(async () => {
@@ -99,7 +101,7 @@ afterAll(async () => {
   await pool.query('DELETE FROM mouvements_stock WHERE produit_id = ANY($1::int[])', [produitIds]);
   await pool.query('DELETE FROM stock_par_location WHERE produit_id = ANY($1::int[])', [produitIds]);
   await pool.query('DELETE FROM produits WHERE id = ANY($1::int[])', [produitIds]);
-  await pool.query('DELETE FROM stock_locations WHERE id = $1', [locationId]);
+  await retirerBoutiqueDeTest(locationId);
   await pool.query('DELETE FROM compte_client_lignes WHERE tiers_id = $1', [tiersId]);
   await pool.query('DELETE FROM tiers WHERE id = $1', [tiersId]);
   if (deviseAvant !== undefined) {

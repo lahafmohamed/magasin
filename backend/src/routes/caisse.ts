@@ -22,6 +22,9 @@ router.get('/magasins', CaisseMagasinController.getMagasins);
 // Get active session for a magasin
 router.get('/session-active', CaisseMagasinController.getSessionActive);
 
+// Lot 08-B : fonds attendu à l'ouverture (laissé à la dernière clôture)
+router.get('/ouverture/:magasin_id', CaisseMagasinController.getOuverture);
+
 // Open new session
 router.post('/ouvrir', authorize(['admin', 'manager', 'caissier', 'magasin_staff']), validateBody(ouvrirSessionCaisseSchema), CaisseMagasinController.ouvrirSession);
 

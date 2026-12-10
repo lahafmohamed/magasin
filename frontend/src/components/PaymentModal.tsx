@@ -33,7 +33,7 @@ import {
 } from '../utils/errors';
 import { verifierApresCoupure } from '../utils/apresCoupure';
 import { useNetworkStatus } from '../hooks/useNetworkStatus';
-import { PAYMENT_METHOD_OPTIONS, type PaymentMethod } from '../utils/paymentMethod';
+import { PAYMENT_METHOD_OPTIONS, paymentMethodPhrase, type PaymentMethod } from '../utils/paymentMethod';
 
 /** Ce que la fenêtre transmet à l'appelant, qui l'envoie tel quel à l'API. */
 export interface PaymentModalSubmit {
@@ -151,7 +151,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
 
   const needsReference = methode === 'cheque' || methode === 'virement';
   const tillClosed = cashTill === 'closed' || closedByServer;
-  const showTillWarning = methode === 'espece' && tillClosed;
+  // Lot 08-D : tout argent passe par la caisse ouverte, quel que soit le mode.
+  const showTillWarning = tillClosed;
 
   const montantNum = montant ? Number(montant) : 0;
   const recuNum = recu ? Number(recu) : 0;
@@ -370,7 +371,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
             >
               <Lock className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
               <div className="space-y-1">
-                <p>La caisse est fermée : ouvrez-la pour encaisser des espèces.</p>
+                <p>La caisse est fermée : ouvrez-la pour encaisser {paymentMethodPhrase(methode)}.</p>
                 {caisseHref && (
                   <Link
                     to={caisseHref}

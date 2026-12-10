@@ -155,25 +155,31 @@ describe('VenteComptoir', () => {
     });
   });
 
-  it('bloque les espèces quand la caisse du magasin est fermée, mais laisse payer par mobile money', async () => {
+  it('lot 07-F : caisse fermée, rien ne s’encaisse — espèces comme Wave', async () => {
     mocked(caisseService.getSessionActive).mockResolvedValue(null);
     const user = userEvent.setup();
     renderPage();
     await scan(user, BARCODE);
     await screen.findByText('T-shirt bleu M');
 
-    expect(await screen.findByText(/est fermée : ouvrez-la pour encaisser des espèces/)).toBeInTheDocument();
+    expect(await screen.findByText(/est fermée : ouvrez-la pour encaisser en espèces/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Encaisser/ })).toBeDisabled();
 
     await user.click(screen.getByRole('radio', { name: 'Wave' }));
-    const encaisser = screen.getByRole('button', { name: /Encaisser/ });
-    expect(encaisser).toBeEnabled();
-    await user.click(encaisser);
-    await waitFor(() => expect(factureService.createVenteComptoir).toHaveBeenCalled());
-    expect(mocked(factureService.createVenteComptoir).mock.calls[0][0]).toMatchObject({
-      paiements: [{ methode_paiement: 'wave' }],
-      especes_recues: undefined,
-    });
+    expect(await screen.findByText(/est fermée : ouvrez-la pour encaisser par Wave/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Encaisser/ })).toBeDisabled();
+    expect(factureService.createVenteComptoir).not.toHaveBeenCalled();
+  });
+
+  it('lot 07-F : Moov Money se choisit, l’ancien « Mobile Money » sans opérateur ne se propose plus', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await scan(user, BARCODE);
+    await screen.findByText('T-shirt bleu M');
+    expect(screen.getByRole('radio', { name: 'Moov Money' })).toBeInTheDocument();
+    expect(screen.queryByRole('radio', { name: 'Mobile Money' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: 'Moov Money' }));
+    expect(screen.getByLabelText(/Référence/)).toBeInTheDocument();
   });
 
   it('refuse des espèces reçues inférieures au total', async () => {

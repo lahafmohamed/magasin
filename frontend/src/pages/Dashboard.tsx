@@ -48,7 +48,6 @@ import {
   demandeService,
   devisService,
   factureService,
-  paiementService,
   produitService,
   receptionService,
   reportService,
@@ -778,7 +777,9 @@ function TillAmountRow({
 function TillBlock({ till, showName, onRetry }: { till: Till; showName: boolean; onRetry: () => void }) {
   const { user } = useAuth();
   const s = till.session;
-  const takings = (s?.par_methode ?? []).filter((m) => num(m.total_encaissements) > 0);
+  // Lot 23-C : « Encaissé » = l'argent reçu des clients, net des annulations —
+  // la définition de la caisse et des rapports (les apports n'en sont pas).
+  const takings = (s?.par_methode ?? []).filter((m) => num(m.encaisse_clients ?? m.total_encaissements) > 0);
   const isManagerRole = user?.role === 'admin' || user?.role === 'manager';
   // P-M2 : ouverte un jour précédent, pas encore bloquée — à clôturer maintenant.
   const late = s && !isStale(s) ? previousDayTill(s.date_ouverture) : null;
@@ -801,7 +802,7 @@ function TillBlock({ till, showName, onRetry }: { till: Till; showName: boolean;
           </Button>
         </div>
       ) : !s ? (
-        <p className="text-sm text-muted-foreground">La caisse est fermée. Ouvrez-la pour encaisser des espèces.</p>
+        <p className="text-sm text-muted-foreground">La caisse est fermée. Ouvrez-la pour encaisser, quel que soit le mode de paiement.</p>
       ) : (
         <>
           {isStale(s) && (
@@ -842,7 +843,7 @@ function TillBlock({ till, showName, onRetry }: { till: Till; showName: boolean;
                 {takings.map((m) => (
                   <li key={m.methode_paiement} className="flex items-center justify-between gap-3 text-sm">
                     <Tag hue={paymentMethodHue(m.methode_paiement)}>{formatPaymentMethod(m.methode_paiement)}</Tag>
-                    <Money value={m.total_encaissements} />
+                    <Money value={m.encaisse_clients ?? m.total_encaissements} />
                   </li>
                 ))}
               </ul>
@@ -1887,7 +1888,19 @@ function ManagerHub() {
   const lowStock = useQuery(`stock-bas#${rk}`, () =>
     produitService.getAll(undefined, undefined, true, 1, 5, 'stock', 'asc')
   );
-  const paiements = useQuery<PaiementStats | null>(`paiements#${rk}`, () => paiementService.getStats());
+  // Lot 23-C : l'encaissé du jour vient de la seule définition (argent reçu des
+  // clients, paiements et acomptes, à sa date) — plus de `/paiements/stats`,
+  // qui comptait les acomptes à leur application et les modes depuis toujours.
+  const paiements = useQuery<PaiementStats | null>(`chiffres-jour#${rk}`, async () => {
+    const maintenant = new Date();
+    const jour = `${maintenant.getFullYear()}-${String(maintenant.getMonth() + 1).padStart(2, '0')}-${String(maintenant.getDate()).padStart(2, '0')}`;
+    const c = await reportService.getChiffres({ date_debut: jour, date_fin: jour });
+    const parMethode = c.encaisse.par_mode.map((m) => ({ methode_paiement: m.methode_paiement, nombre: m.nombre, total: m.montant }));
+    return {
+      par_methode: parMethode,
+      aujourdhui: { total: c.encaisse.total, nombre: parMethode.reduce((s, m) => s + num(m.nombre), 0) },
+    };
+  });
 
   // Activité commerciale
   const trends = useQuery(`ca#${period}#${rk}`, async () => ({
@@ -2759,8 +2772,8 @@ function ManagerHub() {
 
       {(paiements.error || paiements.data === undefined || paymentMethods.length > 0) && (
         <SectionCard
-          title="Encaissements par mode de paiement"
-          description="Cumul de tous les paiements enregistrés"
+          title="Encaissements du jour par mode de paiement"
+          description="Argent reçu des clients aujourd’hui : paiements et acomptes"
         >
           {paiements.error ? (
             <SectionError title="Impossible de charger les encaissements" error={paiements.error} onRetry={paiements.reload} />

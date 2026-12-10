@@ -6,7 +6,7 @@ import app from '../server';
 import pool from '../db/connection';
 import { FactureService } from './FactureService';
 import { costedStockIn } from './StockCostingService';
-import { TestDB } from '../test/helpers';
+import { TestDB, assurerCaissesOuvertes } from '../test/helpers';
 
 const factureService = new FactureService();
 const VERIFIER = path.join(__dirname, '../../scripts/verifier-base.mjs');
@@ -112,6 +112,8 @@ describe('Contacts : une dette ne disparaît pas avec son contact (lot 19-A)', (
     produitId = await TestDB.createTestProduct({ reference: `TEST-REF-19A-${suffix}`, prix_vente: 7000, stock: 0 });
     await costedStockIn(pool, { produitId, locationId, quantite: 40, unitCost: 3000 });
     passId = (await pool.query(`SELECT id FROM tiers WHERE code = 'PASS'`)).rows[0].id;
+    // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+    await assurerCaissesOuvertes();
   });
 
   afterAll(async () => {

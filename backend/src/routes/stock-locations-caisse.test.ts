@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import app from '../server';
 import pool from '../db/connection';
-import { TestDB } from '../test/helpers';
+import { TestDB, assurerCaissesOuvertes } from '../test/helpers';
 
 /**
  * Lots 08-G et 13-B.
@@ -45,6 +45,8 @@ describe('Emplacements : caisse de chaque boutique et type de site', () => {
     const login = await request(app).post('/api/auth/login').send({ username: 'admin', password: 'admin123' });
     token = login.body.data.token;
     produitId = await TestDB.createTestProduct({ reference: `LOC-${suffix}`, nom: 'Article emplacement', prix_vente: 1500, stock: 0 });
+    // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+    await assurerCaissesOuvertes();
   });
 
   afterAll(async () => {
@@ -130,8 +132,13 @@ describe('Emplacements : caisse de chaque boutique et type de site', () => {
     expect(res.status).toBe(201);
     const id = res.body.data.id;
     await stocker(id);
+    // Lot 07-F : une vente Wave passe par la caisse ouverte de la boutique.
+    const fermee = await vendre(id, 'wave');
+    expect(fermee.status).toBe(409);
+    expect(fermee.body.code).toBe('CAISSE_FERMEE');
+    await assurerCaissesOuvertes();
     const vente = await vendre(id, 'wave');
-    expect(vente.status).toBe(201);
+    expect(vente.status, JSON.stringify(vente.body)).toBe(201);
     factureIds.push(vente.body.data.facture_id);
     const lieux = await request(app).get('/api/produits/ventes/locations').set(auth());
     expect(lieux.body.data.map((l: { id: number }) => l.id)).toContain(id);

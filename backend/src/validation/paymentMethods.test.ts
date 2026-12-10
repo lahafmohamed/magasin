@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import pool from '../db/connection';
-import { PAYMENT_METHODS, PAYMENT_METHODS_WITH_COMPENSATION, toPaiementMethod } from '../utils/paymentMethods';
+import { PAYMENT_METHODS, PAYMENT_METHODS_SAISIE, PAYMENT_METHODS_WITH_COMPENSATION, toPaiementMethod } from '../utils/paymentMethods';
 import { createDepenseSchema, createPaiementSchema } from './schemas';
 
 /**
@@ -31,11 +31,11 @@ describe('modes de règlement — liste canonique vs contraintes SQL', () => {
   it.each([
     'mouvements_caisse_methode_paiement_check',
     'depenses_methode_paiement_check',
-  ])('%s accepte exactement les 8 modes canoniques', async (constraint) => {
+  ])('%s accepte exactement les modes canoniques (Moov compris, lot 07-F)', async (constraint) => {
     expect(await constraintMembers(constraint)).toEqual([...PAYMENT_METHODS].sort());
   });
 
-  it('paiements_methode_paiement_check accepte les 8 modes plus « avoir » (lot 05-B)', async () => {
+  it('paiements_methode_paiement_check accepte les modes canoniques plus « avoir » (lot 05-B)', async () => {
     // « avoir » marque la déduction d'un avoir sur sa facture : écrite par le
     // serveur seul (CreditNoteService), jamais saisie comme mode de règlement.
     expect(await constraintMembers('paiements_methode_paiement_check')).toEqual(
@@ -53,12 +53,12 @@ describe('modes de règlement — liste canonique vs contraintes SQL', () => {
     'acomptes_clients_methode_paiement_check',
     'acomptes_fournisseur_methode_paiement_check',
     'paiements_fournisseur_methode_paiement_check',
-  ])('%s accepte les 8 modes plus compensation', async (constraint) => {
+  ])('%s accepte les modes canoniques plus compensation', async (constraint) => {
     expect(await constraintMembers(constraint)).toEqual([...PAYMENT_METHODS_WITH_COMPENSATION].sort());
   });
 
-  it('le schéma de dépense accepte tout mode accepté par la base', () => {
-    for (const methode of PAYMENT_METHODS) {
+  it('le schéma de dépense accepte tout mode de saisie (lot 07-F)', () => {
+    for (const methode of PAYMENT_METHODS_SAISIE) {
       const parsed = createDepenseSchema.safeParse({
         magasin_id: 1,
         categorie_id: 1,
@@ -68,6 +68,16 @@ describe('modes de règlement — liste canonique vs contraintes SQL', () => {
       });
       expect(parsed.success, `méthode refusée par Zod: ${methode}`).toBe(true);
     }
+  });
+
+  it('lot 07-F : l’ancien « Mobile Money » sans opérateur est refusé à la saisie, Moov accepté', () => {
+    const base = { magasin_id: 1, categorie_id: 1, montant: 1000, description: 'Test' };
+    const refuse = createDepenseSchema.safeParse({ ...base, methode_paiement: 'mobile_money' });
+    expect(refuse.success).toBe(false);
+    expect(JSON.stringify(refuse.error?.issues)).toContain('Choisissez l’opérateur');
+    expect(createDepenseSchema.safeParse({ ...base, methode_paiement: 'moov_money' }).success).toBe(true);
+    expect(PAYMENT_METHODS_SAISIE).not.toContain('mobile_money');
+    expect(PAYMENT_METHODS).toContain('mobile_money');
   });
 
   it('le schéma de paiement refuse un mode hors liste', () => {

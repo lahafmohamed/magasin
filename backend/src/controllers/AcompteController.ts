@@ -15,7 +15,12 @@ export class AcompteController {
   private static respondError(res: Response, err: any, context: string): void {
     logger.error({ err }, context);
     const status = businessStatusOf(err);
-    res.status(status ?? 500).json({ success: false, error: status ? err.message : 'Erreur serveur' });
+    // Le code métier (`CAISSE_FERMEE`…) accompagne le message : l'écran agit dessus.
+    res.status(status ?? 500).json({
+      success: false,
+      error: status ? err.message : 'Erreur serveur',
+      ...(status && err?.code ? { code: err.code } : {}),
+    });
   }
 
   /**

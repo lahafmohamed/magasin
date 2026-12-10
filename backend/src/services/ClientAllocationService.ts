@@ -220,8 +220,10 @@ export class ClientAllocationService {
    *   `countedAcompteMoney()` so that recording, editing or deleting a payment
    *   never spends a deposit the invoices did not already count (decision D3,
    *   2026-10-23: acomptes are applied only through their explicit action).
-   *   Omitted = every available acompte balance is pooled (facture creation,
-   *   BL conversion, avoir, compensation, acompte apply/refund).
+   *   Since lot 04-B (question 13, 2026-12-10) every application path passes
+   *   it — facture creation, BL conversion, facture deletion, avoir,
+   *   compensation, acompte apply/refund: an acompte is offered, never taken.
+   *   Omitted = every available acompte balance is pooled (no caller left).
    */
   static async recomputeClientAllocations(
     clientId: number,

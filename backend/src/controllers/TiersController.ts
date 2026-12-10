@@ -5,7 +5,7 @@ import { CompensationService } from '../services/CompensationService';
 import { acompteService } from '../services/AcompteService';
 import { pdfService } from '../services/PDFService';
 import { SupplierAllocationService } from '../services/SupplierAllocationService';
-import { businessStatusOf, respondWithError } from '../utils/errors';
+import { businessStatusOf, rejouerSurInterblocage, respondWithError } from '../utils/errors';
 import { AuthRequest } from '../middleware/auth';
 import { AuditService } from '../services/AuditService';
 import { formatMontantFcfa } from '../utils/money';
@@ -250,7 +250,16 @@ export class TiersController {
         res.status(200).json({ success: true, data: result.acompte, idempotent: true });
         return;
       }
-      res.status(201).json({ success: true, data: { ...result.acompte, mouvement_caisse_id: result.mouvement_caisse_id } });
+      res.status(201).json({
+        success: true,
+        data: {
+          ...result.acompte,
+          mouvement_caisse_id: result.mouvement_caisse_id,
+          ...(result.avertissement ? { avertissement: result.avertissement } : {}),
+        },
+        // Lot 07-F : référence déjà servie — avertir, jamais refuser.
+        ...(result.avertissement ? { avertissement: result.avertissement } : {}),
+      });
     } catch (err: any) {
       const status = businessStatusOf(err);
       if (status) {
@@ -297,11 +306,14 @@ export class TiersController {
   static async createCompensation(req: Request, res: Response): Promise<void> {
     try {
       const tiersId = parseInt(req.params.id);
-      const result = await CompensationService.create({
-        ...req.body,
-        tiers_id: tiersId,
-        cree_par: (req as any).user?.id,
-      });
+      // Lot 04-J : rejouée une fois sur interblocage (factures des deux côtés verrouillées).
+      const result = await rejouerSurInterblocage(() =>
+        CompensationService.create({
+          ...req.body,
+          tiers_id: tiersId,
+          cree_par: (req as any).user?.id,
+        })
+      );
       res.status(201).json({ success: true, data: result });
     } catch (err: any) {
       // Lot 04-A : refus métier (contact, rôles, rien à compenser, montant) en
@@ -312,7 +324,43 @@ export class TiersController {
         res.status(500).json({ success: false, error: 'Erreur serveur' });
         return;
       }
-      res.status(status).json({ success: false, error: err.message });
+      res.status(status).json({
+        success: false,
+        error: err.message,
+        ...(err.code ? { code: err.code } : {}),
+        ...(err.details ?? {}),
+      });
+    }
+  }
+
+  /** Lot 04-J : GET /api/tiers/:id/compensation/factures — factures dues des deux côtés. */
+  static async getFacturesCompensables(req: Request, res: Response): Promise<void> {
+    try {
+      res.json({ success: true, data: await CompensationService.facturesCompensables(parseInt(req.params.id)) });
+    } catch (err: any) {
+      console.error('TiersController.getFacturesCompensables:', err);
+      res.status(500).json({ success: false, error: 'Erreur serveur' });
+    }
+  }
+
+  /** Lot 04-J : POST /api/tiers/:id/compensations/:compensationId/annuler — défait la compensation d'un geste. */
+  static async annulerCompensation(req: Request, res: Response): Promise<void> {
+    try {
+      const result = await rejouerSurInterblocage(() =>
+        CompensationService.annuler(parseInt(req.params.id), parseInt(req.params.compensationId), {
+          motif: req.body?.motif,
+          userId: (req as any).user?.id ?? null,
+        })
+      );
+      res.json({ success: true, data: result, message: 'Compensation annulée : les factures des deux côtés redeviennent dues.' });
+    } catch (err: any) {
+      const status = businessStatusOf(err) ?? (err.message?.includes('période') ? 422 : 500);
+      if (status === 500) {
+        console.error('TiersController.annulerCompensation:', err);
+        res.status(500).json({ success: false, error: 'Erreur serveur' });
+        return;
+      }
+      res.status(status).json({ success: false, error: err.message, ...(err.code ? { code: err.code } : {}) });
     }
   }
 

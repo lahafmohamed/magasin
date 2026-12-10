@@ -12,6 +12,7 @@ import { formatMontantFcfa } from '../utils/money';
 import { roundMoney } from './PricingService';
 import { mouvementLibelle, tiersNomSql } from '../utils/caisseLibelle';
 import { acteurDe, boutiquesDeVente } from './StockMagasinService';
+import { avertissementReference, referenceSaisie } from './ReferencePaiement';
 
 // Payment methods now live in utils/paymentMethods so non-service layers can
 // import them without a cycle. Re-exported here for existing importers.
@@ -57,6 +58,11 @@ export interface CreatePaiementResult {
   /** Invoice state after the recompute (E1: the payment settles this invoice). */
   reste_du: number;
   statut_facture: string;
+  /**
+   * Lot 07-F : la même référence (même mode) a déjà servi dans les dernières
+   * 24 heures — un avertissement, jamais un refus.
+   */
+  avertissement?: string | null;
   /** Client's acompte balance still available after this payment. */
   acomptes_disponibles: number;
   message: string;
@@ -326,6 +332,16 @@ export class PaiementService {
           // Sa boutique si la facture en est ; sinon sa boutique par défaut.
           if (!boutiques.some((b) => b.id === Number(locationId))) encaisseLocationId = boutiques[0].id;
         }
+        // Lot 08-D : une ancienne facture sans boutique s'encaisse dans la
+        // boutique principale (comme son stock) — l'argent a toujours un tiroir.
+        if (!encaisseLocationId) {
+          const { rows: principale } = await client.query(
+            `SELECT id FROM stock_locations
+              WHERE est_principal = true AND actif = true AND location_type = 'magasin'
+              ORDER BY id LIMIT 1`
+          );
+          if (principale[0]) encaisseLocationId = Number(principale[0].id);
+        }
         if (encaisseLocationId) {
           const { rows: magRows } = await client.query(
             'SELECT id FROM magasins WHERE location_id = $1 LIMIT 1',
@@ -349,13 +365,25 @@ export class PaiementService {
           ).rows.reduce((acc: Record<number, string>, r: { id: number; nom: string }) => ({ ...acc, [Number(r.id)]: r.nom }), {})
         : {};
 
-      if (methode_paiement === 'espece' && !effectiveSessionCaisseId) {
+      // Lot 08-D / 07-F : tout argent reçu entre dans la session de caisse,
+      // quel que soit le mode — Wave, carte ou chèque compris. Avant, seules
+      // les espèces exigeaient une caisse ouverte : un Wave reçu caisse fermée
+      // n'était compté nulle part (le soir, Wave attendu ≠ Wave réel). La part
+      // prise sur un acompte (`appliquer_acomptes`) ne fait entrer aucun
+      // argent : seule la part directe exige la caisse (contrôle à l'étape 2).
+      const exigerCaisseOuverte = async (): Promise<number> => {
+        if (effectiveSessionCaisseId) return effectiveSessionCaisseId;
         const { rows: nomRows } = encaisseLocationId
           ? await client.query('SELECT nom FROM stock_locations WHERE id = $1', [encaisseLocationId])
           : { rows: [] as Array<{ nom: string }> };
         const ou = nomRows[0]?.nom ? `de ${nomRows[0].nom}` : 'de ce magasin';
-        throw businessError(409, `La caisse ${ou} est fermée : ouvrez-la avant d’encaisser des espèces.`, 'CAISSE_FERMEE');
-      }
+        throw businessError(
+          409,
+          `La caisse ${ou} est fermée : ouvrez-la avant d’encaisser ${paymentMethodPhrase(methode_paiement)}.`,
+          'CAISSE_FERMEE'
+        );
+      };
+      if (!applyAcomptes) await exigerCaisseOuverte();
 
       // Read before any payment row moves: acompte money the invoices already
       // count (legacy state) must survive the recompute below.
@@ -424,7 +452,12 @@ export class PaiementService {
       let directPaiementId: number | null = null;
       let mouvementCaisseId: number | null = null;
 
+      let avertissement: string | null = null;
+
       if (directMontant > 0) {
+        const sessionEncaissement = await exigerCaisseOuverte();
+        // Lu avant l'écriture : le paiement ne se trouve pas lui-même.
+        avertissement = await avertissementReference(client, methode_paiement, reference);
         const { rows: payRows } = await client.query(
           `INSERT INTO paiements (
             facture_id, montant, methode_paiement, date_paiement,
@@ -434,32 +467,32 @@ export class PaiementService {
           RETURNING id, date_paiement`,
           [factureId, directMontant, methode_paiement, datePaiement,
             reference || null, notes || null,
-            effectiveSessionCaisseId, effectiveMagasinId,
+            sessionEncaissement, effectiveMagasinId,
             idempotency_key || null, userId]
         );
         directPaiementId = payRows[0].id;
 
-        // Caisse movement (any tracked method when session known). FAIL tx if fails.
-        if (effectiveSessionCaisseId) {
-          const mouvement = await caisseMagasinService.enregistrerMouvement(client, {
-            session_caisse_id: effectiveSessionCaisseId,
-            type: 'encaissement',
-            categorie: 'paiement_client',
-            montant: directMontant,
-            methode_paiement,
-            reference_type: 'paiement',
-            reference_id: directPaiementId!,
-            libelle: mouvementLibelle(`Paiement ${facture.numero_facture}`, facture.client_nom),
-            user_id: userId || undefined,
-            idempotency_key: idempotency_key ? `${idempotency_key}:mvt` : undefined,
-          });
+        // Le mouvement de caisse, pour tout mode (lot 08-D), avec la référence
+        // de la transaction (lot 07-F). Une erreur annule le paiement.
+        const mouvement = await caisseMagasinService.enregistrerMouvement(client, {
+          session_caisse_id: sessionEncaissement,
+          type: 'encaissement',
+          categorie: 'paiement_client',
+          montant: directMontant,
+          methode_paiement,
+          reference_type: 'paiement',
+          reference_id: directPaiementId!,
+          reference_externe: referenceSaisie(reference),
+          libelle: mouvementLibelle(`Paiement ${facture.numero_facture}`, facture.client_nom),
+          user_id: userId || undefined,
+          idempotency_key: idempotency_key ? `${idempotency_key}:mvt` : undefined,
+        });
 
-          await client.query(
-            'UPDATE paiements SET mouvement_caisse_id = $1 WHERE id = $2',
-            [mouvement.id, directPaiementId]
-          );
-          mouvementCaisseId = mouvement.id;
-        }
+        await client.query(
+          'UPDATE paiements SET mouvement_caisse_id = $1 WHERE id = $2',
+          [mouvement.id, directPaiementId]
+        );
+        mouvementCaisseId = mouvement.id;
 
         // Ledger
         await client.query(
@@ -524,6 +557,7 @@ export class PaiementService {
         direct_montant: directMontant,
         methode_paiement,
         session_caisse_id: directPaiementId ? effectiveSessionCaisseId : null,
+        avertissement,
         mouvement_caisse_id: mouvementCaisseId,
         encaisse_en_caisse: mouvementCaisseId !== null,
         reste_du: resteDu,
@@ -715,17 +749,25 @@ export class PaiementService {
           if (mvtRows[0].session_statut !== 'ouverte') {
             throw businessError(409, 'Paiement lié à une session de caisse fermée — suppression impossible');
           }
-          await caisseMagasinService.enregistrerMouvement(client, {
+          // Lot 23-C : un contre-mouvement du paiement (même catégorie, lié à
+          // son mouvement), plus un faux « remboursement client » : la caisse
+          // et `ChiffresService` disent le même encaissé ce jour-là.
+          const inverse = await caisseMagasinService.enregistrerMouvement(client, {
             session_caisse_id: mvtRows[0].session_caisse_id,
             type: 'decaissement',
-            categorie: 'remboursement_client',
+            categorie: 'paiement_client',
             montant: parseFloat(payment.montant),
             methode_paiement: payment.methode_paiement,
             reference_type: 'paiement',
             reference_id: payment.id,
+            reverses_mouvement_id: Number(payment.mouvement_caisse_id),
             libelle: mouvementLibelle(`Annulation paiement ${payment.numero_facture}`, payment.client_nom),
             user_id: userId || undefined,
           });
+          await client.query('UPDATE mouvements_caisse SET reversed_by_mouvement_id = $1 WHERE id = $2', [
+            inverse.id,
+            payment.mouvement_caisse_id,
+          ]);
         }
       }
 
@@ -765,6 +807,196 @@ export class PaiementService {
     } catch (error) {
       await client.query('ROLLBACK');
       logger.debug({ err: error, paiementId: id }, 'Suppression paiement annulée');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Lot 08-K : « Changer le mode » d'un paiement (gérant, admin), motif
+   * obligatoire, sans rien effacer.
+   *
+   * - Sa session de caisse est ouverte : son mouvement est contre-passé (même
+   *   mode que lui, `reverses_mouvement_id`) et un nouveau est écrit avec le
+   *   bon mode ; le paiement pointe vers le nouveau. Une sortie d'espèces
+   *   au-delà du tiroir reste refusée (l'argent n'y est plus).
+   * - Sa journée est close : jamais de réouverture. Deux mouvements de
+   *   catégorie `correction` (l'ancien mode sort, le nouveau entre) vont dans
+   *   la session ouverte de la boutique, liés au mouvement d'origine ; ils ne
+   *   touchent ni les espèces attendues ni les totaux du jour, et la session
+   *   close garde son écart avec l'écart corrigé à côté (`ecart_corrige`).
+   */
+  async changerMode(
+    id: number,
+    input: { methode_paiement: PaymentMethod; motif: string; userId: number | null }
+  ): Promise<{ paiement_id: number; ancien_mode: string; nouveau_mode: string; session_close: boolean; ecart_corrige: number | null; message: string }> {
+    const motif = input.motif?.trim() || '';
+    if (motif.length < 3) throw businessError(422, 'Indiquez pourquoi le mode change.', 'MOTIF_REQUIS');
+    const nouveau = input.methode_paiement;
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const { rows: [paiement] } = await client.query(
+        `SELECT p.*, f.numero_facture, f.statut AS facture_statut,
+                (SELECT ${tiersNomSql('t')} FROM tiers t WHERE t.id = f.tiers_id) AS client_nom
+           FROM paiements p JOIN factures f ON f.id = p.facture_id
+          WHERE p.id = $1 FOR UPDATE OF p`,
+        [id]
+      );
+      if (!paiement || paiement.deleted_at) throw businessError(404, 'Paiement non trouvé');
+      if (paiement.source !== 'direct' || paiement.avoir_id) {
+        throw businessError(409, 'Seul un paiement reçu se corrige ainsi (ni acompte appliqué, ni avoir déduit).', 'PAIEMENT_NON_CORRIGEABLE');
+      }
+      if (!paiement.mouvement_caisse_id) {
+        throw businessError(409, 'Ce paiement n’est pas passé par la caisse : il ne se corrige pas ici.', 'PAIEMENT_HORS_CAISSE');
+      }
+      const ancien: PaymentMethod = paiement.methode_paiement;
+      if (ancien === nouveau) {
+        throw businessError(422, `Ce paiement est déjà enregistré ${paymentMethodPhrase(nouveau)}.`, 'MODE_INCHANGE');
+      }
+      await checkPeriodIsOpen(new Date(paiement.date_paiement), client);
+      const montant = parseFloat(paiement.montant);
+
+      const { rows: [origine] } = await client.query(
+        `SELECT m.id, m.session_caisse_id, s.statut AS session_statut, s.magasin_id, s.ecart
+           FROM mouvements_caisse m JOIN sessions_caisse s ON s.id = m.session_caisse_id
+          WHERE m.id = $1`,
+        [paiement.mouvement_caisse_id]
+      );
+      if (!origine) throw businessError(409, 'Le mouvement de caisse de ce paiement est introuvable.', 'PAIEMENT_HORS_CAISSE');
+      const libelle = mouvementLibelle(`Paiement ${paiement.numero_facture}`, paiement.client_nom);
+
+      let sessionClose = false;
+      let ecartCorrige: number | null = null;
+
+      if (origine.session_statut === 'ouverte') {
+        const inverse = await caisseMagasinService.enregistrerMouvement(client, {
+          session_caisse_id: origine.session_caisse_id,
+          type: 'decaissement',
+          categorie: 'paiement_client',
+          montant,
+          methode_paiement: ancien,
+          reference_type: 'paiement',
+          reference_id: id,
+          reverses_mouvement_id: Number(origine.id),
+          libelle: `${libelle} — mode corrigé (${motif})`.slice(0, 255),
+          user_id: input.userId ?? undefined,
+        });
+        await client.query('UPDATE mouvements_caisse SET reversed_by_mouvement_id = $1 WHERE id = $2', [inverse.id, origine.id]);
+        const remplace = await caisseMagasinService.enregistrerMouvement(client, {
+          session_caisse_id: origine.session_caisse_id,
+          type: 'encaissement',
+          categorie: 'paiement_client',
+          montant,
+          methode_paiement: nouveau,
+          reference_type: 'paiement',
+          reference_id: id,
+          reference_externe: paiement.reference ?? null,
+          libelle,
+          user_id: input.userId ?? undefined,
+        });
+        await client.query('UPDATE paiements SET methode_paiement = $1, mouvement_caisse_id = $2 WHERE id = $3', [
+          nouveau,
+          remplace.id,
+          id,
+        ]);
+      } else {
+        // Journée close : la correction va dans la session ouverte de la même
+        // boutique, sans toucher aux espèces ni aux totaux du jour.
+        sessionClose = true;
+        const { rows: [ouverte] } = await client.query(
+          `SELECT s.id, m.nom AS magasin_nom FROM magasins m
+             LEFT JOIN sessions_caisse s ON s.magasin_id = m.id AND s.statut = 'ouverte'
+            WHERE m.id = $1`,
+          [origine.magasin_id]
+        );
+        if (!ouverte?.id) {
+          throw businessError(
+            409,
+            `La journée de ce paiement est close : ouvrez la caisse de ${ouverte?.magasin_nom ?? 'la boutique'} pour y enregistrer la correction.`,
+            'CAISSE_FERMEE'
+          );
+        }
+        const sortie = await caisseMagasinService.enregistrerMouvement(client, {
+          session_caisse_id: Number(ouverte.id),
+          type: 'decaissement',
+          categorie: 'correction',
+          montant,
+          methode_paiement: ancien,
+          reference_type: 'paiement',
+          reference_id: id,
+          reverses_mouvement_id: Number(origine.id),
+          libelle: `Correction ${paiement.numero_facture} (journée close) : n’était pas ${paymentMethodPhrase(ancien)} — ${motif}`.slice(0, 255),
+          user_id: input.userId ?? undefined,
+        });
+        await caisseMagasinService.enregistrerMouvement(client, {
+          session_caisse_id: Number(ouverte.id),
+          type: 'encaissement',
+          categorie: 'correction',
+          montant,
+          methode_paiement: nouveau,
+          reference_type: 'paiement',
+          reference_id: id,
+          reverses_mouvement_id: Number(origine.id),
+          reference_externe: paiement.reference ?? null,
+          libelle: `Correction ${paiement.numero_facture} (journée close) : reçu ${paymentMethodPhrase(nouveau)} — ${motif}`.slice(0, 255),
+          user_id: input.userId ?? undefined,
+        });
+        await client.query(
+          'UPDATE mouvements_caisse SET reversed_by_mouvement_id = COALESCE(reversed_by_mouvement_id, $1) WHERE id = $2',
+          [sortie.id, origine.id]
+        );
+        await client.query('UPDATE paiements SET methode_paiement = $1 WHERE id = $2', [nouveau, id]);
+
+        // L'écart corrigé de la journée close : ses espèces attendues
+        // changent de ce que ses corrections font entrer ou sortir en espèces.
+        const { rows: [effet] } = await client.query(
+          `SELECT COALESCE(SUM(CASE WHEN c.type = 'encaissement' THEN c.montant ELSE -c.montant END), 0) AS especes
+             FROM mouvements_caisse c
+             JOIN mouvements_caisse o ON o.id = c.reverses_mouvement_id
+            WHERE c.categorie = 'correction' AND c.methode_paiement = 'espece'
+              AND o.session_caisse_id = $1`,
+          [origine.session_caisse_id]
+        );
+        const { rows: [corrigee] } = await client.query(
+          `UPDATE sessions_caisse SET ecart_corrige = ROUND(ecart - $2::numeric, 2)
+            WHERE id = $1 RETURNING ecart_corrige`,
+          [origine.session_caisse_id, parseFloat(effet.especes)]
+        );
+        ecartCorrige = corrigee?.ecart_corrige != null ? parseFloat(corrigee.ecart_corrige) : null;
+      }
+
+      await AuditService.trace(client, {
+        userId: input.userId,
+        action: 'changer_mode',
+        table: 'paiements',
+        recordId: id,
+        documentNumero: paiement.numero_facture,
+        montant,
+        motif,
+        magasinId: origine.magasin_id,
+        avant: { methode_paiement: ancien },
+        apres: { methode_paiement: nouveau, session_close: sessionClose, ecart_corrige: ecartCorrige },
+      });
+
+      await client.query('COMMIT');
+      return {
+        paiement_id: id,
+        ancien_mode: ancien,
+        nouveau_mode: nouveau,
+        session_close: sessionClose,
+        ecart_corrige: ecartCorrige,
+        message: sessionClose
+          ? `Mode corrigé : ${formatMontantFcfa(montant)} reçus ${paymentMethodPhrase(nouveau)}. La journée close garde son écart${
+              ecartCorrige !== null ? ` ; écart corrigé : ${formatMontantFcfa(ecartCorrige)}` : ''
+            }.`
+          : `Mode corrigé : ${formatMontantFcfa(montant)} reçus ${paymentMethodPhrase(nouveau)}.`,
+      };
+    } catch (error) {
+      await client.query('ROLLBACK');
       throw error;
     } finally {
       client.release();

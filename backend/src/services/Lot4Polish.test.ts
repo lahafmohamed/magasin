@@ -215,6 +215,7 @@ describe('Lot 4 : finitions transverses', () => {
       wave: 'Wave',
       orange_money: 'Orange Money',
       mtn_money: 'MTN Money',
+      moov_money: 'Moov Money',
       mobile_money: 'Mobile Money',
       cheque: 'chèque',
       carte: 'carte',

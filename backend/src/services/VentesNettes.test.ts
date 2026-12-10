@@ -6,7 +6,7 @@ import app from '../server';
 import pool from '../db/connection';
 import { FactureService } from './FactureService';
 import { costedStockIn } from './StockCostingService';
-import { TestDB } from '../test/helpers';
+import { TestDB, assurerCaissesOuvertes } from '../test/helpers';
 
 const factureService = new FactureService();
 const VERIFIER = path.join(__dirname, '../../scripts/verifier-base.mjs');
@@ -169,6 +169,8 @@ describe('Chiffre d’affaires net des avoirs (lot 05-D)', () => {
     aujourdhui = d.aujourdhui;
     premierDuMois = d.premier;
     finDuMois = d.fin;
+    // Lot 08-D : tout argent entre dans une caisse ouverte, quel que soit le mode.
+    await assurerCaissesOuvertes();
   });
 
   afterAll(async () => {

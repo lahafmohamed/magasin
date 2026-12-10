@@ -170,3 +170,78 @@ export class TestDB {
     await pool.query('DELETE FROM factures WHERE id = ANY($1::int[])', [ids]);
   }
 }
+
+/**
+ * Lot 08-D : tout argent (Wave, virement, carte compris) entre dans la session
+ * de caisse ouverte de sa boutique. Ouvre une session — en SQL, ouverte par
+ * l'admin, fonds 0 — pour chaque caisse active qui n'en a pas : les tests qui
+ * encaissent autre chose que des espèces n'ont pas à ouvrir la caisse
+ * eux-mêmes. Renvoie les sessions ouvertes par magasin.
+ */
+export async function assurerCaissesOuvertes(): Promise<Map<number, number>> {
+  await pool.query(
+    `INSERT INTO sessions_caisse (magasin_id, ouverte_par_user_id, fond_initial, statut, date_ouverture)
+     SELECT m.id, (SELECT u.id FROM utilisateurs u WHERE u.username = 'admin' LIMIT 1), 0, 'ouverte', CURRENT_TIMESTAMP
+       FROM magasins m
+      WHERE m.actif = true
+        AND NOT EXISTS (SELECT 1 FROM sessions_caisse s WHERE s.magasin_id = m.id AND s.statut = 'ouverte')
+     ON CONFLICT DO NOTHING`
+  );
+  // Une session de plus de 24 heures (base de test réutilisée) refuse tout
+  // mouvement hors gérant : elle est rajeunie.
+  await pool.query(
+    `UPDATE sessions_caisse SET date_ouverture = CURRENT_TIMESTAMP
+      WHERE statut = 'ouverte' AND date_ouverture < CURRENT_TIMESTAMP - INTERVAL '20 hours'`
+  );
+  const { rows } = await pool.query(`SELECT magasin_id, id FROM sessions_caisse WHERE statut = 'ouverte'`);
+  return new Map(rows.map((r: { magasin_id: number; id: number }) => [Number(r.magasin_id), Number(r.id)]));
+}
+
+/** La caisse (`magasins.id`) de la boutique principale de la base de test. */
+export async function magasinPrincipal(): Promise<number> {
+  const { rows } = await pool.query(
+    `SELECT m.id FROM magasins m JOIN stock_locations sl ON sl.id = m.location_id
+      WHERE sl.est_principal = true AND sl.actif = true AND m.actif = true
+      ORDER BY m.id LIMIT 1`
+  );
+  return Number(rows[0].id);
+}
+
+/**
+ * Lot 08-D : une boutique de test qui a encaissé (Wave, virement…) garde ses
+ * mouvements de caisse, en ajout seul — elle ne se supprime plus. Ses sessions
+ * ouvertes sont closes, puis elle est désactivée ; sans mouvement, elle est
+ * supprimée comme avant.
+ */
+export async function retirerBoutiqueDeTest(locationId: number): Promise<void> {
+  const { rows } = await pool.query(
+    `SELECT EXISTS (
+       SELECT 1 FROM mouvements_caisse mc JOIN magasins m ON m.id = mc.magasin_id WHERE m.location_id = $1
+     ) AS a_mouvements`,
+    [locationId]
+  );
+  await pool.query(
+    `UPDATE sessions_caisse
+        SET statut = 'cloturee', date_cloture = CURRENT_TIMESTAMP, fond_final_compte = COALESCE(fond_final_compte, 0)
+      WHERE statut = 'ouverte' AND magasin_id IN (SELECT id FROM magasins WHERE location_id = $1)`,
+    [locationId]
+  );
+  if (rows[0].a_mouvements) {
+    await pool.query('UPDATE stock_locations SET actif = false WHERE id = $1', [locationId]);
+  } else {
+    await pool.query('DELETE FROM stock_locations WHERE id = $1', [locationId]);
+  }
+}
+
+/**
+ * Lot 08-B : met des espèces dans le tiroir d'une session de test (un apport),
+ * pour qu'une sortie d'espèces n'y dépasse pas ce qu'il contient.
+ */
+export async function approvisionnerCaisse(sessionId: number, montant: number): Promise<void> {
+  await pool.query(
+    `INSERT INTO mouvements_caisse (session_caisse_id, type, categorie, montant, methode_paiement, libelle, magasin_id)
+     SELECT s.id, 'encaissement', 'apport', $2, 'espece', 'Apport de test', s.magasin_id
+       FROM sessions_caisse s WHERE s.id = $1`,
+    [sessionId, montant]
+  );
+}

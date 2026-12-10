@@ -16,6 +16,21 @@ vi.mock('@/services/api', () => ({
     getSalesByCategory: vi.fn().mockResolvedValue([]),
     getProductPerformance: vi.fn().mockResolvedValue([]),
     getMargins: vi.fn().mockResolvedValue({}),
+    getChiffres: vi.fn().mockResolvedValue({
+      date_debut: '2026-12-01',
+      date_fin: '2026-12-10',
+      location_id: null,
+      vendu: 0,
+      nombre_ventes: 0,
+      panier_moyen: null,
+      encaisse: { total: 0, par_mode: [] },
+      rembourse: { total: 0, acomptes: 0, avoirs: 0 },
+      sorti: { depenses: 0 },
+      vendu_a_credit: 0,
+      cout: 0,
+      marge: 0,
+      taux_marge: null,
+    }),
     getPertes: vi.fn(),
     getReceivables: vi.fn().mockResolvedValue({ data: [], pagination: { total: 0, totalPages: 1 }, summary: { montant_total: 0 } }),
     exportReceivables: vi.fn(),
@@ -146,6 +161,56 @@ describe('Reporting', () => {
     expect(screen.getByText('Taux de marge').nextElementSibling).toHaveTextContent(/^—$/);
 
     expect(screen.queryByText(/d’avoirs$/)).toBeInTheDocument();
+  });
+
+  it('lot 23-C : l’argent de la période, avec les définitions de l’accueil et de la caisse', async () => {
+    vi.mocked(reportService.getChiffres).mockResolvedValueOnce({
+      date_debut: '2026-12-01',
+      date_fin: '2026-12-10',
+      location_id: null,
+      vendu: 10000,
+      nombre_ventes: 1,
+      panier_moyen: 10000,
+      encaisse: {
+        total: 8500,
+        par_mode: [
+          { methode_paiement: 'espece', montant: 3000, nombre: 1 },
+          { methode_paiement: 'moov_money', montant: 2500, nombre: 1 },
+          { methode_paiement: 'wave', montant: 2000, nombre: 1 },
+          { methode_paiement: 'orange_money', montant: 1000, nombre: 1 },
+        ],
+      },
+      rembourse: { total: 900, acomptes: 400, avoirs: 500 },
+      sorti: { depenses: 700 },
+      vendu_a_credit: 1900,
+      cout: 4000,
+      marge: 6000,
+      taux_marge: 60,
+    });
+    renderPage();
+    const titre = await screen.findByText('Argent de la période');
+    const carte = titre.closest('.rounded-xl, .rounded-lg') ?? document.body;
+    const texte = (carte.textContent ?? '').replace(/\s+/g, ' ');
+    expect(texte).toMatch(/Encaissé ?8 500 FCFA/);
+    expect(texte).toMatch(/Remboursé aux clients ?900 FCFA/);
+    expect(texte).toMatch(/Acomptes 400 FCFA, avoirs 500 FCFA/);
+    expect(texte).toMatch(/Dépenses payées ?700 FCFA/);
+    expect(texte).toMatch(/Vendu à crédit ?1 900 FCFA/);
+    const modes = within(screen.getByRole('list', { name: 'Encaissé par mode de paiement' })).getAllByRole('listitem');
+    expect(modes.map((li) => (li.textContent ?? '').replace(/\s+/g, ' '))).toEqual([
+      expect.stringMatching(/^Espèces ?1 encaissement ?3 000 FCFA$/),
+      expect.stringMatching(/^Moov Money ?1 encaissement ?2 500 FCFA$/),
+      expect.stringMatching(/^Wave ?1 encaissement ?2 000 FCFA$/),
+      expect.stringMatching(/^Orange Money ?1 encaissement ?1 000 FCFA$/),
+    ]);
+  });
+
+  it('lot 23-C : un échec de l’argent de la période ne cache pas le compte de résultat', async () => {
+    vi.mocked(reportService.getChiffres).mockRejectedValueOnce(new Error('Network Error'));
+    renderPage();
+    expect(await screen.findByText('Impossible de charger l’argent de la période')).toBeInTheDocument();
+    expect(screen.getByText('Compte de résultat')).toBeInTheDocument();
+    expect(screen.queryByText('Impossible de charger les rapports de la période')).not.toBeInTheDocument();
   });
 
   it('puts the period in the tab row it scopes, with its meaning kept for screen readers', async () => {

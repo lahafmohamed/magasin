@@ -5,10 +5,29 @@
  */
 export const PAYMENT_METHODS = [
   'espece', 'carte', 'cheque', 'virement',
-  'mobile_money', 'orange_money', 'mtn_money', 'wave',
+  'mobile_money', 'orange_money', 'mtn_money', 'wave', 'moov_money',
 ] as const;
 
 export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
+
+/**
+ * Lot 07-F : modes proposés à la saisie. `mobile_money` (ancien mode générique)
+ * reste lisible sur les anciennes lignes mais ne s'écrit plus : le soir, chaque
+ * opérateur (Wave, Orange, MTN, Moov) se rapproche de son propre relevé, et un
+ * « Mobile Money » sans opérateur ne se rapproche de rien.
+ */
+export const PAYMENT_METHODS_SAISIE = PAYMENT_METHODS.filter(
+  (m): m is Exclude<PaymentMethod, 'mobile_money'> => m !== 'mobile_money'
+);
+
+/** Message du refus de `mobile_money` à la saisie (lot 07-F). */
+export const MOBILE_MONEY_SANS_OPERATEUR =
+  'Choisissez l’opérateur : Wave, Orange Money, MTN Money ou Moov Money.';
+
+/** Paiements mobiles : une référence de transaction se note (facultative, question 7). */
+export const MOBILE_MONEY_METHODS: readonly PaymentMethod[] = [
+  'wave', 'orange_money', 'mtn_money', 'moov_money', 'mobile_money',
+];
 
 /**
  * Accepted where an advance or a supplier settlement may also be booked as a
@@ -36,6 +55,7 @@ const PAYMENT_METHOD_PHRASES: Record<PaymentMethod, string> = {
   orange_money: 'par Orange Money',
   mtn_money: 'par MTN Money',
   wave: 'par Wave',
+  moov_money: 'par Moov Money',
 };
 
 export function paymentMethodPhrase(method: PaymentMethod): string {

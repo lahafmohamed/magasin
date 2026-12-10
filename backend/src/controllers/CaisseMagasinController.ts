@@ -5,6 +5,14 @@ import { PAYMENT_METHODS } from '../utils/paymentMethods';
 import { businessStatusOf } from '../utils/errors';
 import { ROLES_TOUS_EMPLACEMENTS } from '../middleware/permissions';
 import pool from '../db/connection';
+import { formatMontantFcfa } from '../utils/money';
+
+/** Lot 08-B : plafond d'une sortie d'argent sans accord du gérant (`company_settings`, 25 000 F par défaut). */
+async function plafondSortieCaisse(q: { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> }): Promise<number> {
+  const { rows } = await q.query('SELECT plafond_sortie_caisse FROM company_settings ORDER BY id LIMIT 1');
+  const plafond = rows[0]?.plafond_sortie_caisse;
+  return plafond === undefined || plafond === null ? 25000 : parseFloat(plafond);
+}
 
 /** Lot 24-A1 : rôles qui lisent un historique de caisse (`cash` de `routeAccess.ts`). */
 const ROLES_HISTORIQUE_CAISSE = ['admin', 'manager', 'caissier', 'magasin_staff'];
@@ -74,13 +82,37 @@ export class CaisseMagasinController {
   }
 
   /**
+   * Lot 08-B : ce que le tiroir doit contenir à l'ouverture.
+   * GET /api/caisse/ouverture/:magasin_id
+   */
+  static async getOuverture(req: Request, res: Response): Promise<void> {
+    try {
+      const authReq = req as AuthRequest;
+      const magasinId = parseInt(req.params.magasin_id);
+      if (!magasinId) {
+        res.status(400).json({ success: false, error: 'Choisissez un magasin.' });
+        return;
+      }
+      const userRole = await caisseMagasinService.getUserMagasinRole(authReq.user!.id, magasinId);
+      if (userRole === 'none') {
+        res.status(403).json({ success: false, error: 'Accès refusé : vous n’êtes pas affecté à ce magasin.' });
+        return;
+      }
+      res.json({ success: true, data: await caisseMagasinService.getOuverture(magasinId) });
+    } catch (error: any) {
+      console.error('Erreur GET /api/caisse/ouverture:', error);
+      res.status(500).json({ success: false, error: 'Erreur serveur' });
+    }
+  }
+
+  /**
    * Open a new cash session
    * POST /api/caisse/ouvrir
    */
   static async ouvrirSession(req: Request, res: Response): Promise<void> {
     try {
       const authReq = req as AuthRequest;
-      const { magasin_id, fond_initial, commentaire_ouverture } = req.body;
+      const { magasin_id, fond_initial, commentaire_ouverture, motif_ecart_ouverture } = req.body;
 
       if (!magasin_id || fond_initial === undefined || fond_initial === null) {
         res.status(400).json({ success: false, error: 'Choisissez le magasin et saisissez le fonds de caisse.' });
@@ -91,6 +123,7 @@ export class CaisseMagasinController {
         magasin_id: parseInt(magasin_id),
         fond_initial: parseFloat(fond_initial),
         commentaire_ouverture,
+        motif_ecart_ouverture,
         user_id: authReq.user!.id
       });
 
@@ -102,7 +135,11 @@ export class CaisseMagasinController {
     } catch (error: any) {
       const status = businessStatusOf(error);
       if (!status) console.error('Erreur POST /api/caisse/ouvrir:', error);
-      res.status(status ?? 500).json({ success: false, error: status ? error.message : 'Erreur serveur' });
+      res.status(status ?? 500).json({
+        success: false,
+        error: status ? error.message : 'Erreur serveur',
+        ...(status && error.code ? { code: error.code } : {}),
+      });
     }
   }
 
@@ -114,7 +151,7 @@ export class CaisseMagasinController {
     try {
       const authReq = req as AuthRequest;
       const sessionId = parseInt(req.params.session_id);
-      const { fond_final_compte, commentaire_cloture } = req.body;
+      const { fond_final_compte, commentaire_cloture, fond_laisse, remis_a, dernier_mouvement_id, cle_cloture } = req.body;
 
       if (!sessionId || fond_final_compte === undefined || fond_final_compte === null) {
         res.status(400).json({ success: false, error: 'Saisissez le montant des espèces comptées.' });
@@ -125,6 +162,12 @@ export class CaisseMagasinController {
         session_id: sessionId,
         fond_final_compte: parseFloat(fond_final_compte),
         commentaire_cloture,
+        fond_laisse: fond_laisse === undefined || fond_laisse === null ? undefined : Number(fond_laisse),
+        remis_a,
+        // `null` = l'écran n'avait vu aucun mouvement ; absent = pas de contrôle.
+        dernier_mouvement_id:
+          dernier_mouvement_id === undefined ? undefined : dernier_mouvement_id === null ? null : Number(dernier_mouvement_id),
+        cle_cloture,
         user_id: authReq.user!.id
       });
 
@@ -140,6 +183,7 @@ export class CaisseMagasinController {
         success: false,
         error: status ? error.message : 'Erreur serveur',
         ...(status && error.code ? { code: error.code } : {}),
+        ...(status && error.details ? error.details : {}),
       });
     }
   }
@@ -364,6 +408,21 @@ export class CaisseMagasinController {
         return;
       }
 
+      // Lot 08-B : au-delà du plafond (question 16 : 25 000 F, réglable), une
+      // sortie d'argent demande l'accord du gérant — sans code PIN (lot 24-I),
+      // elle lui est réservée (question 59).
+      if (type === 'decaissement' && userRole !== 'admin') {
+        const plafond = await plafondSortieCaisse(dbClient);
+        if (Number(montant) > plafond) {
+          res.status(403).json({
+            success: false,
+            error: `Une sortie de plus de ${formatMontantFcfa(plafond)} demande l’accord du gérant : demandez-lui de l’enregistrer.`,
+            code: 'ACCORD_GERANT_REQUIS',
+          });
+          return;
+        }
+      }
+
       await dbClient.query('BEGIN');
       const mouvement = await caisseMagasinService.enregistrerMouvement(dbClient, {
         session_caisse_id: sessionId,
@@ -382,7 +441,12 @@ export class CaisseMagasinController {
       await dbClient.query('ROLLBACK');
       const status = businessStatusOf(error);
       if (!status) console.error('Erreur POST /api/caisse/:session_id/mouvement-divers:', error);
-      res.status(status ?? 500).json({ success: false, error: status ? error.message : 'Erreur serveur' });
+      res.status(status ?? 500).json({
+        success: false,
+        error: status ? error.message : 'Erreur serveur',
+        ...(status && error.code ? { code: error.code } : {}),
+        ...(status && error.details ? error.details : {}),
+      });
     } finally {
       dbClient.release();
     }

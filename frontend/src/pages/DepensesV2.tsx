@@ -263,8 +263,9 @@ export default function DepensesV2() {
     patchParams({ nouvelle: null });
   }, [wantsNew, patchParams]);
 
-  const isCashPayment = formData.methode_paiement === 'espece';
-  const cashBlocked = isCashPayment && caisse === 'closed';
+  // Lot 08-D : toute dépense sort de la caisse ouverte, quel que soit le mode
+  // (une dépense Wave sort du Wave de la session).
+  const cashBlocked = caisse === 'closed';
   const noCategories = !categoriesLoading && !categoriesError && categories.length === 0;
 
   const handleCreate = async () => {
@@ -310,7 +311,7 @@ export default function DepensesV2() {
     } catch (err) {
       if (getErrorCode(err) === 'CAISSE_FERMEE') {
         setCaisse('closed');
-        toast.error('La caisse de ce magasin est fermée : ouvrez-la avant d’enregistrer une dépense en espèces.');
+        toast.error(getErrorMessage(err, 'La caisse de ce magasin est fermée : ouvrez-la avant d’enregistrer une dépense.'));
       } else {
         toast.error(getErrorMessage(err, 'Impossible d’enregistrer la dépense. Réessayez.'));
       }
@@ -322,11 +323,11 @@ export default function DepensesV2() {
   // ===== Suppression =====
   const handleDelete = async (depense: Depense) => {
     const montant = formatCurrency(depense.montant);
-    const remiseEnCaisse = depense.methode_paiement === 'espece' && !!depense.session_caisse_id;
+    const remiseEnCaisse = !!depense.session_caisse_id;
     const ok = await confirm({
       title: `Supprimer la dépense ${depense.numero_depense} ?`,
       description: remiseEnCaisse
-        ? `La dépense de ${montant} sera supprimée. Comme elle a été payée en espèces, ce montant sera remis au solde de la caisse ouverte.`
+        ? `La dépense de ${montant} sera supprimée. Sa sortie de caisse sera annulée dans la session ouverte, avec son mode de paiement.`
         : `La dépense de ${montant} sera supprimée.`,
       confirmLabel: 'Supprimer la dépense',
       destructive: true,
@@ -450,7 +451,7 @@ export default function DepensesV2() {
       <div className="flex flex-col gap-2 rounded-lg border border-warning-200 bg-warning-50 px-4 py-3 text-sm text-warning-800 sm:flex-row sm:items-center sm:justify-between">
         <span className="flex items-start gap-2">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          Caisse fermée : ouvrez la caisse pour enregistrer des dépenses en espèces
+          Caisse fermée : ouvrez la caisse pour enregistrer des dépenses
         </span>
         {canOpenCaisse && (
           <Link to="/caisse" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
@@ -462,7 +463,7 @@ export default function DepensesV2() {
       <div className="flex items-center gap-2 rounded-lg border px-4 py-3 text-sm text-muted-foreground">
         <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
         <span>
-          État de la caisse indisponible : une dépense en espèces sera refusée si la caisse est fermée.{' '}
+          État de la caisse indisponible : une dépense sera refusée si la caisse est fermée.{' '}
           <button
             type="button"
             className="font-medium text-foreground underline underline-offset-4"
@@ -698,14 +699,13 @@ export default function DepensesV2() {
             </DialogHeader>
 
             <div className="space-y-4">
-              {isCashPayment && caisse === 'closed' && (
+              {caisse === 'closed' && (
                 <div className="flex items-start gap-2 rounded-lg border border-warning-200 bg-warning-50 p-3 text-sm text-warning-800">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                   <div>
                     <p className="font-medium">Caisse fermée</p>
                     <p>
-                      Une dépense en espèces sort de la caisse : ouvrez-la d’abord, ou choisissez un autre mode de
-                      paiement.{' '}
+                      Toute dépense sort de la caisse, quel que soit le mode de paiement : ouvrez-la d’abord.{' '}
                       {canOpenCaisse && (
                         <Link
                           to="/caisse"
@@ -719,7 +719,7 @@ export default function DepensesV2() {
                   </div>
                 </div>
               )}
-              {isCashPayment && caisse === 'open' && (
+              {formData.methode_paiement === 'espece' && caisse === 'open' && (
                 <div className="flex items-start gap-2 rounded-lg border border-success-200 bg-success-50 p-3 text-sm text-success-800">
                   <Link2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                   <p>Payée en espèces, elle sera déduite des espèces attendues dans la caisse ouverte</p>

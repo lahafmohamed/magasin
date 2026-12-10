@@ -4,10 +4,11 @@ import { AuditService } from './AuditService';
 import { checkPeriodIsOpen } from './PeriodService';
 import { caisseMagasinService } from './CaisseMagasinService';
 import { ClientAllocationService } from './ClientAllocationService';
-import { PAYMENT_METHODS, PaymentMethod, toPaiementMethod } from '../utils/paymentMethods';
+import { PAYMENT_METHODS, PaymentMethod, paymentMethodPhrase, toPaiementMethod } from '../utils/paymentMethods';
 import { SupplierAllocationService, SupplierAllocationResult } from './SupplierAllocationService';
 import { mouvementLibelle, tiersNomSql } from '../utils/caisseLibelle';
 import { acteurDe, boutiquesDeVente } from './StockMagasinService';
+import { avertissementReference, referenceSaisie } from './ReferencePaiement';
 
 const CASH_METHODS: PaymentMethod[] = ['espece'];
 
@@ -28,6 +29,8 @@ export interface CreateAcompteResult {
   acompte: any;
   mouvement_caisse_id: number | null;
   allocation?: SupplierAllocationResult;
+  /** Lot 07-F : la même référence a déjà servi dans les dernières 24 heures. */
+  avertissement?: string | null;
 }
 
 export interface ApplyAcompteInput {
@@ -95,9 +98,11 @@ export class AcompteService {
 
   /**
    * Session de caisse d'un remboursement : obligatoire et ouverte pour les
-   * espèces ; hors espèces, aucune (l'argent ne passe pas par le tiroir, le
-   * remboursement passe caisse fermée), sauf une session indiquée par
-   * l'appelant, qui garde son mouvement — la même règle qu'à la création.
+   * espèces. Hors espèces (lot 08-D) : la session indiquée, sinon la session
+   * ouverte de la boutique de l'acompte quand il y en a une — le mouvement y
+   * est écrit, le soir Wave attendu = Wave réel ; caisse fermée, le
+   * remboursement passe encore sans mouvement (décision du propriétaire en
+   * attente, comme le remboursement d'un avoir).
    */
   private async sessionDuRemboursement(
     client: any,
@@ -108,7 +113,13 @@ export class AcompteService {
     if (CASH_METHODS.includes(methode_paiement)) {
       return this.resolveOpenSession(client, sessionCaisseId, magasinId);
     }
-    return sessionCaisseId || null;
+    if (sessionCaisseId) return sessionCaisseId;
+    if (!magasinId) return null;
+    const { rows } = await client.query(
+      `SELECT id FROM sessions_caisse WHERE magasin_id = $1 AND statut = 'ouverte' LIMIT 1`,
+      [magasinId]
+    );
+    return rows[0]?.id ?? null;
   }
 
   private assertRefundInput(montant: number, methode_paiement: string): void {
@@ -117,6 +128,20 @@ export class AcompteService {
     }
     if (!methode_paiement || !PAYMENT_METHODS.includes(methode_paiement as PaymentMethod)) {
       throw businessError(400, 'methode_paiement invalide');
+    }
+  }
+
+  /**
+   * Lot 04-J : l'acompte technique d'une compensation n'est pas de l'argent
+   * versé — il ne se rembourse pas ; on annule la compensation.
+   */
+  private refuserRemboursementCompensation(acompte: { methode_paiement?: string | null }): void {
+    if (acompte.methode_paiement === 'compensation') {
+      throw businessError(
+        409,
+        'Cet acompte vient d’une compensation : il ne se rembourse pas. Annulez la compensation depuis la fiche du contact.',
+        'ACOMPTE_COMPENSATION'
+      );
     }
   }
 
@@ -195,33 +220,30 @@ export class AcompteService {
           : 'Tiers n\'est pas un fournisseur — promouvoir d\'abord');
       }
 
-      // Resolve target session for cash payments — fail hard if no open session
+      // Session de caisse. Lot 04-E / 08-D : un acompte client est de
+      // l'argent reçu, quel que soit le mode — il entre dans la session de sa
+      // boutique (Wave, chèque, carte compris) et la boutique est obligatoire.
+      // Côté fournisseur, seules les espèces passent encore par le tiroir
+      // (lot 18-B).
       let effectiveSessionId: number | null = session_caisse_id || null;
       let effectiveMagasinId: number | null = magasin_id || null;
 
-      if (CASH_METHODS.includes(methode_paiement)) {
-        if (!effectiveSessionId) {
-          if (!effectiveMagasinId) {
-            throw businessError(422, 'magasin_id ou session_caisse_id requis pour paiement espèces');
-          }
-          const { rows: sessRows } = await client.query(
-            `SELECT id FROM sessions_caisse WHERE magasin_id = $1 AND statut = 'ouverte' LIMIT 1`,
-            [effectiveMagasinId]
-          );
-          if (sessRows.length === 0) {
-            throw businessError(409, 'La caisse de ce magasin est fermée : ouvrez-la avant d’encaisser des espèces.', 'CAISSE_FERMEE');
-          }
-          effectiveSessionId = sessRows[0].id;
-        } else {
-          const { rows: sessRows } = await client.query(
-            `SELECT magasin_id FROM sessions_caisse WHERE id = $1 AND statut = 'ouverte'`,
-            [effectiveSessionId]
-          );
-          if (sessRows.length === 0) {
-            throw businessError(409, 'Session caisse non ouverte');
-          }
-          effectiveMagasinId = effectiveMagasinId || sessRows[0].magasin_id;
-        }
+      {
+        // Lots 04-E / 18-B / 08-D : un acompte, reçu d'un client ou versé à un
+        // fournisseur, passe par la session ouverte de sa boutique, quel que
+        // soit le mode (une seule règle : CaisseMagasinService).
+        const caisse = await caisseMagasinService.resoudreSessionOuverte(client, {
+          sessionCaisseId: effectiveSessionId,
+          magasinId: effectiveMagasinId,
+          userId,
+          methode: methode_paiement,
+          geste: isClient ? 'encaisser' : 'verser cet acompte',
+          messageMagasinRequis: isClient
+            ? 'Choisissez la boutique où l’acompte est reçu.'
+            : 'Choisissez la caisse d’où sort l’acompte.',
+        });
+        effectiveSessionId = caisse.sessionId;
+        effectiveMagasinId = caisse.magasinId;
       }
 
       // Lot 13-D1 : un vendeur ou un caissier encaisse un acompte dans le
@@ -248,6 +270,9 @@ export class AcompteService {
         }
       }
 
+      // Lot 07-F : lu avant l'écriture, l'acompte ne se trouve pas lui-même.
+      const avertissement = isClient ? await avertissementReference(client, methode_paiement, reference_number) : null;
+
       // Insert acompte (montant_restant = montant)
       const { rows: acompteRows } = await client.query(
         `INSERT INTO ${acompteTable} (
@@ -271,6 +296,7 @@ export class AcompteService {
           methode_paiement,
           reference_type: isClient ? 'acompte' : 'acompte_fournisseur',
           reference_id: acompte.id,
+          reference_externe: referenceSaisie(reference_number),
           libelle: mouvementLibelle(isClient ? 'Acompte' : 'Acompte fournisseur', tiersRows[0].nom),
           user_id: userId ?? undefined,
           idempotency_key: idempotency_key ? `${idempotency_key}:mvt` : undefined,
@@ -330,7 +356,7 @@ export class AcompteService {
       });
 
       await client.query('COMMIT');
-      return { idempotent: false, acompte, mouvement_caisse_id: mouvement?.id ?? null, allocation };
+      return { idempotent: false, acompte, mouvement_caisse_id: mouvement?.id ?? null, allocation, avertissement };
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
@@ -500,6 +526,7 @@ export class AcompteService {
       // Lu AVANT toute écriture de paiement.
       const acompteDejaCompte = await ClientAllocationService.countedAcompteMoney(acompte.tiers_id, client);
       const montantNum = Number(montant);
+      this.refuserRemboursementCompensation(acompte);
       const acRestant = this.assertAcompteUsable(acompte, montantNum);
 
       const effectiveSessionId = await this.sessionDuRemboursement(client, methode_paiement, session_caisse_id, acompte.magasin_id);
@@ -723,6 +750,7 @@ export class AcompteService {
       }
       const acompte = acRows[0];
       const montantNum = Number(montant);
+      this.refuserRemboursementCompensation(acompte);
       const acRestant = this.assertAcompteUsable(acompte, montantNum);
 
       const effectiveSessionId = await this.sessionDuRemboursement(client, methode_paiement, session_caisse_id, acompte.magasin_id);

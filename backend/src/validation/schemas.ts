@@ -1,12 +1,19 @@
 import { z } from 'zod';
 import { isStrongPassword, PASSWORD_POLICY_MESSAGE } from '../utils/security';
-import { PAYMENT_METHODS } from '../utils/paymentMethods';
+import { PAYMENT_METHODS, MOBILE_MONEY_SANS_OPERATEUR } from '../utils/paymentMethods';
 import { MOTIFS_CORRECTION, MOTIFS_SORTIE, refusSensMotif } from '../utils/motifsStock';
 
 // Single source of truth for accepted payment methods — mirrors the CHECK
 // constraints on paiements / mouvements_caisse / depenses. Declared here so
 // every schema below builds from it instead of re-listing the literals.
-const paymentMethodEnum = z.enum(PAYMENT_METHODS);
+/**
+ * Mode de paiement d'une écriture d'argent. Lot 07-F : `mobile_money` (ancien
+ * mode sans opérateur) reste dans la base et à l'affichage, mais ne s'écrit
+ * plus — un refus en français qui demande l'opérateur.
+ */
+const paymentMethodEnum = z
+  .enum(PAYMENT_METHODS)
+  .refine((m) => m !== 'mobile_money', { message: MOBILE_MONEY_SANS_OPERATEUR });
 
 /**
  * Lot 03-B : le FCFA n'a pas de centimes. Tout montant qu'un client paie, qu'on
@@ -266,9 +273,27 @@ export const createCompensationSchema = z.object({
   date_compensation: z.string().min(1, 'Date requise'),
   // Lot 03-B : la compensation solde des factures client, en francs entiers.
   montant: montantFrancs(),
-  factures_client_ids: z.array(z.number().int().positive()).optional(),
-  factures_fournisseur_ids: z.array(z.number().int().positive()).optional(),
+  // Lot 04-J : la compensation porte sur des factures choisies, des deux côtés.
+  factures_client_ids: z
+    .array(z.number().int().positive())
+    .min(1, 'Choisissez au moins une facture client à compenser.')
+    .max(200),
+  factures_fournisseur_ids: z
+    .array(z.number().int().positive())
+    .min(1, 'Choisissez au moins une facture fournisseur à compenser.')
+    .max(200),
   notes: z.string().max(2000).optional().or(z.literal('')),
+});
+
+// Lot 08-K : changer le mode d'un paiement (caisse ouverte ou journée close), motif obligatoire.
+export const changerModePaiementSchema = z.object({
+  methode_paiement: paymentMethodEnum,
+  motif: z.string().trim().min(3, 'Indiquez pourquoi le mode change.').max(500),
+});
+
+// Lot 04-J : annuler une compensation, motif obligatoire.
+export const annulerCompensationSchema = z.object({
+  motif: z.string().trim().min(3, 'Indiquez pourquoi la compensation est annulée.').max(500),
 });
 
 // ============================================
@@ -507,6 +532,10 @@ export const recordFactureFournisseurPaiementSchema = z.object({
   methode_paiement: paymentMethodEnum,
   reference: z.string().max(100).optional().or(z.literal('')),
   idempotency_key: z.string().min(8).max(80).optional(),
+  // Lot 18-B : la caisse d'où sort l'argent (session ou caisse), et la date du paiement.
+  magasin_id: z.coerce.number().int().positive().optional(),
+  session_caisse_id: z.coerce.number().int().positive().optional(),
+  date_paiement: z.string().max(40).optional(),
 });
 
 // ============================================
@@ -677,6 +706,8 @@ export const companySettingsSchema = z.object({
     .max(300, 'Le message du ticket ne doit pas dépasser 300 caractères.')
     .nullable()
     .optional(),
+  // Lot 08-B : plafond d'une sortie d'argent sans accord du gérant (FCFA entiers).
+  plafond_sortie_caisse: z.coerce.number().int(SANS_CENTIMES).nonnegative('Le plafond doit être positif ou nul.').max(1_000_000_000).optional(),
 });
 
 // ============================================
@@ -854,11 +885,19 @@ export const ouvrirSessionCaisseSchema = z.object({
   magasin_id: z.coerce.number().int().positive('Magasin ID requis'),
   fond_initial: z.coerce.number().int(SANS_CENTIMES).nonnegative('Fond initial doit être positif ou nul'),
   commentaire_ouverture: z.string().max(2000).optional().or(z.literal('')),
+  // Lot 08-B : raison d'un fonds compté différent de celui laissé la veille.
+  motif_ecart_ouverture: z.string().max(500, 'Motif trop long (500 caractères au plus).').optional().or(z.literal('')),
 });
 
 export const cloturerSessionCaisseSchema = z.object({
   fond_final_compte: z.coerce.number().int(SANS_CENTIMES).nonnegative('Fond final compté doit être positif ou nul'),
   commentaire_cloture: z.string().max(2000).optional().or(z.literal('')),
+  // Lot 08-B : laissé dans le tiroir pour la session suivante, et à qui le reste est remis.
+  fond_laisse: z.coerce.number().int(SANS_CENTIMES).nonnegative('Le fonds laissé doit être positif ou nul.').optional(),
+  remis_a: z.string().trim().max(150, 'Nom trop long (150 caractères au plus).').optional().or(z.literal('')),
+  // Lot 08-C : dernier mouvement vu à l'écran (null : aucun) et clé de la fenêtre de clôture.
+  dernier_mouvement_id: z.union([z.number().int().positive(), z.null()]).optional(),
+  cle_cloture: z.string().trim().min(8).max(80).optional(),
 });
 
 export const createMouvementDiversSchema = z.object({

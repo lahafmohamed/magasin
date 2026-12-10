@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowDownLeft, ArrowUpRight, ReceiptText, Trash2 } from 'lucide-react';
+import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight, ReceiptText, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Paiement, type FactureComplete, type PaiementReport } from '../types';
 import { Button } from './ui/button';
@@ -28,6 +28,11 @@ interface PaymentHistoryProps {
    * (administrateur) : un bouton refusé en 403 n'a rien à faire à l'écran.
    */
   onDelete?: (paiement: Paiement) => void;
+  /**
+   * Lot 08-K : « Changer le mode » d'un paiement reçu (gérant, admin) — à ne
+   * passer qu'aux rôles que l'API autorise.
+   */
+  onChangerMode?: (paiement: Paiement) => void;
   /**
    * E1-R1 : argent passé d'une facture à l'autre. Expliqué sous la liste, pour
    * que paiements listés − reportés + reçus = montant payé sur chaque page.
@@ -197,7 +202,7 @@ function Reference({ paiement }: { paiement: Paiement }) {
  * Paiements d'une facture : tableau sur ordinateur, cartes sur téléphone (le
  * tableau de 7 colonnes cachait référence, notes et actions à 390 px).
  */
-export function PaymentHistory({ paiements, onDelete, reports, factureAnnulee = false }: PaymentHistoryProps) {
+export function PaymentHistory({ paiements, onDelete, onChangerMode, reports, factureAnnulee = false }: PaymentHistoryProps) {
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
 
   const downloadRecu = async (id: number) => {
@@ -236,6 +241,8 @@ export function PaymentHistory({ paiements, onDelete, reports, factureAnnulee = 
     !!onDelete && p.source !== 'acompte_application' && !estDeductionAvoir(p) && p.supprimable !== false;
   // Un reçu atteste de l'argent reçu : pas de reçu pour la déduction d'un avoir.
   const hasReceipt = (p: Paiement) => !estDeductionAvoir(p);
+  // Lot 08-K : seul un paiement reçu (ni acompte appliqué, ni avoir déduit) change de mode.
+  const canChangeMode = (p: Paiement) => !!onChangerMode && p.source !== 'acompte_application' && !estDeductionAvoir(p);
 
   const table = (
     <Table aria-label="Paiements de la facture">
@@ -288,6 +295,17 @@ export function PaymentHistory({ paiements, onDelete, reports, factureAnnulee = 
                       {downloadingId === paiement.id ? <Spinner /> : <ReceiptText className="h-4 w-4" aria-hidden="true" />}
                     </Button>
                   )}
+                  {canChangeMode(paiement) && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => onChangerMode?.(paiement)}
+                      aria-label={`Changer le mode du paiement de ${amountLabel}`}
+                      title="Changer le mode de paiement"
+                    >
+                      <ArrowLeftRight className="h-4 w-4" aria-hidden="true" />
+                    </Button>
+                  )}
                   {canDelete(paiement) && (
                     <Button
                       variant="ghost"
@@ -314,7 +332,7 @@ export function PaymentHistory({ paiements, onDelete, reports, factureAnnulee = 
   const cards = paiements.map((paiement) => {
     const deduction = estDeductionAvoir(paiement);
     const actions =
-      hasReceipt(paiement) || canDelete(paiement) ? (
+      hasReceipt(paiement) || canDelete(paiement) || canChangeMode(paiement) ? (
         <>
           {hasReceipt(paiement) && (
             <Button
@@ -326,6 +344,11 @@ export function PaymentHistory({ paiements, onDelete, reports, factureAnnulee = 
             >
               {downloadingId === paiement.id && <Spinner />}
               Télécharger le reçu
+            </Button>
+          )}
+          {canChangeMode(paiement) && (
+            <Button variant="outline" size="touch" onClick={() => onChangerMode?.(paiement)}>
+              Changer le mode
             </Button>
           )}
           {canDelete(paiement) && (

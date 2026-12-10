@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import app from '../server';
 import pool from '../db/connection';
-import { TestDB } from '../test/helpers';
+import { TestDB, assurerCaissesOuvertes } from '../test/helpers';
 
 /**
  * Lot 29-B : le navigateur renvoie seul une requête dont la connexion a coupé.
@@ -80,6 +80,8 @@ describe('Après une coupure : ouverture, clôture, paiement (lot 29-B)', () => 
     });
     expect(facture.status, JSON.stringify(facture.body)).toBe(201);
     factureIds.push(facture.body.data.id);
+    // Lot 08-D : un virement entre dans la caisse ouverte de la boutique principale.
+    await assurerCaissesOuvertes();
     const cle = `paiement-${suffix}-relu`;
     const paiement = await request(app).post(`/api/factures/${facture.body.data.id}/paiements`).set(auth()).send({
       montant: 4000, methode_paiement: 'virement', reference: `VIR-${suffix}`, idempotency_key: cle,
