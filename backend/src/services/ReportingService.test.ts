@@ -227,7 +227,10 @@ describe('ReportingService', () => {
   // The dashboard alert banner reads this endpoint; a join on a column that
   // produits does not have made it answer 500 on every canonical schema.
   it('serves dashboard alerts, listing products at or under their minimum', async () => {
-    await pool.query('UPDATE produits SET stock_min = stock + 1 WHERE id = $1', [testProductId]);
+    // L'alerte ne rend que les 20 plus gros manques (stock_min − stock) : la
+    // base partagée porte les produits « stock bas » des autres suites, donc
+    // un manque de 1 pouvait sortir de la liste. Le nôtre passe en tête.
+    await pool.query('UPDATE produits SET stock_min = stock + 1000000 WHERE id = $1', [testProductId]);
 
     const res = await request(app)
       .get('/api/reports/alerts')

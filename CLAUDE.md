@@ -20,7 +20,7 @@ French-language **ERP** for a retail + wholesale electronics business ("magasin 
 - Dev: `ts-node-dev`. Tests: **vitest ^4.1** + **supertest**
 
 **Frontend** (`frontend/`)
-- **React 18.3** + **Vite 5** + **TypeScript ^5.3** (`strict: true`)
+- **React 18.3** + **Vite 7** (aligné sur ce que vitest 4 accepte : un seul vite, un seul esbuild — avec Vite 5, vitest tirait son propre vite 8 et le lockfile changeait selon la version de npm, ce qui cassait `npm ci` en CI) + **TypeScript ^5.3** (`strict: true`)
 - **TailwindCSS ^3.4** + **shadcn/ui** style (`class-variance-authority` + `cn()`). **Radix is installed** — 7 `@radix-ui/*` packages back `dialog`, `sheet` (side panels, also on `react-dialog`), `dropdown-menu`, `label`, `popover`, `scroll-area`, `select`, `separator`; `tabs` and `checkbox` are hand-rolled on purpose. **One copy each of `@radix-ui/react-dismissable-layer` and `@radix-ui/react-focus-scope` (lot 01-A)**: two copies make two layer stacks — a calendar or a select inside a Dialog then receives no click and Escape closes the whole dialog. Upgrade the primitives together; `src/test/radix-couches.test.ts` reads `package-lock.json` and fails on a second copy. Design tokens: semantic color ramps live as CSS vars in `index.css` (`:root` + inverted `.dark`) and are wired in `tailwind.config.js` via `semanticRamp()` — **including `primary`** since 2026-08-27 (its 50–900 shades were hardcoded hex and therefore not theme-aware)
 - **react-router-dom ^6.21** (lazy routes) · **react-hook-form ^7.72** + **zod** · **axios ^1.6** · **recharts ^3.8** · **sonner** toasts · **@tanstack/react-virtual**
 - Tests: **vitest** + Testing Library + jsdom. `playwright` is a devDep but **unused** (no config/specs).

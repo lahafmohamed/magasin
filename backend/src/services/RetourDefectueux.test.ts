@@ -117,6 +117,25 @@ describe('Retours : l’article défectueux va dans le Défectueux de la boutiqu
   afterAll(async () => {
     vi.restoreAllMocks();
     try {
+      // Les suites suivantes désactivent les boutiques des autres (VendreChezSoi,
+      // « un seul magasin actif ») : une boutique dont le Défectueux garde des
+      // articles refuse de se désactiver (trigger 140). On sort ce qui y reste,
+      // comme à l'écran, puis on désactive la boutique de test.
+      const { rows: restes } = await pool.query(
+        'SELECT produit_id, quantite FROM stock_par_location WHERE location_id = $1 AND quantite > 0',
+        [defIci]
+      );
+      for (const r of restes) {
+        await request(app)
+          .patch(`/api/produits/${r.produit_id}/stock`)
+          .set(auth())
+          .send({ quantite: -Number(r.quantite), location_id: defIci, motif_code: 'casse', raison: 'Nettoyage test 05-C2' });
+      }
+      await request(app).delete(`/api/stock-locations/${ici}`).set(auth());
+    } catch {
+      // idem : le nettoyage ne fait jamais échouer la suite
+    }
+    try {
       const { rows: avoirs } = await pool.query('SELECT id FROM factures_avoir WHERE tiers_id = $1', [tiersId]);
       const avoirIds = avoirs.map((a) => a.id);
       await pool.query('DELETE FROM paiements WHERE facture_id = ANY($1::int[])', [factureIds]);
