@@ -3,7 +3,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import CompanySettings from './CompanySettings';
 import { ConfirmProvider } from '@/components/ui/confirm-dialog';
-import { companySettingsService } from '../services/api';
+import { companySettingsService, sauvegardeService } from '../services/api';
 import { toast } from 'sonner';
 
 vi.mock('../services/api', () => ({
@@ -11,11 +11,25 @@ vi.mock('../services/api', () => ({
     get: vi.fn(),
     update: vi.fn(),
   },
+  sauvegardeService: {
+    getEtat: vi.fn(async () => ({
+      etat: 'inconnu',
+      derniere_tentative: null,
+      derniere_sauvegarde: null,
+      derniere_copie_hors_serveur: null,
+      etape_en_echec: null,
+      en_retard: true,
+    })),
+  },
 }));
 
-// Lot 08-B : la page lit le rôle (seul l'administrateur change le plafond des sorties de caisse).
+// Rôle de l'utilisateur (admin par défaut) : seul l'administrateur voit les sauvegardes (28-A)
+// et change le plafond des sorties de caisse (08-B).
+const roleCourant = vi.hoisted(() => ({ role: 'admin' as string }));
 vi.mock('@/lib/AuthContext', () => ({
-  useAuth: () => ({ hasRole: (...roles: string[]) => roles.includes('admin') }),
+  useAuth: () => ({
+    hasRole: (...roles: string[]) => roles.includes(roleCourant.role),
+  }),
 }));
 
 vi.mock('sonner', () => ({
@@ -54,6 +68,22 @@ describe('CompanySettings', () => {
     vi.clearAllMocks();
     vi.mocked(companySettingsService.get).mockResolvedValue({ ...SETTINGS });
     vi.mocked(companySettingsService.update).mockImplementation(async (s) => ({ ...SETTINGS, ...s }));
+    roleCourant.role = null;
+  });
+
+  it('sauvegardes (28-A) : la carte est montrée à l’admin, cachée au gérant', async () => {
+    roleCourant.role = 'admin';
+    const { unmount } = renderPage();
+    expect(await screen.findByRole('heading', { name: 'Sauvegardes' })).toBeInTheDocument();
+    await waitFor(() => expect(sauvegardeService.getEtat).toHaveBeenCalledTimes(1));
+    unmount();
+
+    vi.mocked(sauvegardeService.getEtat).mockClear();
+    roleCourant.role = 'manager';
+    renderPage();
+    await waitFor(() => expect(screen.getByDisplayValue('Hitek-CI')).toBeInTheDocument());
+    expect(screen.queryByRole('heading', { name: 'Sauvegardes' })).not.toBeInTheDocument();
+    expect(sauvegardeService.getEtat).not.toHaveBeenCalled();
   });
 
   it('renders the company identity fields', async () => {

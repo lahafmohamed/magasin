@@ -5,7 +5,8 @@ import helmet from 'helmet';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import jwt from 'jsonwebtoken';
 import dotenv from 'dotenv';
-import { extractToken, JWT_SECRET } from './middleware/auth';
+import { authenticate, authorize, extractToken, JWT_SECRET } from './middleware/auth';
+import { lireEtatSauvegarde } from './services/SauvegardeService';
 import produitsRoutes from './routes/produits';
 import tiersRoutes from './routes/tiers';
 import facturesRoutes from './routes/factures';
@@ -175,6 +176,12 @@ app.get('/api/health', async (_req, res) => {
     logger.error({ err }, 'Health check: database unreachable');
     res.status(503).json({ status: 'degraded', db: 'unreachable', timestamp: new Date().toISOString() });
   }
+});
+
+// Lot 28-A : état des sauvegardes horaires et de leur copie hors serveur,
+// pour l'admin (Paramètres). Lu dans le fichier écrit par scripts/backup-db.sh.
+app.get('/api/health/sauvegarde', authenticate, authorize('admin'), async (_req, res) => {
+  res.json({ success: true, data: await lireEtatSauvegarde() });
 });
 
 // 404 handler — same `{ success, error }` envelope as every other failure, so
