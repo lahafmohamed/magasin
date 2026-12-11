@@ -25,6 +25,20 @@ export interface ManquantTransfert {
   quantite: number;
 }
 
+/** Un mouvement de stock d'un transfert, avant son écriture groupée. */
+interface MouvementTransfert {
+  produitId: number;
+  type: 'transfert' | 'perte';
+  quantite: number;
+  avant: number;
+  apres: number;
+  raison: string;
+  reference: string;
+  locationId: number;
+  transferId: number;
+  motif?: string | null;
+}
+
 const VENDEURS = ['magasin_staff', 'caissier'];
 const partout = (l?: LecteurTransfert | null) => !l || !l.role || ROLES_TOUS_EMPLACEMENTS.includes(l.role);
 
@@ -289,13 +303,21 @@ export class StockTransferService extends BaseService<TransferRecord> {
         );
       }
 
-      // Stock disponible au départ, lignes verrouillées contre une sortie concurrente.
+      // Stock disponible au départ, lignes verrouillées contre une sortie
+      // concurrente — en une requête, dans l'ordre des produits (pas
+      // d'interblocage). Contrôle dans l'ordre des lignes : même premier refus.
+      const { rows: stockRows } = await client.query(
+        `SELECT produit_id, quantite FROM stock_par_location
+          WHERE produit_id = ANY($1::int[]) AND location_id = $2
+          ORDER BY produit_id
+          FOR UPDATE`,
+        [lignes.map((l) => Number(l.produit_id)), location_source_id]
+      );
+      const disponibles = new Map<number, number>(
+        stockRows.map((r: { produit_id: number; quantite: string }) => [Number(r.produit_id), parseInt(r.quantite)])
+      );
       for (const ligne of lignes) {
-        const { rows: stockRows } = await client.query(
-          'SELECT quantite FROM stock_par_location WHERE produit_id = $1 AND location_id = $2 FOR UPDATE',
-          [ligne.produit_id, location_source_id]
-        );
-        const availableStock = stockRows.length > 0 ? parseInt(stockRows[0].quantite) : 0;
+        const availableStock = disponibles.get(Number(ligne.produit_id)) ?? 0;
         if (ligne.quantite_demandee > availableStock) {
           throw businessError(409, await this.insufficientStockMessage(client, ligne.produit_id, location_source_id, availableStock, ligne.quantite_demandee));
         }
@@ -312,12 +334,13 @@ export class StockTransferService extends BaseService<TransferRecord> {
 
       const transferId = transferResult[0].id;
 
-      for (const ligne of lignes) {
-        await client.query(
-          'INSERT INTO stock_transfer_lignes (transfer_id, produit_id, quantite_demandee) VALUES ($1, $2, $3)',
-          [transferId, ligne.produit_id, ligne.quantite_demandee]
-        );
-      }
+      await client.query(
+        `INSERT INTO stock_transfer_lignes (transfer_id, produit_id, quantite_demandee)
+         SELECT $1, v.produit_id, v.quantite
+           FROM unnest($2::int[], $3::int[]) WITH ORDINALITY AS v(produit_id, quantite, rang)
+          ORDER BY v.rang`,
+        [transferId, lignes.map((l) => l.produit_id), lignes.map((l) => l.quantite_demandee)]
+      );
 
       await AuditService.trace(client, {
         userId: cree_par || (req?.user?.id),
@@ -414,57 +437,76 @@ export class StockTransferService extends BaseService<TransferRecord> {
     }
   }
 
-  private async ecrireMouvement(
+  /**
+   * Les mouvements d'un geste, en une requête, dans l'ordre donné. Le stock a
+   * déjà bougé dans la transaction : `trg_mouvement_valeur` donne à chacun sa
+   * part de la variation en attente (au prorata quand deux lignes partagent un
+   * produit, lot 15-C).
+   */
+  private async ecrireMouvements(
     client: any,
-    m: {
-      produitId: number;
-      type: 'transfert' | 'perte';
-      quantite: number;
-      avant: number;
-      apres: number;
-      raison: string;
-      reference: string;
-      locationId: number;
-      transferId: number;
-      motif?: string | null;
-    }
+    mouvements: MouvementTransfert[]
   ): Promise<void> {
+    if (mouvements.length === 0) return;
     await client.query(
       `INSERT INTO mouvements_stock
          (produit_id, type_mouvement, quantite, stock_avant, stock_apres, raison, reference_liee, location_id, transfer_id, motif_code)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      [m.produitId, m.type, m.quantite, m.avant, m.apres, m.raison, m.reference, m.locationId, m.transferId, m.motif ?? null]
+       SELECT v.produit_id, v.type_mouvement, v.quantite, v.avant, v.apres, v.raison, v.reference, v.location_id, v.transfer_id, v.motif
+         FROM unnest($1::int[], $2::text[], $3::int[], $4::int[], $5::int[], $6::text[], $7::text[], $8::int[], $9::int[], $10::text[])
+              WITH ORDINALITY AS v(produit_id, type_mouvement, quantite, avant, apres, raison, reference, location_id, transfer_id, motif, rang)
+        ORDER BY v.rang`,
+      [
+        mouvements.map((m) => m.produitId),
+        mouvements.map((m) => m.type),
+        mouvements.map((m) => m.quantite),
+        mouvements.map((m) => m.avant),
+        mouvements.map((m) => m.apres),
+        mouvements.map((m) => m.raison),
+        mouvements.map((m) => m.reference),
+        mouvements.map((m) => m.locationId),
+        mouvements.map((m) => m.transferId),
+        mouvements.map((m) => m.motif ?? null),
+      ]
     );
   }
 
-  /** Sortie du départ au coût moyen, figé sur la ligne. */
+  /**
+   * Sortie du départ au coût moyen, figé sur la ligne. Verrou, sortie,
+   * mouvements et lignes : une requête chacun, quel que soit le nombre de
+   * lignes (modèle de `FactureService.create`).
+   */
   private async expedierDans(client: any, t: any, userId?: number | null): Promise<void> {
     const { rows: lignes } = await client.query(
-      'SELECT id, produit_id, quantite_demandee FROM stock_transfer_lignes WHERE transfer_id = $1 ORDER BY produit_id',
+      'SELECT id, produit_id, quantite_demandee FROM stock_transfer_lignes WHERE transfer_id = $1 ORDER BY produit_id, id',
       [t.id]
     );
     if (lignes.length === 0) throw businessError(422, 'Ce transfert n’a aucun produit.');
 
-    for (const ligne of lignes) {
-      const quantite = Number(ligne.quantite_demandee);
-      // Lignes du départ verrouillées dans l'ordre des produits : pas d'interblocage.
-      const { rows: src } = await client.query(
-        `SELECT quantite, COALESCE(cmp, 0) AS cmp FROM stock_par_location
-         WHERE produit_id = $1 AND location_id = $2 FOR UPDATE`,
-        [ligne.produit_id, t.location_source_id]
-      );
-      const avant = src.length > 0 ? Number(src[0].quantite) : 0;
-      const cmp = src.length > 0 ? Number(src[0].cmp) : 0;
-      if (quantite > avant) {
-        throw businessError(409, await this.insufficientStockMessage(client, ligne.produit_id, t.location_source_id, avant, quantite));
-      }
+    // Lignes du départ verrouillées en une passe, dans l'ordre des produits : pas d'interblocage.
+    const { rows: src } = await client.query(
+      `SELECT produit_id, quantite, COALESCE(cmp, 0) AS cmp FROM stock_par_location
+        WHERE produit_id = ANY($1::int[]) AND location_id = $2
+        ORDER BY produit_id
+        FOR UPDATE`,
+      [[...new Set(lignes.map((l: any) => Number(l.produit_id)))], t.location_source_id]
+    );
+    const stock = new Map<number, number>(src.map((r: any) => [Number(r.produit_id), Number(r.quantite)]));
+    const cmps = new Map<number, number>(src.map((r: any) => [Number(r.produit_id), Number(r.cmp)]));
 
-      await client.query(
-        'UPDATE stock_par_location SET quantite = quantite - $1, updated_at = CURRENT_TIMESTAMP WHERE produit_id = $2 AND location_id = $3',
-        [quantite, ligne.produit_id, t.location_source_id]
-      );
-      await this.ecrireMouvement(client, {
-        produitId: ligne.produit_id,
+    // Contrôle ligne à ligne sur un solde courant (une ligne voit le stock laissé par la précédente).
+    const sorties = new Map<number, number>();
+    const mouvements: MouvementTransfert[] = [];
+    for (const ligne of lignes) {
+      const produitId = Number(ligne.produit_id);
+      const quantite = Number(ligne.quantite_demandee);
+      const avant = stock.get(produitId) ?? 0;
+      if (quantite > avant) {
+        throw businessError(409, await this.insufficientStockMessage(client, produitId, t.location_source_id, avant, quantite));
+      }
+      stock.set(produitId, avant - quantite);
+      sorties.set(produitId, (sorties.get(produitId) ?? 0) + quantite);
+      mouvements.push({
+        produitId,
         type: 'transfert',
         quantite: -quantite,
         avant,
@@ -474,11 +516,31 @@ export class StockTransferService extends BaseService<TransferRecord> {
         locationId: t.location_source_id,
         transferId: t.id,
       });
-      await client.query(
-        'UPDATE stock_transfer_lignes SET quantite_transferee = $1, cout_unitaire = $2 WHERE id = $3',
-        [quantite, cmp > 0 ? cmp : null, ligne.id]
-      );
     }
+
+    // Le stock d'abord, les mouvements ensuite (valeur du mouvement, 15-C).
+    await client.query(
+      `UPDATE stock_par_location spl
+          SET quantite = spl.quantite - v.qte, updated_at = CURRENT_TIMESTAMP
+         FROM unnest($1::int[], $2::int[]) AS v(pid, qte)
+        WHERE spl.produit_id = v.pid AND spl.location_id = $3`,
+      [[...sorties.keys()], [...sorties.values()], t.location_source_id]
+    );
+    await this.ecrireMouvements(client, mouvements);
+    await client.query(
+      `UPDATE stock_transfer_lignes l
+          SET quantite_transferee = v.quantite, cout_unitaire = v.cout
+         FROM unnest($1::int[], $2::int[], $3::numeric[]) AS v(id, quantite, cout)
+        WHERE l.id = v.id`,
+      [
+        lignes.map((l: any) => l.id),
+        lignes.map((l: any) => Number(l.quantite_demandee)),
+        lignes.map((l: any) => {
+          const cmp = cmps.get(Number(l.produit_id)) ?? 0;
+          return cmp > 0 ? cmp : null;
+        }),
+      ]
+    );
 
     await client.query(
       `UPDATE stock_transfers SET statut = 'en_cours', expedie_par = $2, expedie_le = CURRENT_TIMESTAMP WHERE id = $1`,
@@ -489,7 +551,10 @@ export class StockTransferService extends BaseService<TransferRecord> {
   /**
    * Entrée à l'arrivée au coût figé. Tout l'expédié entre, puis le manquant
    * sort en perte « manquant au transfert » reliée au transfert : chaque ligne
-   * de stock reste justifiée par ses mouvements (15-C).
+   * de stock reste justifiée par ses mouvements (15-C). L'entrée valorisée
+   * reste ligne par ligne (`costedStockIn`) ; le reste se fait en deux temps
+   * groupés — entrées puis leurs mouvements, manquants puis leurs mouvements —
+   * pour que chaque mouvement retrouve sa variation en attente.
    */
   private async recevoirDans(
     client: any,
@@ -515,6 +580,12 @@ export class StockTransferService extends BaseService<TransferRecord> {
     }
 
     const manquants: ManquantTransfert[] = [];
+    const entrees: MouvementTransfert[] = [];
+    const pertes: MouvementTransfert[] = [];
+    const sorties = new Map<number, number>();
+    // Manquant déjà retiré d'un produit par une ligne précédente (même produit sur deux lignes).
+    const dejaRetire = new Map<number, number>();
+    const recuesParLigne: number[] = [];
     for (const ligne of lignes) {
       const produitId = Number(ligne.produit_id);
       const expedie = Number(ligne.quantite_transferee);
@@ -526,6 +597,7 @@ export class StockTransferService extends BaseService<TransferRecord> {
           `« ${nom} » : ${recu} reçu(s) pour ${expedie} expédié(s). On ne reçoit pas plus que l’expédié : recomptez.`
         );
       }
+      recuesParLigne.push(recu);
       if (expedie > 0) {
         const cout = ligne.cout_unitaire != null ? Number(ligne.cout_unitaire) : null;
         const entree = await costedStockIn(client, {
@@ -534,12 +606,14 @@ export class StockTransferService extends BaseService<TransferRecord> {
           quantite: expedie,
           unitCost: cout && cout > 0 ? cout : null,
         });
-        await this.ecrireMouvement(client, {
+        const retire = dejaRetire.get(produitId) ?? 0;
+        const apres = entree.stockApres - retire;
+        entrees.push({
           produitId,
           type: 'transfert',
           quantite: expedie,
-          avant: entree.stockAvant,
-          apres: entree.stockApres,
+          avant: entree.stockAvant - retire,
+          apres,
           raison: `Transfert ${t.numero_transfer} — réceptionné`,
           reference: t.numero_transfer,
           locationId: t.location_destination_id,
@@ -547,16 +621,14 @@ export class StockTransferService extends BaseService<TransferRecord> {
         });
         const manque = expedie - recu;
         if (manque > 0) {
-          await client.query(
-            'UPDATE stock_par_location SET quantite = quantite - $1, updated_at = CURRENT_TIMESTAMP WHERE produit_id = $2 AND location_id = $3',
-            [manque, produitId, t.location_destination_id]
-          );
-          await this.ecrireMouvement(client, {
+          sorties.set(produitId, (sorties.get(produitId) ?? 0) + manque);
+          dejaRetire.set(produitId, retire + manque);
+          pertes.push({
             produitId,
             type: 'perte',
             quantite: -manque,
-            avant: entree.stockApres,
-            apres: entree.stockApres - manque,
+            avant: apres,
+            apres: apres - manque,
             raison: `Manquant au transfert ${t.numero_transfer} : ${recu} reçu(s) sur ${expedie}`,
             reference: t.numero_transfer,
             locationId: t.location_destination_id,
@@ -566,8 +638,25 @@ export class StockTransferService extends BaseService<TransferRecord> {
           manquants.push({ produit_id: produitId, produit_nom: nom, quantite: manque });
         }
       }
-      await client.query('UPDATE stock_transfer_lignes SET quantite_recue = $1 WHERE id = $2', [recu, ligne.id]);
     }
+
+    await this.ecrireMouvements(client, entrees);
+    if (sorties.size > 0) {
+      await client.query(
+        `UPDATE stock_par_location spl
+            SET quantite = spl.quantite - v.qte, updated_at = CURRENT_TIMESTAMP
+           FROM unnest($1::int[], $2::int[]) AS v(pid, qte)
+          WHERE spl.produit_id = v.pid AND spl.location_id = $3`,
+        [[...sorties.keys()], [...sorties.values()], t.location_destination_id]
+      );
+      await this.ecrireMouvements(client, pertes);
+    }
+    await client.query(
+      `UPDATE stock_transfer_lignes l SET quantite_recue = v.recu
+         FROM unnest($1::int[], $2::int[]) AS v(id, recu)
+        WHERE l.id = v.id`,
+      [lignes.map((l: any) => l.id), recuesParLigne]
+    );
 
     await client.query(
       `UPDATE stock_transfers SET statut = 'livre', recu_par = $2, recu_le = CURRENT_TIMESTAMP WHERE id = $1`,
@@ -583,6 +672,7 @@ export class StockTransferService extends BaseService<TransferRecord> {
         WHERE transfer_id = $1 AND quantite_transferee > 0 ORDER BY produit_id`,
       [t.id]
     );
+    const mouvements: MouvementTransfert[] = [];
     for (const ligne of lignes) {
       const quantite = Number(ligne.quantite_transferee);
       const cout = ligne.cout_unitaire != null ? Number(ligne.cout_unitaire) : null;
@@ -592,7 +682,7 @@ export class StockTransferService extends BaseService<TransferRecord> {
         quantite,
         unitCost: cout && cout > 0 ? cout : null,
       });
-      await this.ecrireMouvement(client, {
+      mouvements.push({
         produitId: Number(ligne.produit_id),
         type: 'transfert',
         quantite,
@@ -604,6 +694,7 @@ export class StockTransferService extends BaseService<TransferRecord> {
         transferId: t.id,
       });
     }
+    await this.ecrireMouvements(client, mouvements);
     await client.query(`UPDATE stock_transfers SET statut = 'retourne' WHERE id = $1`, [t.id]);
   }
 
