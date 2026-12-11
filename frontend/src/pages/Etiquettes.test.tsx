@@ -122,7 +122,8 @@ describe('Etiquettes', () => {
     await user.click(screen.getByRole('button', { name: 'Imprimer le paquet 2 sur 2' }));
     const second = mocked(printHtml).mock.calls[1][0] as string;
     expect(second.split('<section class="page">').length - 1).toBe(150);
-    expect(screen.getByRole('button', { name: '2 paquets envoyés à l’impression' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Imprimer les étiquettes' })).toBeDisabled();
+    expect(screen.getByText(/Les 2 paquets sont partis à l’impression/)).toBeInTheDocument();
 
     // Un paquet perdu se réimprime seul.
     await user.click(screen.getByRole('button', { name: 'Réimprimer le paquet 1' }));

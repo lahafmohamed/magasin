@@ -267,7 +267,7 @@ export default function Etiquettes() {
         ? `Imprimer ${plural(total, 'étiquette', 'étiquettes')}`
         : prochain
           ? `Imprimer le paquet ${prochain.numero} sur ${paquets.length}`
-          : `${paquets.length} paquets envoyés à l’impression`;
+          : 'Imprimer les étiquettes';
 
   return (
     <PageShell
@@ -543,6 +543,12 @@ export default function Etiquettes() {
                       );
                     })}
                   </ol>
+                  {!prochain && (
+                    <p className="text-success-700">
+                      Les {formatNumber(paquets.length)} paquets sont partis à l’impression. Réimprimez un paquet perdu
+                      avec son bouton.
+                    </p>
+                  )}
                 </div>
               )}
               {illisibles.length > 0 && (
