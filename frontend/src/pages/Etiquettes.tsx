@@ -23,9 +23,11 @@ import {
   FORMATS_ETIQUETTE,
   buildEtiquettesHtml,
   codeLisible,
+  decouperEnPaquets,
   developperCopies,
   formatEtiquette,
   type FormatEtiquette,
+  type PaquetEtiquettes,
 } from '@/utils/etiquettes';
 import { printHtml } from '@/utils/print';
 import { lineFieldLabel, plural } from '@/validation/salesForms';
@@ -33,7 +35,6 @@ import { lineFieldLabel, plural } from '@/validation/salesForms';
 /** Format choisi sur ce poste : l'imprimante est branchée ici. */
 const FORMAT_KEY = 'etiquettes:format';
 const COPIES_MAX = 500;
-const TOTAL_MAX = 2000;
 
 const ID = {
   search: 'etiquettes-produit-search',
@@ -101,6 +102,8 @@ export default function Etiquettes() {
   const [generating, setGenerating] = useState(false);
   const [printing, setPrinting] = useState(false);
   const [announce, setAnnounce] = useState('');
+  /** Paquets déjà envoyés à l'impression (lot 11-E), pour une liste donnée. */
+  const [suivi, setSuivi] = useState<{ signature: string; envoyes: number[] }>({ signature: '', envoyes: [] });
 
   const f = formatEtiquette(format);
   const parPage = f.colonnes * f.lignes;
@@ -185,7 +188,22 @@ export default function Etiquettes() {
     });
   }, [imprimables, afficherPrix, format]);
 
-  const peutImprimer = total > 0 && total <= TOTAL_MAX && copiesValides && !printing;
+  // Lot 11-E : au-delà de 300 étiquettes en rouleau (20 planches en A4), un
+  // paquet à la fois, sinon le navigateur fige le poste.
+  const paquets = useMemo(() => decouperEnPaquets(total, format, debutEffectif), [total, format, debutEffectif]);
+  const parPaquets = paquets.length > 1;
+  // Une liste, un format ou une case de départ changés redécoupent les paquets :
+  // ce qui avait été envoyé ne correspond plus aux nouveaux numéros.
+  const signature = [
+    format,
+    debutEffectif,
+    afficherPrix ? 'prix' : 'sans-prix',
+    ...imprimables.map((l) => `${l.id}:${l.copies}:${l.code}`),
+  ].join('|');
+  const envoyes = suivi.signature === signature ? suivi.envoyes : [];
+  const prochain = paquets.find((p) => !envoyes.includes(p.numero)) ?? null;
+
+  const peutImprimer = total > 0 && copiesValides && !printing && prochain !== null;
 
   // --- Actions -----------------------------------------------------------------
   const choisirFormat = (value: FormatEtiquette) => {
@@ -212,11 +230,24 @@ export default function Etiquettes() {
     }
   };
 
-  const imprimer = async () => {
-    if (!peutImprimer) return;
+  const imprimerPaquet = async (paquet: PaquetEtiquettes) => {
+    if (printing || !copiesValides) return;
     setPrinting(true);
     try {
-      await printHtml(buildEtiquettesHtml(etiquettes, { format, debut: debutEffectif }));
+      await printHtml(
+        buildEtiquettesHtml(etiquettes.slice(paquet.de, paquet.a), {
+          format,
+          debut: paquet.debut,
+          titre: parPaquets ? `Étiquettes · paquet ${paquet.numero} sur ${paquets.length}` : undefined,
+        })
+      );
+      if (parPaquets) {
+        setSuivi((current) => {
+          const deja = current.signature === signature ? current.envoyes : [];
+          return { signature, envoyes: deja.includes(paquet.numero) ? deja : [...deja, paquet.numero] };
+        });
+        setAnnounce(`Paquet ${paquet.numero} sur ${paquets.length} envoyé à l’impression.`);
+      }
     } catch (err) {
       toast.error(getErrorMessage(err, 'Impossible de lancer l’impression. Réessayez.'));
     } finally {
@@ -224,8 +255,19 @@ export default function Etiquettes() {
     }
   };
 
+  const imprimer = async () => {
+    if (!peutImprimer || !prochain) return;
+    await imprimerPaquet(prochain);
+  };
+
   const libelleImprimer =
-    total === 0 ? 'Imprimer les étiquettes' : `Imprimer ${plural(total, 'étiquette', 'étiquettes')}`;
+    total === 0
+      ? 'Imprimer les étiquettes'
+      : !parPaquets
+        ? `Imprimer ${plural(total, 'étiquette', 'étiquettes')}`
+        : prochain
+          ? `Imprimer le paquet ${prochain.numero} sur ${paquets.length}`
+          : `${paquets.length} paquets envoyés à l’impression`;
 
   return (
     <PageShell
@@ -260,7 +302,9 @@ export default function Etiquettes() {
                 renderOption={(p) => (
                   <span className="flex min-w-0 flex-1 items-center justify-between gap-3">
                     <span className="min-w-0">
-                      <span className="block truncate font-medium">{p.nom}</span>
+                      <span className="block truncate font-medium" title={p.nom}>
+                        {p.nom}
+                      </span>
                       <span className="block text-xs text-muted-foreground">
                         {p.code_barre ? <DocumentCode>{p.code_barre}</DocumentCode> : 'Sans code-barres'}
                       </span>
@@ -461,10 +505,45 @@ export default function Etiquettes() {
                     ? `${plural(total, 'étiquette', 'étiquettes')} sur ${plural(feuilles, 'planche', 'planches')}`
                     : `${plural(total, 'étiquette', 'étiquettes')} sur le rouleau`}
               </p>
-              {total > TOTAL_MAX && (
-                <p className="text-warning-700">
-                  {formatNumber(TOTAL_MAX)} étiquettes au plus par impression : réduisez les quantités.
-                </p>
+              {parPaquets && (
+                <div className="space-y-2 pt-1">
+                  <p className="text-muted-foreground">
+                    En {formatNumber(paquets.length)} paquets
+                    {f.support === 'a4' ? ' de 20 planches au plus' : ' de 300 étiquettes au plus'}, pour que le poste ne
+                    fige pas. Laissez sortir un paquet avant de lancer le suivant.
+                  </p>
+                  <ol aria-label="Paquets à imprimer" className="divide-y rounded-md border">
+                    {paquets.map((p) => {
+                      const envoye = envoyes.includes(p.numero);
+                      return (
+                        <li key={p.numero} className="flex items-center justify-between gap-3 px-3 py-2">
+                          <span className="min-w-0">
+                            <span className="block font-medium">
+                              Paquet {p.numero} sur {paquets.length}
+                            </span>
+                            <span className="block text-xs text-muted-foreground">
+                              Étiquettes {formatNumber(p.de + 1)} à {formatNumber(p.a)}
+                              {f.support === 'a4' && ` · ${plural(p.feuilles, 'planche', 'planches')}`}
+                              {' · '}
+                              {envoye ? 'envoyé à l’impression' : 'à imprimer'}
+                            </span>
+                          </span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="shrink-0"
+                            disabled={printing || !copiesValides}
+                            aria-label={`${envoye ? 'Réimprimer' : 'Imprimer'} le paquet ${p.numero}`}
+                            onClick={() => void imprimerPaquet(p)}
+                          >
+                            {envoye ? 'Réimprimer' : 'Imprimer'}
+                          </Button>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </div>
               )}
               {illisibles.length > 0 && (
                 <p className="text-warning-700">

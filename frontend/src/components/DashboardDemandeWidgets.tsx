@@ -279,10 +279,14 @@ export function DashboardDemandeWidgets({ seeAll }: DashboardDemandeWidgetsProps
                       <DocumentCode className="text-sm">{demande.numero}</DocumentCode>
                       {/* Sens de la marchandise, comme sur Transferts : du dépôt vers le magasin. */}
                       <p className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground sm:text-sm">
-                        <span className="truncate">{demande.depot_nom || '—'}</span>
+                        <span className="truncate" title={demande.depot_nom || undefined}>
+                          {demande.depot_nom || '—'}
+                        </span>
                         <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                         <span className="sr-only"> vers </span>
-                        <span className="truncate">{demande.magasin_nom || '—'}</span>
+                        <span className="truncate" title={demande.magasin_nom || undefined}>
+                          {demande.magasin_nom || '—'}
+                        </span>
                       </p>
                     </div>
                     <div className="flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">

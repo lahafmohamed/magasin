@@ -87,13 +87,23 @@ const ID = {
 const LINE_COLUMNS: DocumentLineColumn[] = [
   { id: 'ligne', header: 'Ligne', mobile: 'title', desktop: false },
   { id: 'description', header: 'Description', mobile: 'full', cellClassName: 'min-w-[14rem]' },
-  { id: 'quantite', header: 'Quantité', mobile: 'field', headClassName: 'w-24 text-right', cellClassName: 'text-right' },
+  {
+    id: 'quantite',
+    header: 'Quantité',
+    numeric: true,
+    mobile: 'field',
+    mobileAlign: 'start',
+    headClassName: 'w-24',
+    cellClassName: 'whitespace-normal',
+  },
   {
     id: 'prix',
     header: 'Prix unitaire',
+    numeric: true,
     mobile: 'field',
-    headClassName: 'w-40 text-right',
-    cellClassName: 'min-w-[9rem] text-right',
+    mobileAlign: 'start',
+    headClassName: 'w-40',
+    cellClassName: 'min-w-[9rem] whitespace-normal',
   },
   { id: 'total', header: 'Total', numeric: true, mobile: 'full', headClassName: 'w-36' },
   {

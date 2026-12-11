@@ -99,4 +99,38 @@ describe('Etiquettes', () => {
     expect(await screen.findByText('Robe wax M')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Imprimer 1 étiquette' })).toBeEnabled();
   });
+  it('imprime une grosse quantité par paquets numérotés (lot 11-E)', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem('etiquettes:format', 'rouleau-50x30');
+    renderPage('/etiquettes?produits=3');
+    await screen.findByText('Robe wax M');
+
+    const copies = screen.getByRole('textbox', { name: /Nombre d’étiquettes/ });
+    await user.clear(copies);
+    await user.type(copies, '450');
+    expect(screen.getByText('450 étiquettes sur le rouleau')).toBeInTheDocument();
+    expect(screen.getByRole('list', { name: 'Paquets à imprimer' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Imprimer le paquet 1 sur 2' }));
+    expect(printHtml).toHaveBeenCalledTimes(1);
+    const premier = mocked(printHtml).mock.calls[0][0] as string;
+    expect(premier.split('<section class="page">').length - 1).toBe(300);
+    expect(premier).toContain('<title>Étiquettes · paquet 1 sur 2</title>');
+    expect(screen.getByText(/Étiquettes 1 à 300 · envoyé à l’impression/)).toBeInTheDocument();
+    expect(screen.getByText('Paquet 1 sur 2 envoyé à l’impression.')).toHaveAttribute('role', 'status');
+
+    await user.click(screen.getByRole('button', { name: 'Imprimer le paquet 2 sur 2' }));
+    const second = mocked(printHtml).mock.calls[1][0] as string;
+    expect(second.split('<section class="page">').length - 1).toBe(150);
+    expect(screen.getByRole('button', { name: '2 paquets envoyés à l’impression' })).toBeDisabled();
+
+    // Un paquet perdu se réimprime seul.
+    await user.click(screen.getByRole('button', { name: 'Réimprimer le paquet 1' }));
+    expect(printHtml).toHaveBeenCalledTimes(3);
+
+    // Changer la quantité redécoupe : plus rien n'est marqué envoyé.
+    await user.clear(copies);
+    await user.type(copies, '301');
+    expect(screen.getByRole('button', { name: 'Imprimer le paquet 1 sur 2' })).toBeEnabled();
+  });
 });

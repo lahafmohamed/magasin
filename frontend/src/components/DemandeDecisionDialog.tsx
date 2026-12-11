@@ -4,7 +4,7 @@ import { demandeService } from '@/services/api';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { DocumentCode } from '@/components/ui/document-code';
-import { Input } from '@/components/ui/input';
+import { NumericField } from '@/components/NumericField';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Spinner } from '@/components/ui/loading';
@@ -285,19 +285,15 @@ export function DemandeDecisionDialog({ demande, onClose, onSubmit, loading }: D
                           {/* M2 : chaque champ porte le nom de son produit. */}
                           <span className="sr-only"> — {l.produit_nom}</span>
                         </Label>
-                        <Input
+                        <NumericField
                           id={inputId}
-                          type="number"
-                          inputMode="numeric"
-                          min={0}
-                          max={l.quantite_demandee}
-                          step={1}
-                          value={approved[l.id] ?? ''}
-                          onChange={(e) => {
+                          mode="integer"
+                          value={parseQty(approved[l.id]) ?? Number.NaN}
+                          onValueChange={(v) => {
                             setTouched(true);
-                            setApproved((prev) => ({ ...prev, [l.id]: e.target.value }));
+                            setApproved((prev) => ({ ...prev, [l.id]: Number.isNaN(v) ? '' : String(v) }));
                           }}
-                          className="h-11 w-20 text-right tabular-nums sm:h-9"
+                          className="h-11 w-20 sm:h-9"
                           aria-describedby={[stockId, err ? `${inputId}-error` : null].filter(Boolean).join(' ')}
                           aria-invalid={err ? true : undefined}
                         />
