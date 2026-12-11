@@ -213,14 +213,26 @@ export class CompensationService {
 
       // 5. … appliqués tout de suite, en entier, aux factures choisies (les
       //    plus anciennes d'abord parmi elles).
+      //    La boutique de chaque facture est lue une fois pour toutes ; le
+      //    paiement et son application restent par facture (leurs triggers
+      //    recalculent la facture et l'acompte ligne par ligne), les lignes de
+      //    compte partent en une requête après la boucle.
+      const locations = [...new Set(facturesClient.map((f) => f.location_id).filter((l) => l != null).map(Number))];
+      const magasinParLocation = new Map<number, number>();
+      if (locations.length > 0) {
+        const { rows: magasinRows } = await client.query(
+          'SELECT DISTINCT ON (location_id) location_id, id FROM magasins WHERE location_id = ANY($1::int[]) ORDER BY location_id, id',
+          [locations]
+        );
+        for (const r of magasinRows) magasinParLocation.set(Number(r.location_id), Number(r.id));
+      }
+      const lignesCompteClient: Array<{ paiementId: number; part: number; notes: string }> = [];
       let resteAAppliquer = montant;
       for (const f of facturesClient) {
         if (resteAAppliquer <= 0.005) break;
         const part = roundMoney(Math.min(parseFloat(f.reste), resteAAppliquer));
         if (part <= 0) continue;
-        const magasinId = f.location_id
-          ? (await client.query('SELECT id FROM magasins WHERE location_id = $1 LIMIT 1', [f.location_id])).rows[0]?.id ?? null
-          : null;
+        const magasinId = f.location_id ? magasinParLocation.get(Number(f.location_id)) ?? null : null;
         const { rows: [pay] } = await client.query(
           `INSERT INTO paiements (facture_id, montant, methode_paiement, date_paiement, reference, notes, magasin_id, source, cree_par)
            VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6, 'acompte_application', $7)
@@ -233,16 +245,22 @@ export class CompensationService {
            VALUES ($1, $2, $3, $4, $5, $6)`,
           [acompteClient.id, f.id, pay.id, part, input.cree_par || null, `Compensation ${pieceNum}`]
         );
+        lignesCompteClient.push({ paiementId: pay.id, part, notes: `Compensation ${pieceNum} appliquée à ${f.numero_facture}` });
+        resteAAppliquer = roundMoney(resteAAppliquer - part);
+      }
+      if (lignesCompteClient.length > 0) {
         await client.query(
           `INSERT INTO compte_client_lignes
              (tiers_id, type_operation, document_id, document_numero, montant_debit, montant_credit, notes, cree_par)
-           VALUES ($1, 'paiement', $2, $3, 0, $4, $5, $6)`,
-          [input.tiers_id, pay.id, `PAI-${pay.id}`, part, `Compensation ${pieceNum} appliquée à ${f.numero_facture}`,
-           input.cree_par || null]
+           SELECT $1, 'paiement', v.paiement_id, 'PAI-' || v.paiement_id, 0, v.part, v.notes, $5
+             FROM unnest($2::int[], $3::numeric[], $4::text[]) WITH ORDINALITY AS v(paiement_id, part, notes, rang)
+            ORDER BY v.rang`,
+          [input.tiers_id, lignesCompteClient.map((l) => l.paiementId), lignesCompteClient.map((l) => l.part),
+           lignesCompteClient.map((l) => l.notes), input.cree_par || null]
         );
-        resteAAppliquer = roundMoney(resteAAppliquer - part);
       }
 
+      const lignesCompteFournisseur: Array<{ paiementId: number; part: number; notes: string }> = [];
       resteAAppliquer = montant;
       for (const f of facturesFournisseur) {
         if (resteAAppliquer <= 0.005) break;
@@ -261,14 +279,23 @@ export class CompensationService {
            VALUES ($1, $2, $3, $4, $5)`,
           [acompteFournisseur.id, f.id, pay.id, part, input.cree_par || null]
         );
+        lignesCompteFournisseur.push({
+          paiementId: pay.id,
+          part,
+          notes: `Compensation ${pieceNum} appliquée à ${f.numero_facture_interne}`,
+        });
+        resteAAppliquer = roundMoney(resteAAppliquer - part);
+      }
+      if (lignesCompteFournisseur.length > 0) {
         await client.query(
           `INSERT INTO compte_fournisseur_lignes
              (tiers_id, type_operation, document_id, document_numero, montant_debit, montant_credit, notes, cree_par)
-           VALUES ($1, 'paiement', $2, $3, $4, 0, $5, $6)`,
-          [input.tiers_id, pay.id, `PAIF-${pay.id}`, part,
-           `Compensation ${pieceNum} appliquée à ${f.numero_facture_interne}`, input.cree_par || null]
+           SELECT $1, 'paiement', v.paiement_id, 'PAIF-' || v.paiement_id, v.part, 0, v.notes, $5
+             FROM unnest($2::int[], $3::numeric[], $4::text[]) WITH ORDINALITY AS v(paiement_id, part, notes, rang)
+            ORDER BY v.rang`,
+          [input.tiers_id, lignesCompteFournisseur.map((l) => l.paiementId), lignesCompteFournisseur.map((l) => l.part),
+           lignesCompteFournisseur.map((l) => l.notes), input.cree_par || null]
         );
-        resteAAppliquer = roundMoney(resteAAppliquer - part);
       }
 
       // 6. Soldes des factures client, dans la transaction ; aucun autre
