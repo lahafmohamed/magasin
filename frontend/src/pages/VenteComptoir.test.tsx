@@ -1,8 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import VenteComptoir from './VenteComptoir';
+import { ConfirmProvider } from '../components/ui/confirm-dialog';
 
 vi.mock('../services/api', () => ({
   factureService: { createVenteComptoir: vi.fn(), getVenteComptoir: vi.fn() },
@@ -29,6 +30,7 @@ import { printTicket } from '../utils/ticket';
 import { toast } from 'sonner';
 import { APRES_COUPURE } from '../utils/apresCoupure';
 import { reinitialiserReseauPourTests } from '../hooks/useNetworkStatus';
+import { SCANNER } from '../hooks/useScanner';
 
 const mocked = <T,>(fn: T) => fn as unknown as ReturnType<typeof vi.fn>;
 const plain = (text: string | null | undefined) => (text ?? '').split(String.fromCharCode(0xa0)).join(' ').split(String.fromCharCode(0x202f)).join(' ');
@@ -57,7 +59,9 @@ const comptoir = {
 function renderPage() {
   return render(
     <MemoryRouter initialEntries={['/vente-comptoir']}>
-      <VenteComptoir />
+      <ConfirmProvider>
+        <VenteComptoir />
+      </ConfirmProvider>
     </MemoryRouter>
   );
 }
@@ -120,7 +124,7 @@ describe('VenteComptoir', () => {
     });
     expect(payload.idempotency_key).toMatch(/^comptoir-/);
 
-    const dialog = await screen.findByRole('dialog', { name: 'Vente enregistrée' });
+    const dialog = await screen.findByRole('region', { name: 'Vente enregistrée' });
     expect(within(dialog).getByText('FAC-2026-00120')).toBeInTheDocument();
     expect(printTicket).not.toHaveBeenCalled();
 
@@ -128,7 +132,9 @@ describe('VenteComptoir', () => {
     expect(printTicket).toHaveBeenCalledWith(120, { especesRecues: 10000, monnaieRendue: 5000 });
 
     await user.click(within(dialog).getByRole('button', { name: 'Nouvelle vente' }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.queryByRole('region', { name: 'Vente enregistrée' })).not.toBeInTheDocument()
+    );
     expect(screen.getByText('Aucun article scanné')).toBeInTheDocument();
   });
 
@@ -257,12 +263,12 @@ describe('VenteComptoir', () => {
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/^Vente pas enregistrée/)));
     const cle = mocked(factureService.createVenteComptoir).mock.calls[0][0].idempotency_key;
     expect(factureService.getVenteComptoir).toHaveBeenCalledWith(cle);
-    expect(screen.queryByRole('dialog', { name: 'Vente enregistrée' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Vente enregistrée' })).not.toBeInTheDocument();
     expect(screen.getByText('T-shirt bleu M')).toBeInTheDocument();
 
     // Le caissier réessaie : la même clé part, le serveur retrouve la vente s'il l'avait écrite.
     await user.click(screen.getByRole('button', { name: /Encaisser/ }));
-    await screen.findByRole('dialog', { name: 'Vente enregistrée' });
+    await screen.findByRole('region', { name: 'Vente enregistrée' });
     const [first, second] = mocked(factureService.createVenteComptoir).mock.calls.map((call) => call[0]);
     expect(second.idempotency_key).toBe(first.idempotency_key);
   });
@@ -285,7 +291,7 @@ describe('VenteComptoir', () => {
     await screen.findByText('T-shirt bleu M');
 
     await user.click(screen.getByRole('button', { name: /Encaisser/ }));
-    const dialog = await screen.findByRole('dialog', { name: 'Vente enregistrée' });
+    const dialog = await screen.findByRole('region', { name: 'Vente enregistrée' });
     expect(within(dialog).getByText('FAC-2026-00121')).toBeInTheDocument();
     expect(toast.success).toHaveBeenCalledWith('Vente bien enregistrée malgré la coupure.');
     expect(toast.error).not.toHaveBeenCalled();
@@ -316,7 +322,7 @@ describe('VenteComptoir', () => {
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith('Le serveur n’a pas confirmé la vente. Vérifiez la connexion puis réessayez.')
     );
-    expect(screen.queryByRole('dialog', { name: 'Vente enregistrée' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Vente enregistrée' })).not.toBeInTheDocument();
     expect(screen.getByText('T-shirt bleu M')).toBeInTheDocument();
   });
 
@@ -344,7 +350,7 @@ describe('VenteComptoir', () => {
     await screen.findByText('T-shirt bleu M');
 
     await user.click(screen.getByRole('button', { name: /Encaisser/ }));
-    const dialog = await screen.findByRole('dialog', { name: 'Vente enregistrée' });
+    const dialog = await screen.findByRole('region', { name: 'Vente enregistrée' });
     expect(within(dialog).getByText('FAC-2026-00118')).toBeInTheDocument();
     const cleEnvoyee = mocked(factureService.createVenteComptoir).mock.calls[0][0].idempotency_key;
     expect(mocked(factureService.getVenteComptoir)).toHaveBeenCalledWith(cleEnvoyee);
@@ -431,13 +437,255 @@ describe('VenteComptoir', () => {
     await user.type(screen.getByLabelText('Espèces reçues'), '20000');
     await user.click(screen.getByRole('button', { name: /Encaisser/ }));
 
-    const dialog = await screen.findByRole('dialog', { name: 'Vente enregistrée' });
+    const dialog = await screen.findByRole('region', { name: 'Vente enregistrée' });
     expect(plain(dialog.textContent)).toContain('7 500 FCFA');
     expect(plain(dialog.textContent)).toContain('sur 10 000 FCFA reçus');
     expect(plain(dialog.textContent)).not.toContain('20 000');
     await user.click(within(dialog).getByRole('button', { name: 'Imprimer le ticket' }));
     expect(printTicket).toHaveBeenCalledWith(122, { especesRecues: 10000, monnaieRendue: 7500 });
-    // Fermeture de la fenêtre : cible tactile de 44 px sur téléphone.
-    expect(within(dialog).getByRole('button', { name: 'Fermer' })).toHaveClass('h-11', 'w-11', 'sm:h-9', 'sm:w-9');
+    // Lot 07-D : panneau au lieu d'une fenêtre ; ses boutons gardent la cible tactile de 44 px.
+    expect(within(dialog).getByRole('button', { name: 'Nouvelle vente' })).toHaveClass('h-11', 'sm:h-9');
+  });
+});
+
+/**
+ * Lot 07-D (défaut D4) : le scan arrive toujours au panier, où que soit le
+ * curseur. userEvent tape sans pause : ses frappes ont le rythme d'une
+ * douchette. L'écart toléré est élargi ici pour qu'une machine chargée ne
+ * fasse pas échouer la reconnaissance (le rythme lui-même est testé dans
+ * useScanner.test.ts).
+ */
+describe('VenteComptoir — lot 07-D, le scan arrive toujours au panier', () => {
+  const CABLE = '3700000000028';
+  const cable = { id: 9, reference: 'CBL-HDMI', nom: 'Câble HDMI 2 m', code_barre: CABLE, prix_vente: '3500.00', stock: 20 };
+  const ecartParDefaut = SCANNER.ecartMaxMs;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    SCANNER.ecartMaxMs = 1000;
+    APRES_COUPURE.delaiMs = 0;
+    reinitialiserReseauPourTests(true);
+    mocked(ventesService.getLocations).mockResolvedValue([{ id: 1, code: 'MAG-1', nom: 'Boutique Cocody', est_principal: true }]);
+    mocked(stockLocationService.getStockLevels).mockResolvedValue([
+      { produit_id: 5, quantite_disponible: 10 },
+      { produit_id: 9, quantite_disponible: 20 },
+    ]);
+    mocked(ventesService.searchFuzzy).mockImplementation(async (q: string) =>
+      q === BARCODE ? [tshirt] : q === CABLE ? [cable] : []
+    );
+    mocked(tiersService.getComptoir).mockResolvedValue(comptoir);
+    mocked(caisseService.getMagasins).mockResolvedValue([{ id: 3, location_id: 1, nom: 'Boutique Cocody' }]);
+    mocked(caisseService.getSessionActive).mockResolvedValue({ id: 99 });
+    mocked(factureService.createVenteComptoir).mockResolvedValue({
+      idempotent: false,
+      facture_id: 120,
+      numero_facture: 'FAC-2026-00120',
+      total: 2500,
+      paiements: [{ paiement_id: 1, methode_paiement: 'espece', montant: 2500 }],
+      especes_recues: 2500,
+      monnaie_rendue: 0,
+      message: 'Vente FAC-2026-00120 : 2 500 FCFA payés en espèces.',
+    });
+  });
+
+  afterEach(() => {
+    SCANNER.ecartMaxMs = ecartParDefaut;
+    vi.unstubAllGlobals();
+  });
+
+  const quantite = (nom: string) => screen.getByRole('textbox', { name: `Quantité — ${nom}` });
+  const avis = () => document.getElementById('comptoir-avis');
+
+  async function pageAvecTshirt(user: ReturnType<typeof userEvent.setup>) {
+    renderPage();
+    await screen.findByText('Client comptoir');
+    await scan(user, BARCODE);
+    await screen.findByText('T-shirt bleu M');
+  }
+
+  it('D4 · après un clic sur « + » : le câble scanné entre, le T-shirt ne prend pas une pièce de plus', async () => {
+    const user = userEvent.setup();
+    await pageAvecTshirt(user);
+    const plus = screen.getByRole('button', { name: 'Augmenter la quantité — T-shirt bleu M' });
+    await user.click(plus);
+    expect(quantite('T-shirt bleu M')).toHaveValue('2');
+    // Le curseur revient au champ de scan…
+    const champScan = screen.getByRole('combobox', { name: 'Ajouter un article' });
+    await waitFor(() => expect(champScan).toHaveFocus());
+    // …et même s'il était resté sur « + », l'Entrée du scan ne le déclenche pas.
+    plus.focus();
+    await user.keyboard(`${CABLE}{Enter}`);
+
+    expect(await screen.findByText('Câble HDMI 2 m')).toBeInTheDocument();
+    expect(quantite('T-shirt bleu M')).toHaveValue('2');
+    expect(quantite('Câble HDMI 2 m')).toHaveValue('1');
+  });
+
+  it('D4 · dans la case quantité : le câble entre et la quantité reste celle d’avant le scan', async () => {
+    const user = userEvent.setup();
+    await pageAvecTshirt(user);
+    await user.click(quantite('T-shirt bleu M'));
+    await user.keyboard(`${CABLE}{Enter}`);
+
+    expect(await screen.findByText('Câble HDMI 2 m')).toBeInTheDocument();
+    await waitFor(() => expect(quantite('T-shirt bleu M')).toHaveValue('1'));
+    const encaisser = screen.getByRole('button', { name: /Encaisser/ });
+    expect(plain(encaisser.textContent)).toContain('6 000 FCFA');
+  });
+
+  it('D4 · dans « Espèces reçues » : rien n’est encaissé, le champ est vidé et le câble entre', async () => {
+    const user = userEvent.setup();
+    await pageAvecTshirt(user);
+    const recu = screen.getByLabelText('Espèces reçues');
+    await user.click(recu);
+    await user.keyboard('37000000{Enter}');
+    // EAN-8 inconnu : rien n'entre, la vente ne part pas, le champ retrouve sa valeur.
+    await waitFor(() => expect(avis()).toHaveTextContent('Aucun article pour « 37000000 » dans ce magasin'));
+    expect(recu).toHaveValue('');
+    expect(factureService.createVenteComptoir).not.toHaveBeenCalled();
+
+    await user.click(recu);
+    await user.keyboard(`${CABLE}{Enter}`);
+    expect(await screen.findByText('Câble HDMI 2 m')).toBeInTheDocument();
+    expect(recu).toHaveValue('');
+    expect(factureService.createVenteComptoir).not.toHaveBeenCalled();
+  });
+
+  it('D4 · pendant « Vente enregistrée » : l’article scanné ouvre la vente suivante, avec une nouvelle clé', async () => {
+    const user = userEvent.setup();
+    await pageAvecTshirt(user);
+    await user.click(screen.getByRole('button', { name: /Encaisser/ }));
+    const panneau = await screen.findByRole('region', { name: 'Vente enregistrée' });
+    expect(within(panneau).getByText('FAC-2026-00120')).toBeInTheDocument();
+    // Le curseur est déjà dans le champ de scan : on scanne sans rien toucher.
+    const champScan = screen.getByRole('combobox', { name: 'Ajouter un article' });
+    await waitFor(() => expect(champScan).toHaveFocus());
+    await user.keyboard(`${CABLE}{Enter}`);
+
+    expect(await screen.findByText('Câble HDMI 2 m')).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Vente enregistrée' })).not.toBeInTheDocument();
+    expect(screen.queryByText('T-shirt bleu M')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Encaisser/ }));
+    await waitFor(() => expect(factureService.createVenteComptoir).toHaveBeenCalledTimes(2));
+    const [premiere, seconde] = mocked(factureService.createVenteComptoir).mock.calls.map((c) => c[0]);
+    expect(seconde.lignes).toEqual([{ produit_id: 9, quantite: 1, prix_unitaire: 3500 }]);
+    expect(seconde.idempotency_key).not.toBe(premiere.idempotency_key);
+  });
+
+  it('pendant le panneau, un scan tombé sur un bouton ouvre aussi la vente suivante', async () => {
+    const user = userEvent.setup();
+    await pageAvecTshirt(user);
+    await user.click(screen.getByRole('button', { name: /Encaisser/ }));
+    const panneau = await screen.findByRole('region', { name: 'Vente enregistrée' });
+    within(panneau).getByRole('button', { name: 'Imprimer le ticket' }).focus();
+    await user.keyboard(`${CABLE}{Enter}`);
+    expect(await screen.findByText('Câble HDMI 2 m')).toBeInTheDocument();
+    expect(printTicket).not.toHaveBeenCalled();
+    expect(screen.queryByRole('region', { name: 'Vente enregistrée' })).not.toBeInTheDocument();
+  });
+
+  it('code inconnu dans le champ de scan : message visible, bip, puis le scan suivant entre', async () => {
+    const start = vi.fn();
+    class FauxAudio {
+      currentTime = 0;
+      destination = {};
+      createOscillator() {
+        return { type: '', frequency: { value: 0 }, connect: vi.fn(), start, stop: vi.fn(), onended: null };
+      }
+      createGain() {
+        return { gain: { value: 0 }, connect: vi.fn() };
+      }
+      close() {
+        return Promise.resolve();
+      }
+    }
+    vi.stubGlobal('AudioContext', FauxAudio);
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('Client comptoir');
+    const champScan = screen.getByRole('combobox', { name: 'Ajouter un article' });
+    await user.click(champScan);
+    await user.keyboard('99999999{Enter}');
+    await waitFor(() =>
+      expect(avis()).toHaveTextContent('Aucun article pour « 99999999 » dans ce magasin : rien n’a été ajouté.')
+    );
+    expect(start).toHaveBeenCalledTimes(1);
+    // Le texte inconnu est sélectionné : le scan suivant le remplace.
+    await user.keyboard(`${BARCODE}{Enter}`);
+    expect(await screen.findByText('T-shirt bleu M')).toBeInTheDocument();
+    expect(avis()).toHaveTextContent('');
+  });
+
+  it('code inconnu sans API audio : le message suffit, rien ne casse', async () => {
+    vi.stubGlobal('AudioContext', undefined);
+    const user = userEvent.setup();
+    await pageAvecTshirt(user);
+    screen.getByRole('button', { name: 'Augmenter la quantité — T-shirt bleu M' }).focus();
+    await user.keyboard('12345678{Enter}');
+    await waitFor(() => expect(avis()).toHaveTextContent('Aucun article pour « 12345678 »'));
+    expect(quantite('T-shirt bleu M')).toHaveValue('1');
+  });
+
+  it('quantité tapée au-delà du stock : ramenée au stock du magasin, avec un message en français', async () => {
+    SCANNER.ecartMaxMs = ecartParDefaut;
+    const user = userEvent.setup({ delay: 60 });
+    await pageAvecTshirt(user);
+    const champ = quantite('T-shirt bleu M');
+    await user.clear(champ);
+    await user.type(champ, '50');
+    expect(champ).toHaveValue('10');
+    expect(avis()).toHaveTextContent('Quantité de T-shirt bleu M ramenée à 10 : c’est le stock de ce magasin.');
+    expect(screen.getByRole('button', { name: /Encaisser/ })).toBeEnabled();
+  });
+
+  it('espèces reçues plus de 10 fois le total : confirmation qui dit la monnaie, annulable', async () => {
+    const user = userEvent.setup();
+    await pageAvecTshirt(user);
+    await user.type(screen.getByLabelText('Espèces reçues'), '30000');
+    await user.click(screen.getByRole('button', { name: /Encaisser/ }));
+
+    const fenetre = await screen.findByRole('dialog', { name: 'Montant reçu inhabituel' });
+    await user.click(within(fenetre).getByRole('button', { name: 'Corriger le montant reçu' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(factureService.createVenteComptoir).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: /Encaisser/ }));
+    const encore = await screen.findByRole('dialog', { name: 'Montant reçu inhabituel' });
+    await user.click(within(encore).getByRole('button', { name: /^Encaisser et rendre 27\s500\sFCFA$/ }));
+    await waitFor(() => expect(factureService.createVenteComptoir).toHaveBeenCalledTimes(1));
+    expect(mocked(factureService.createVenteComptoir).mock.calls[0][0]).toMatchObject({ especes_recues: 30000 });
+  });
+
+  it('un scan pendant l’encaissement n’entre pas dans le panier envoyé : il est refusé à voix haute', async () => {
+    let terminer: (v: unknown) => void = () => undefined;
+    mocked(factureService.createVenteComptoir).mockImplementationOnce(
+      () => new Promise((resolve) => {
+        terminer = resolve;
+      })
+    );
+    const user = userEvent.setup();
+    await pageAvecTshirt(user);
+    const encaisser = screen.getByRole('button', { name: /Encaisser/ });
+    await user.click(encaisser);
+    encaisser.focus();
+    await user.keyboard(`${CABLE}{Enter}`);
+    await waitFor(() => expect(avis()).toHaveTextContent(/non ajouté : encaissement en cours/));
+    expect(screen.queryByText('Câble HDMI 2 m')).not.toBeInTheDocument();
+    expect(mocked(factureService.createVenteComptoir).mock.calls[0][0].lignes).toHaveLength(1);
+    await act(async () => {
+      terminer({
+        idempotent: false,
+        facture_id: 120,
+        numero_facture: 'FAC-2026-00120',
+        total: 2500,
+        paiements: [],
+        especes_recues: 2500,
+        monnaie_rendue: 0,
+        message: 'ok',
+      });
+    });
+    await screen.findByRole('region', { name: 'Vente enregistrée' });
   });
 });

@@ -20,6 +20,14 @@ export interface NumericFieldProps
   suffix?: string;
   /** Classes du conteneur (largeur de colonne). */
   containerClassName?: string;
+  /**
+   * Lot 07-D : valeur la plus haute acceptée (stock du magasin). Une saisie
+   * au-delà est ramenée au plafond, champ compris. Pas un `max` natif : il
+   * serait ignoré par un `type="text"`.
+   */
+  plafond?: number;
+  /** Appelée avec la valeur saisie quand elle a été ramenée au plafond. */
+  onPlafond?: (saisie: number) => void;
 }
 
 /**
@@ -34,7 +42,19 @@ export interface NumericFieldProps
  */
 export const NumericField = React.forwardRef<HTMLInputElement, NumericFieldProps>(
   (
-    { value, onValueChange, mode = 'decimal', suffix, className, containerClassName, onFocus, onBlur, ...props },
+    {
+      value,
+      onValueChange,
+      mode = 'decimal',
+      suffix,
+      className,
+      containerClassName,
+      onFocus,
+      onBlur,
+      plafond,
+      onPlafond,
+      ...props
+    },
     ref
   ) => {
     const [focused, setFocused] = React.useState(false);
@@ -58,8 +78,15 @@ export const NumericField = React.forwardRef<HTMLInputElement, NumericFieldProps
           autoComplete="off"
           value={shown}
           onChange={(e) => {
+            const saisie = parse(e.target.value);
+            if (plafond !== undefined && Number.isFinite(plafond) && Number.isFinite(saisie) && saisie > plafond) {
+              setText(toEditableNumber(plafond));
+              onValueChange(plafond);
+              onPlafond?.(saisie);
+              return;
+            }
             setText(e.target.value);
-            onValueChange(parse(e.target.value));
+            onValueChange(saisie);
           }}
           onFocus={(e) => {
             setText(toEditableNumber(value));
