@@ -1,6 +1,6 @@
 # 08 Sessions, historique et audit de caisse
 
-> **Contre-expertise du 2026-11-26** ([détail](../vagues/vague-2-contre-expertise.md)) : Verdict maintenu, réduit : 08-C étape 2, 08-I étape 2, 08-J et 08-L passent plus tard. D1 : il faut des clients et des articles différents, et l'erreur est rare au rythme réel. D2 : les deux chiffres sont dans l'historique ; reprendre la recette est un usage normal, il manque « remis à qui ». Les propriétaires de lots sont tranchés dans [01-SUIVI.md](../01-SUIVI.md).
+> **Contre-expertise du 2026-11-26** (rapport supprimé le 2026-12-10 : `git show cf42cad:docs/plan/vagues/vague-2-contre-expertise.md`) : Verdict maintenu, réduit : 08-C étape 2, 08-I étape 2, 08-J et 08-L passent plus tard. D1 : il faut des clients et des articles différents, et l'erreur est rare au rythme réel. D2 : les deux chiffres sont dans l'historique ; reprendre la recette est un usage normal, il manque « remis à qui ». Les propriétaires de lots sont tranchés dans [01-SUIVI.md](../01-SUIVI.md).
 
 Audit du 2026-11-25, base jetable `nolyx_audit_2`, interface et API réelles. Montants en FCFA. « Écran » = atteignable par un employé ; « API » = par programme seulement.
 

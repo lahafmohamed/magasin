@@ -1,6 +1,6 @@
 # Fiche 03 : Factures
 
-> **Contre-expertise du 2026-11-25** ([détail](../vagues/vague-1-contre-expertise.md)) : Verdict changé : la création fusionne dans « Vendre » (fiche 07), le reste s'améliore. Faux dans cette fiche : « aucune affectation » (elles existaient ; un vendeur peut facturer, lire et encaisser dans une autre boutique), « l'écran demande l'accord » (jamais au vendeur), « ni avoir » sur facture impayée (il existe). 4.10 : `net_30` fonctionne. Les lots en double sont tranchés dans [01-SUIVI.md](../01-SUIVI.md).
+> **Contre-expertise du 2026-11-25** (rapport supprimé le 2026-12-10 : `git show cf42cad:docs/plan/vagues/vague-1-contre-expertise.md`) : Verdict changé : la création fusionne dans « Vendre » (fiche 07), le reste s'améliore. Faux dans cette fiche : « aucune affectation » (elles existaient ; un vendeur peut facturer, lire et encaisser dans une autre boutique), « l'écran demande l'accord » (jamais au vendeur), « ni avoir » sur facture impayée (il existe). 4.10 : `net_30` fonctionne. Les lots en double sont tranchés dans [01-SUIVI.md](../01-SUIVI.md). **Repris du rapport de vague (2026-12-10)** : 03-L : `tiers.ncc` ferait double emploi avec `tiers.nif`.
 
 Audit du 25/11/2026, banc `nolyx_audit_3`. Données créées par l'interface et l'API. « Lecture » = vu dans le code, pas rejoué.
 

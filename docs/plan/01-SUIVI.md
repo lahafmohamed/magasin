@@ -6,17 +6,19 @@ Cadrage : [00-CADRAGE.md](00-CADRAGE.md) · **Feuille de route : [02-FEUILLE-DE-
 
 | Vague | Fiches | État |
 |---|---|---|
-| 1 | [10 Produits et prix](fiches/10-produits-prix.md) · [07 Vente comptoir](fiches/07-vente-comptoir.md) · [03 Factures](fiches/03-factures.md) | Faite et [contre-expertisée](vagues/vague-1-contre-expertise.md) le 2026-11-25 |
-| 2 | [04 Paiements et acomptes](fiches/04-paiements-acomptes.md) · [08 Caisse](fiches/08-caisse.md) · [09 Dépenses](fiches/09-depenses.md) | Faite et [contre-expertisée](vagues/vague-2-contre-expertise.md) le 2026-11-26 |
-| 3 | [01 Devis](fiches/01-devis.md) · [02 Bons de livraison](fiches/02-bons-livraison.md) · [05 Retours et avoirs](fiches/05-retours-avoirs.md) | Faite et [contre-expertisée](vagues/vague-3-contre-expertise.md) le 2026-11-26 |
-| 4 | [16 Commandes fournisseur](fiches/16-commandes-fournisseur.md) · [17 Réceptions](fiches/17-receptions.md) · [18 Factures fournisseur](fiches/18-factures-fournisseur.md) | Faite et [contre-expertisée](vagues/vague-4-contre-expertise.md) le 2026-11-26 |
-| 5 | [12 Inventaire physique](fiches/12-inventaire-physique.md) · [11 Étiquettes](fiches/11-etiquettes.md) · [15 Valorisation et CMP](fiches/15-valorisation-cmp.md) | Faite et [contre-expertisée](vagues/vague-5-contre-expertise.md) le 2026-11-27 |
-| 6 | [13 Emplacements et transferts](fiches/13-emplacements-transferts.md) · [14 Demandes](fiches/14-demandes.md) · [06 Relances et crédit](fiches/06-relances-credit.md) | Faite et [contre-expertisée](vagues/vague-6-contre-expertise.md) le 2026-11-27 |
-| 7 | [19 Contacts et CRM](fiches/19-contacts-crm.md) · [24 Utilisateurs et rôles](fiches/24-utilisateurs-roles.md) · [25 Paramètres et profils](fiches/25-parametres-profils.md) | Faite et [contre-expertisée](vagues/vague-7-contre-expertise.md) le 2026-11-27 |
-| 8 | [27 Documents et PDF](fiches/27-documents-pdf.md) · [23 Tableau de bord et rapports](fiches/23-tableau-bord-rapports.md) · [21 Trésorerie](fiches/21-tresorerie.md) | Faite et [contre-expertisée](vagues/vague-8-contre-expertise.md) le 2026-11-27 |
-| 9 | [22 Comptabilité](fiches/22-comptabilite.md) · [20 Employés et paie](fiches/20-employes-paie.md) · [26 Journal et notifications](fiches/26-journal-notifications.md) | Faite et [contre-expertisée](vagues/vague-9-contre-expertise.md) le 2026-11-27 |
-| 10 | [28 Déploiement et démo](fiches/28-deploiement-demo.md) · [29 Mobile et hors ligne](fiches/29-mobile-hors-ligne.md) · [30 Ce qui manque](fiches/30-ce-qui-manque.md) | Faite et [contre-expertisée](vagues/vague-10-contre-expertise.md) le 2026-11-27 |
+| 1 | [10 Produits et prix](fiches/10-produits-prix.md) · [07 Vente comptoir](fiches/07-vente-comptoir.md) · [03 Factures](fiches/03-factures.md) | Faite et contre-expertisée le 2026-11-25 |
+| 2 | [04 Paiements et acomptes](fiches/04-paiements-acomptes.md) · [08 Caisse](fiches/08-caisse.md) · [09 Dépenses](fiches/09-depenses.md) | Faite et contre-expertisée le 2026-11-26 |
+| 3 | [01 Devis](fiches/01-devis.md) · [02 Bons de livraison](fiches/02-bons-livraison.md) · [05 Retours et avoirs](fiches/05-retours-avoirs.md) | Faite et contre-expertisée le 2026-11-26 |
+| 4 | [16 Commandes fournisseur](fiches/16-commandes-fournisseur.md) · [17 Réceptions](fiches/17-receptions.md) · [18 Factures fournisseur](fiches/18-factures-fournisseur.md) | Faite et contre-expertisée le 2026-11-26 |
+| 5 | [12 Inventaire physique](fiches/12-inventaire-physique.md) · [11 Étiquettes](fiches/11-etiquettes.md) · [15 Valorisation et CMP](fiches/15-valorisation-cmp.md) | Faite et contre-expertisée le 2026-11-27 |
+| 6 | [13 Emplacements et transferts](fiches/13-emplacements-transferts.md) · [14 Demandes](fiches/14-demandes.md) · [06 Relances et crédit](fiches/06-relances-credit.md) | Faite et contre-expertisée le 2026-11-27 |
+| 7 | [19 Contacts et CRM](fiches/19-contacts-crm.md) · [24 Utilisateurs et rôles](fiches/24-utilisateurs-roles.md) · [25 Paramètres et profils](fiches/25-parametres-profils.md) | Faite et contre-expertisée le 2026-11-27 |
+| 8 | [27 Documents et PDF](fiches/27-documents-pdf.md) · [23 Tableau de bord et rapports](fiches/23-tableau-bord-rapports.md) · [21 Trésorerie](fiches/21-tresorerie.md) | Faite et contre-expertisée le 2026-11-27 |
+| 9 | [22 Comptabilité](fiches/22-comptabilite.md) · [20 Employés et paie](fiches/20-employes-paie.md) · [26 Journal et notifications](fiches/26-journal-notifications.md) | Faite et contre-expertisée le 2026-11-27 |
+| 10 | [28 Déploiement et démo](fiches/28-deploiement-demo.md) · [29 Mobile et hors ligne](fiches/29-mobile-hors-ligne.md) · [30 Ce qui manque](fiches/30-ce-qui-manque.md) | Faite et contre-expertisée le 2026-11-27 |
 | Fin | [Feuille de route](02-FEUILLE-DE-ROUTE.md) : 265 lots en 25 étapes et cinq phases | Écrite le 2026-11-27 |
+
+Les rapports de contre-expertise (`docs/plan/vagues/`) ont été supprimés le 2026-12-10, une fois leurs corrections reprises dans la note en tête de chaque fiche : `git show cf42cad:docs/plan/vagues/vague-N-contre-expertise.md`.
 
 ## Verdicts
 
@@ -206,7 +208,7 @@ Vague 1 : 45 défauts rejoués, 35 confirmés, 10 nuancés, 0 faux. Vague 2 : 48
 | Aide et support / dépôt SAV | 30-A / 30-C (après 10-K) | |
 | Bloc du métier | rangs 117 à 126 : informatique (10-K, 03-G, 03-I, 30-C), habillement (10-J, 11-F/1, 07-J), alimentaire (10-H, 10-I ; 07-L au rang 155), grossiste (10-H, 03-J, 19-G) | question 100 |
 
-**Ordre d'exécution complet** : 265 lots (vagues 1 à 10) en section 7 de la [contre-expertise vague 10](vagues/vague-10-contre-expertise.md), qui remplace celle de la vague 9. Tête : 29-A (faux succès hors ligne), 28-A (sauvegarde), 28-G1 (seed gardé), 28-D1, 28-C, 28-E, puis le socle d'argent et de stock ; le bloc des métiers aux rangs 105 à 126. Base de la feuille de route finale. Le code PIN (24-I) passe avant le prix plancher (10-C) ; d'ici là, les gestes qui demandent l'accord du gérant lui sont réservés. Début : 08-G caisses du client neuf, 10-E création de produit, 13-B type de site, 08-A verrou de session, 04-B, 07-A anti-doublon, 09-A, stock (10-A, 07-C, 10-B, puis 12-A, 15-A, 12-B, 15-C, 12-C, 12-D, puis 13-C, 13-D1, 13-E étape 1), montants (03-B, 03-A), puis livraisons et retours (02-B, 02-A, 02-C, 01-A, 05-A, 05-B, 05-D, 05-C), puis achats (16-A, 16-B, 17-A, 17-B) avant l'argent non espèces et 18-B. Refondu dans la feuille de route finale.
+**Ordre d'exécution complet** : 265 lots (vagues 1 à 10) dans les tableaux d'étapes de la [feuille de route](02-FEUILLE-DE-ROUTE.md) (même ordre que la section 7 de la contre-expertise vague 10, rapport supprimé le 2026-12-10 : historique git). Tête : 29-A (faux succès hors ligne), 28-A (sauvegarde), 28-G1 (seed gardé), 28-D1, 28-C, 28-E, puis le socle d'argent et de stock ; le bloc des métiers aux rangs 105 à 126. Base de la feuille de route finale. Le code PIN (24-I) passe avant le prix plancher (10-C) ; d'ici là, les gestes qui demandent l'accord du gérant lui sont réservés. Début : 08-G caisses du client neuf, 10-E création de produit, 13-B type de site, 08-A verrou de session, 04-B, 07-A anti-doublon, 09-A, stock (10-A, 07-C, 10-B, puis 12-A, 15-A, 12-B, 15-C, 12-C, 12-D, puis 13-C, 13-D1, 13-E étape 1), montants (03-B, 03-A), puis livraisons et retours (02-B, 02-A, 02-C, 01-A, 05-A, 05-B, 05-D, 05-C), puis achats (16-A, 16-B, 17-A, 17-B) avant l'argent non espèces et 18-B. Refondu dans la feuille de route finale.
 
 À découper : 10-A (reprise du stock, puis verrou), 07-H (panier commun, puis suppression de « Nouvelle facture »), 03-D (cinq sujets). Déjà découpés : 17-H, 18-H, 12-D, 11-F, 13-D, 13-E, 06-C, 24-A, 19-F, 19-G, 27-B, 27-D, 27-E, 27-F, 21-B, 23-G, 26-A, 26-C, 26-D, 20-B, 28-D et 28-G (deux étapes chacun).
 

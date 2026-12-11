@@ -1,6 +1,6 @@
 # 05 · Retours et avoirs
 
-> **Contre-expertise du 2026-11-26** ([détail](../vagues/vague-3-contre-expertise.md)) : Verdict maintenu, borné : un seul parcours et un seul écran, mais l'avoir reste une pièce numérotée (exigé par la FNE). Juste contre CLAUDE.md : `creer_avoir_depuis_retour()` n'existe plus, `facture_avoir_lignes` n'est écrite par personne. D1 : réservé au gérant, et la dette reste due ; le défaut est le geste permis sans avertissement. D6 : le retour fonctionne, ce sont les rapports (fiche 23) et l'écriture de l'avoir (03-C) qui l'ignorent. 05-A en deux étapes ; 05-G passe à la fiche 18. Les propriétaires de lots sont tranchés dans [01-SUIVI.md](../01-SUIVI.md).
+> **Contre-expertise du 2026-11-26** (rapport supprimé le 2026-12-10 : `git show cf42cad:docs/plan/vagues/vague-3-contre-expertise.md`) : Verdict maintenu, borné : un seul parcours et un seul écran, mais l'avoir reste une pièce numérotée (exigé par la FNE). Juste contre CLAUDE.md : `creer_avoir_depuis_retour()` n'existe plus, `facture_avoir_lignes` n'est écrite par personne. D1 : réservé au gérant, et la dette reste due ; le défaut est le geste permis sans avertissement. D6 : le retour fonctionne, ce sont les rapports (fiche 23) et l'écriture de l'avoir (03-C) qui l'ignorent. 05-A en deux étapes ; 05-G passe à la fiche 18. Les propriétaires de lots sont tranchés dans [01-SUIVI.md](../01-SUIVI.md).
 
 Audit du 2026-11-26, base `nolyx_audit_3`, données créées par l'ERP (API et écran). « Écran » : un employé y arrive à la souris. « API » : appel direct seulement.
 

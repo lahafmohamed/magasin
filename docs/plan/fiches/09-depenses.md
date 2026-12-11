@@ -1,6 +1,6 @@
 # 09 Dépenses
 
-> **Contre-expertise du 2026-11-26** ([détail](../vagues/vague-2-contre-expertise.md)) : Verdict maintenu, à condition que 09-F et 08-B fassent un seul dialogue. D1 : réel, mais les deux clics doivent tomber à moins de 15 ms d'écart. Les propriétaires de lots sont tranchés dans [01-SUIVI.md](../01-SUIVI.md).
+> **Contre-expertise du 2026-11-26** (rapport supprimé le 2026-12-10 : `git show cf42cad:docs/plan/vagues/vague-2-contre-expertise.md`) : Verdict maintenu, à condition que 09-F et 08-B fassent un seul dialogue. D1 : réel, mais les deux clics doivent tomber à moins de 15 ms d'écart. Les propriétaires de lots sont tranchés dans [01-SUIVI.md](../01-SUIVI.md). **Repris du rapport de vague (2026-12-10)** : 09-I et 09-K : « Fini quand » invérifiables en l'état, à réécrire en scénarios.
 
 Audit du 2026-11-25, sur la base jetable `nolyx_audit_3`, avec l'interface et l'API réelles. Montants en FCFA.
 

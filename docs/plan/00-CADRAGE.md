@@ -1,6 +1,6 @@
 # Audit fonctionnel nolyxERP : cadrage (2026-11-25)
 
-Document de référence pour chaque agent d'audit et pour le plan final. Issu de l'interview du 2026-11-25 (trois rounds). Remplace `PLAN.md` et `docs/PLAN-V1-2026-11-19.md`, qui iront dans `docs/archive/` une fois le nouveau plan validé.
+Document de référence pour chaque agent d'audit et pour le plan final. Issu de l'interview du 2026-11-25 (trois rounds). Remplace `PLAN.md` et `docs/PLAN-V1-2026-11-19.md`, archivés puis supprimés le 2026-12-10 (historique git).
 
 ## But
 
@@ -48,7 +48,7 @@ Choix délégué par le propriétaire.
 - L'agent utilise l'ERP réel : vrai backend, base jetable, un compte par rôle. **Jamais la production, jamais la base locale `pbdsarl`.**
 - Une fonctionnalité n'est pas « utile » parce qu'elle existe, ni « inutile » parce que personne ne s'en sert encore : le juge est le commerçant visé.
 - Les comparaisons externes sont sourcées (lien et date). Aucune information privée dans les recherches.
-- Les anciens audits (`AUDIT.md`, `DEAD-FEATURE-AUDIT-2026-09-07.md`, `CLAUDE.md`) sont des pistes à revérifier, pas des preuves.
+- Les anciens audits (`AUDIT.md`, `DEAD-FEATURE-AUDIT-2026-09-07.md` — supprimé le 2026-12-10 —, `CLAUDE.md`) sont des pistes à revérifier, pas des preuves.
 
 ## Les 30 fiches
 

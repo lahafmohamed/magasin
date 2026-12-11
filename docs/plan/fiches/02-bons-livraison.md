@@ -1,6 +1,6 @@
 # 02 Bons de livraison
 
-> **Contre-expertise du 2026-11-26** ([détail](../vagues/vague-3-contre-expertise.md)) : Verdict changé en « Améliorer » : les deux retraits sont des réparations, et le module se cache déjà par profil. D2 et D11 sont les défauts D1 et D2 de la fiche 01, comptés une fois. D6 : la quantité imprimée est bien la quantité commandée, mais le total faux est le défaut D1. D7 : la remise en stock n'est juste que si la marchandise revient ; elle ne touche jamais une vente comptoir. 02-D, 02-H et 02-I réduits (03-D, 03-J, 03-L). Les propriétaires de lots sont tranchés dans [01-SUIVI.md](../01-SUIVI.md).
+> **Contre-expertise du 2026-11-26** (rapport supprimé le 2026-12-10 : `git show cf42cad:docs/plan/vagues/vague-3-contre-expertise.md`) : Verdict changé en « Améliorer » : les deux retraits sont des réparations, et le module se cache déjà par profil. D2 et D11 sont les défauts D1 et D2 de la fiche 01, comptés une fois. D6 : la quantité imprimée est bien la quantité commandée, mais le total faux est le défaut D1. D7 : la remise en stock n'est juste que si la marchandise revient ; elle ne touche jamais une vente comptoir. 02-D, 02-H et 02-I réduits (03-D, 03-J, 03-L). Les propriétaires de lots sont tranchés dans [01-SUIVI.md](../01-SUIVI.md). **Repris du rapport de vague (2026-12-10)** : 02-H : « réponse sur l'accueil » n'est pas vérifiable, à remplacer par une liste de champs.
 
 Audit du 2026-11-26, sur la base jetable `nolyx_audit_2`, avec l'interface et l'API réelles. Montants en FCFA. BL = bon de livraison.
 

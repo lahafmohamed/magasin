@@ -1,7 +1,7 @@
 # ERP Audit — magasinProgramme (Hitek)
 
 **Date:** 2026-07-22 · **Scope:** full repo (433 tracked files; backend 25 645 src lines, frontend 30 349) · **Method:** manifest/config review, module mapping, 4 parallel scans (dead code, outdated/insecure, refactor, UI/UX) with file:line verification; cross-checked against PLAN.md (2026-07-19) fix status. Analysis only — no source changed. Prior AUDIT.md backed up to the session scratchpad.
-Findings marked † are carried from PLAN.md's 2026-07-19 tracks (still open there, not re-verified line-by-line today).
+Findings marked † are carried from PLAN.md's 2026-07-19 tracks (PLAN.md archived, then deleted on 2026-12-10: git history) (still open there, not re-verified line-by-line today).
 
 ## Remediation update — 2026-07-23
 
@@ -27,7 +27,7 @@ The current UX remediation batches have been implemented after the audit:
 Still open before customer release: approved historical-data cleanup and KPI
 reconciliation, business-owner role UAT, the wider validation/accessibility
 sweep, and release/rollback approval. See
-`UX_REMEDIATION_PLAN_2026-07-23.md` for the tracking matrix.
+`UX_REMEDIATION_PLAN_2026-07-23.md` for the tracking matrix (deleted on 2026-12-10: git history).
 
 ## 1. Executive summary
 
@@ -115,7 +115,7 @@ sweep, and release/rollback approval. See
 ## 4. DELETE
 
 > **Mise à jour 2026-09-07** — un audit dédié « fonctionnalités inutiles »
-> ([DEAD-FEATURE-AUDIT-2026-09-07.md](DEAD-FEATURE-AUDIT-2026-09-07.md)) a repris
+> (`DEAD-FEATURE-AUDIT-2026-09-07.md`, supprimé le 2026-12-10 : historique git) a repris
 > cette section et exécuté le lot 1 : ~1 750 LOC, 11 tables et ~25 endpoints
 > supprimés (POS, hiérarchie de caisses, admin-allocation, shims
 > `clients`/`fournisseurs`/`comptes`), migration `099` + `ci-baseline.sql`
@@ -183,4 +183,4 @@ Systemic notes: money formatting forked (canonical util vs 24 raw sites); error 
 10. 🟡 **STARTED 2026-07-22 — Structural refactors, staged:** DONE — `ProduitController.getPurchaseInfo` 6 sequential queries → parallel `Promise.all` (verified 289/289 BE). REMAINING (each a distinct effort, intentionally NOT done on the current uncommitted pile): controller reads → services (Commande getById/getStats, Demande getAll, Acompte reads); the BL/Devis shared document engine (L, money-path god-services — needs a clean baseline); api.ts CRUD factory + typing; **major-version upgrades (express 5 → vite 7/router 7 → react 19 → tailwind 4) are blocked this session — they need `npm install`, which is disabled here — and must each be a separate, individually-tested effort.**
 
 ---
-*Analysis-only audit, 2026-07-22. Prior audit content (2026-07-20 refresh) superseded by this report; working-tree copy preserved in session scratchpad. Companion docs: PLAN.md (sprint tracking), CLAUDE.md (conventions — update its cookie-parser claim per §3).*
+*Analysis-only audit, 2026-07-22. Prior audit content (2026-07-20 refresh) superseded by this report; working-tree copy preserved in session scratchpad. Companion docs: PLAN.md (sprint tracking; deleted on 2026-12-10), CLAUDE.md (conventions — update its cookie-parser claim per §3).*

@@ -29,6 +29,10 @@ olyx-capturesN`. Écris tes scripts dans `%TEMP%/nolyx-agents/vagueX-N/` (pas da
 
 ## Règles
 
+- Pour chaque défaut, dis s’il est atteignable **à l’écran** ou **par l’API seulement** : l’API seule est moins grave.
+- Vérifie les données du banc avant d’affirmer qu’elles manquent (les affectations sont dans `user_location_roles`) ; cherche un contre-exemple avant d’écrire « jamais » ou « aucun ».
+- Avant de dire qu’un comportement est faux, vérifie dans `CLAUDE.md` qu’il n’est pas une décision voulue ; si c’en est une, dis si elle convient au commerçant visé.
+
 - Aucun fichier du dépôt modifié, sauf ta fiche dans `docs/plan/fiches/`. Pas de commit.
 - Uniquement tes ports et ta base. Jamais `pbdsarl`, jamais la production (aucun ssh), jamais les ports d'un autre agent.
 - Ne redémarre ni n'arrête rien : si ton API ne répond plus, dis-le dans ta fiche.

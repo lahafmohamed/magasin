@@ -1,6 +1,6 @@
 # Feuille de route nolyxERP
 
-Écrite le 2026-11-27, à la fin de l'audit des 30 fonctionnalités. Elle remplace `PLAN.md` et `PLAN-V1`. Aucune date : chaque étape se lance quand le propriétaire le décide. Sources : [cadrage](00-CADRAGE.md) · [suivi, propriétaires des lots et questions](01-SUIVI.md) · [ordre complet des 265 lots](vagues/vague-10-contre-expertise.md) · [fiches](fiches/).
+Écrite le 2026-11-27, à la fin de l'audit des 30 fonctionnalités. Elle remplace `PLAN.md` et `PLAN-V1`. Aucune date : chaque étape se lance quand le propriétaire le décide. Sources : [cadrage](00-CADRAGE.md) · [suivi, propriétaires des lots et questions](01-SUIVI.md) · [fiches](fiches/).
 
 ## En bref
 
@@ -21,7 +21,7 @@
 
 ## Comment lancer un lot
 
-1. Lire le lot dans la section 8 de sa fiche (lien dans les tableaux ci-dessous), **puis la note de contre-expertise en tête de la fiche** et le rapport de vague qu'elle cite : certains lots y sont réduits, découpés ou corrigés.
+1. Lire le lot dans la section 8 de sa fiche (lien dans les tableaux ci-dessous), **puis la note de contre-expertise en tête de la fiche** : certains lots y sont réduits, découpés ou corrigés.
 2. Vérifier dans [01-SUIVI.md](01-SUIVI.md) (« Un seul lot par sujet ») que le lot est bien le propriétaire de son sujet ; un lot qui cite un autre lot ne refait pas son travail.
 3. Répondre d'abord aux questions listées pour l'étape.
 4. Une branche et un commit par lot ; tests du lot écrits avant d'annoncer « fini » ; critères « c'est fini » de la fiche rejoués sur le banc (`docs/plan/banc/`), avec le service worker actif quand le lot touche le réseau.

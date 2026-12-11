@@ -1,6 +1,6 @@
 # Fiche 01 : Devis
 
-> **Contre-expertise du 2026-11-26** ([détail](../vagues/vague-3-contre-expertise.md)) : Verdict maintenu : la saisie partage le composant panier de « Vendre » (07-H étape 1), la page « Nouveau devis » reste. D2 : la remise ne se saisit que par l'API, mais le mauvais prix sort d'une conversion faite à l'écran. Lot 01-D supprimé (remise : 03-B et 03-A) ; 01-E à placer tôt ; 01-F et 01-G plus tard. Les propriétaires de lots sont tranchés dans [01-SUIVI.md](../01-SUIVI.md).
+> **Contre-expertise du 2026-11-26** (rapport supprimé le 2026-12-10 : `git show cf42cad:docs/plan/vagues/vague-3-contre-expertise.md`) : Verdict maintenu : la saisie partage le composant panier de « Vendre » (07-H étape 1), la page « Nouveau devis » reste. D2 : la remise ne se saisit que par l'API, mais le mauvais prix sort d'une conversion faite à l'écran. Lot 01-D supprimé (remise : 03-B et 03-A) ; 01-E à placer tôt ; 01-F et 01-G plus tard. Les propriétaires de lots sont tranchés dans [01-SUIVI.md](../01-SUIVI.md).
 
 Audit du 2026-11-26, banc `nolyx_audit_1` (API 6141, interface 6151). Données créées par l'interface et l'API. « Lecture » = vu dans le code, pas rejoué. Montants en FCFA. BL = bon de livraison.
 

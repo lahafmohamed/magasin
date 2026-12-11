@@ -1,6 +1,6 @@
 # 10 · Produits, prix, codes-barres
 
-> **Contre-expertise du 2026-11-25** ([détail](../vagues/vague-1-contre-expertise.md)) : Verdict maintenu. D8 : les mouvements incohérents ne passent que par l'API, et l'auteur est bien dans le journal d'audit. D12 : seulement au-delà de 20 articles ressemblants. D1 est plus grave qu'écrit : un seul magasin suffit. Lot 10-A : la reprise doit suivre les mouvements. Lot 10-B : le coût doit être par emplacement. Les lots en double sont tranchés dans [01-SUIVI.md](../01-SUIVI.md).
+> **Contre-expertise du 2026-11-25** (rapport supprimé le 2026-12-10 : `git show cf42cad:docs/plan/vagues/vague-1-contre-expertise.md`) : Verdict maintenu. D8 : les mouvements incohérents ne passent que par l'API, et l'auteur est bien dans le journal d'audit. D12 : seulement au-delà de 20 articles ressemblants. D1 est plus grave qu'écrit : un seul magasin suffit. Lot 10-A : la reprise doit suivre les mouvements. Lot 10-B : le coût doit être par emplacement. Les lots en double sont tranchés dans [01-SUIVI.md](../01-SUIVI.md). **Repris du rapport de vague (2026-12-10)** : 10-J : « une minute » n'est pas vérifiable, à remplacer par un critère mesurable.
 
 Audit du 2026-11-25, banc n° 1 (base `nolyx_audit_1`, 23 produits, plus 2 000 créés par l'API).
 

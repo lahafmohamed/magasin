@@ -1,6 +1,6 @@
 # 07 Vente comptoir et ticket
 
-> **Contre-expertise du 2026-11-25** ([détail](../vagues/vague-1-contre-expertise.md)) : Verdict maintenu, à condition de bâtir le panier commun d'abord. D1 : atteignable par l'API, ou par une coupure réseau. D4 : la quantité géante n'est pas arrêtée par le stock mais par un plafond technique, avec un message en anglais. D7 : en partie voulu. D13 : ouvrir ou fermer la caisse d'une autre boutique est refusé. Les lots en double sont tranchés dans [01-SUIVI.md](../01-SUIVI.md).
+> **Contre-expertise du 2026-11-25** (rapport supprimé le 2026-12-10 : `git show cf42cad:docs/plan/vagues/vague-1-contre-expertise.md`) : Verdict maintenu, à condition de bâtir le panier commun d'abord. D1 : atteignable par l'API, ou par une coupure réseau. D4 : la quantité géante n'est pas arrêtée par le stock mais par un plafond technique, avec un message en anglais. D7 : en partie voulu. D13 : ouvrir ou fermer la caisse d'une autre boutique est refusé. Les lots en double sont tranchés dans [01-SUIVI.md](../01-SUIVI.md). **Repris du rapport de vague (2026-12-10)** : Fusion : `NouvelleFacture` ne se supprime qu'après une liste de parité écrite (tout ce que fait la facture, « Vendre » doit le faire). Critères invérifiables à réécrire : 07-K (deux imprimantes), 07-L (Android), 07-H (« aucune fonction ne manque » → la liste de parité).
 
 Audit du 2026-11-25, sur la base jetable `nolyx_audit_2`, avec l'interface et l'API réelles. Montants en FCFA.
 
