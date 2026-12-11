@@ -1,4 +1,18 @@
-import { Menu, PanelLeft, Search, Sun, Moon, User, LogOut, KeyRound, ChevronDown, Monitor, Settings, Keyboard } from 'lucide-react';
+import {
+  ChevronDown,
+  KeyRound,
+  Keyboard,
+  LogOut,
+  Menu,
+  Monitor,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  Settings,
+  Sun,
+  User,
+} from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import {
@@ -11,22 +25,15 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Tooltip } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { useAuth } from '../lib/AuthContext';
 import { useTheme } from '../lib/ThemeContext';
+import { formatUserScope, getUserInitials, ouvrirRechercheGlobale } from '@/lib/navEvents';
 import { NotificationBell } from './NotificationBell';
-import { ROLE_LABELS } from '../utils/roles';
 import { useRouteAccess } from '../hooks/useRouteAccess';
 import { openShortcutsHelp } from '../hooks/useKeyboardShortcuts';
 import { SEARCH_SHORTCUT_ARIA, SEARCH_SHORTCUT_LABEL } from '../lib/platform';
-
-/** Opens the GlobalSearch command palette (it listens for Ctrl/Cmd+K on document). */
-function openGlobalSearch() {
-  document.dispatchEvent(
-    new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true })
-  );
-}
-
 
 // Cibles tactiles : 44 px sous `lg` (téléphone, tablette du dépôt), 40 px au bureau.
 const iconButtonClass = 'h-11 w-11 shrink-0 p-0 lg:h-10 lg:w-10';
@@ -43,13 +50,15 @@ export function Topbar({
   onOpenMobile: () => void;
 }) {
   const { user, logout } = useAuth();
-  const { theme, resolvedTheme, setTheme } = useTheme();
+  const { theme, setTheme } = useTheme();
   const canOpen = useRouteAccess();
-  const isDark = resolvedTheme === 'dark';
-  const displayName = user ? user.nom_complet || user.username : '';
+  const displayName = user ? user.nom_complet?.trim() || user.username : '';
+  const initials = getUserInitials(displayName);
+  const toggleLabel = collapsed ? 'Agrandir le menu' : 'Réduire le menu';
+  const menuItemTouch = 'min-h-11 sm:min-h-0';
 
   return (
-    <header className="sticky top-0 z-30 flex h-14 items-center gap-1 border-b bg-background/95 px-2 backdrop-blur supports-[backdrop-filter]:bg-background/90 sm:gap-2 sm:px-4">
+    <header className="flex h-14 items-center gap-1 border-b bg-background px-2 sm:gap-2 sm:px-4">
       {/* Mobile : ouvrir le tiroir */}
       <Button
         variant="ghost"
@@ -64,29 +73,35 @@ export function Topbar({
       </Button>
 
       {/* Bureau : réduire / agrandir le rail */}
-      <Button
-        variant="ghost"
-        size="sm"
-        className={cn(iconButtonClass, 'hidden lg:inline-flex')}
-        onClick={onToggleSidebar}
-        aria-label={collapsed ? 'Agrandir le menu' : 'Réduire le menu'}
-        aria-expanded={!collapsed}
-        title={collapsed ? 'Agrandir le menu' : 'Réduire le menu'}
-      >
-        <PanelLeft className="h-4 w-4" aria-hidden="true" />
-      </Button>
+      <Tooltip label={toggleLabel} side="bottom">
+        <Button
+          variant="ghost"
+          size="sm"
+          className={cn(iconButtonClass, 'hidden lg:inline-flex')}
+          onClick={onToggleSidebar}
+          aria-label={toggleLabel}
+          aria-expanded={!collapsed}
+          aria-controls="sidebar-nav"
+        >
+          {collapsed ? (
+            <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+          ) : (
+            <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
+          )}
+        </Button>
+      </Tooltip>
 
       {/* Déclencheur de la recherche globale */}
       <button
         type="button"
-        onClick={openGlobalSearch}
+        onClick={ouvrirRechercheGlobale}
         aria-haspopup="dialog"
         aria-keyshortcuts={SEARCH_SHORTCUT_ARIA}
         className="flex h-11 min-w-0 flex-1 items-center gap-2 rounded-md border border-transparent bg-muted px-3 text-sm text-muted-foreground transition-colors hover:border-border hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:max-w-xs lg:h-10"
       >
         <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
         <span className="truncate">Rechercher…</span>
-        <kbd className="ml-auto hidden select-none items-center rounded border bg-background px-1.5 font-sans text-2xs font-medium text-muted-foreground sm:inline-flex">
+        <kbd className="ml-auto hidden h-5 select-none items-center rounded border bg-background px-1.5 font-sans text-2xs font-medium text-muted-foreground sm:inline-flex">
           {SEARCH_SHORTCUT_LABEL}
         </kbd>
       </button>
@@ -95,17 +110,6 @@ export function Topbar({
 
       {user && (
         <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
-          <Button
-            variant="ghost"
-            size="sm"
-            className={iconButtonClass}
-            onClick={() => setTheme(isDark ? 'light' : 'dark')}
-            aria-label={isDark ? 'Activer le mode clair' : 'Activer le mode sombre'}
-            title={isDark ? 'Activer le mode clair' : 'Activer le mode sombre'}
-          >
-            {isDark ? <Sun className="h-4 w-4" aria-hidden="true" /> : <Moon className="h-4 w-4" aria-hidden="true" />}
-          </Button>
-
           <NotificationBell />
 
           {/* Menu utilisateur : profil, mot de passe, thème, déconnexion. */}
@@ -114,59 +118,68 @@ export function Topbar({
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-11 gap-1.5 px-1.5 lg:h-10 lg:px-2"
-                // Le nom visible doit figurer dans le nom accessible (WCAG 2.5.3).
-                aria-label={`Menu utilisateur — ${displayName}`}
+                className="h-11 gap-2 px-1.5 lg:h-10 lg:px-2"
               >
                 <span
                   aria-hidden="true"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-muted text-xs font-medium uppercase text-foreground"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-muted text-xs font-medium text-foreground"
                 >
-                  {displayName.slice(0, 2)}
+                  {initials}
                 </span>
-                <span className="hidden max-w-[10rem] truncate text-sm lg:inline" title={displayName}>
+                <span
+                  className="sr-only lg:not-sr-only lg:max-w-[10rem] lg:truncate lg:text-sm"
+                  title={displayName}
+                >
                   {displayName}
                 </span>
+                <span className="sr-only">, menu du compte</span>
                 <ChevronDown className="hidden h-3.5 w-3.5 text-muted-foreground sm:inline" aria-hidden="true" />
               </Button>
             </DropdownMenuTrigger>
 
-            <DropdownMenuContent align="end" className="w-64">
+            <DropdownMenuContent align="end" collisionPadding={8} className="w-64">
               <DropdownMenuLabel className="font-normal">
-                <p className="truncate text-sm font-medium">{displayName}</p>
+                <p className="truncate text-sm font-medium" title={displayName}>
+                  {displayName}
+                </p>
                 {user.email && (
-                  <p className="truncate text-xs text-muted-foreground">{user.email}</p>
+                  <p className="truncate text-xs text-muted-foreground" title={user.email}>
+                    {user.email}
+                  </p>
                 )}
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {ROLE_LABELS[user.role] || user.role}
+                <p className="mt-1 text-xs text-muted-foreground text-pretty">
+                  {formatUserScope(user)}
                 </p>
               </DropdownMenuLabel>
 
               <DropdownMenuSeparator />
 
-              <DropdownMenuItem asChild>
+              <DropdownMenuItem asChild className={menuItemTouch}>
                 <Link to="/profil" className="cursor-pointer gap-2">
                   <User className="h-4 w-4" aria-hidden="true" />
                   Mon profil
                 </Link>
               </DropdownMenuItem>
-              <DropdownMenuItem asChild>
+              <DropdownMenuItem asChild className={menuItemTouch}>
                 <Link to="/profil#mot-de-passe" className="cursor-pointer gap-2">
                   <KeyRound className="h-4 w-4" aria-hidden="true" />
                   Changer mon mot de passe
                 </Link>
               </DropdownMenuItem>
               {canOpen('/settings') && (
-                <DropdownMenuItem asChild>
+                <DropdownMenuItem asChild className={menuItemTouch}>
                   <Link to="/settings" className="cursor-pointer gap-2">
                     <Settings className="h-4 w-4" aria-hidden="true" />
                     Paramètres de l’entreprise
                   </Link>
                 </DropdownMenuItem>
               )}
-              <DropdownMenuItem onSelect={() => openShortcutsHelp()} className="gap-2">
+              <DropdownMenuItem onSelect={() => openShortcutsHelp()} className={cn('gap-2', menuItemTouch)}>
                 <Keyboard className="h-4 w-4" aria-hidden="true" />
                 Raccourcis clavier
+                <kbd className="ml-auto hidden h-5 select-none items-center rounded border bg-background px-1.5 font-sans text-2xs font-medium text-muted-foreground sm:inline-flex">
+                  Ctrl + /
+                </kbd>
               </DropdownMenuItem>
 
               <DropdownMenuSeparator />
@@ -176,15 +189,15 @@ export function Topbar({
                 value={theme}
                 onValueChange={(value) => setTheme(value as 'light' | 'dark' | 'system')}
               >
-                <DropdownMenuRadioItem value="light" className="gap-2">
+                <DropdownMenuRadioItem value="light" className={cn('gap-2', menuItemTouch)}>
                   <Sun className="h-4 w-4" aria-hidden="true" />
                   Clair
                 </DropdownMenuRadioItem>
-                <DropdownMenuRadioItem value="dark" className="gap-2">
+                <DropdownMenuRadioItem value="dark" className={cn('gap-2', menuItemTouch)}>
                   <Moon className="h-4 w-4" aria-hidden="true" />
                   Sombre
                 </DropdownMenuRadioItem>
-                <DropdownMenuRadioItem value="system" className="gap-2">
+                <DropdownMenuRadioItem value="system" className={cn('gap-2', menuItemTouch)}>
                   <Monitor className="h-4 w-4" aria-hidden="true" />
                   Thème de l’appareil
                 </DropdownMenuRadioItem>
@@ -193,10 +206,11 @@ export function Topbar({
               <DropdownMenuSeparator />
 
               <DropdownMenuItem
+                variant="destructive"
                 onSelect={() => {
                   void logout();
                 }}
-                className="gap-2 text-danger-700 focus:bg-danger-50 focus:text-danger-800"
+                className={cn('gap-2', menuItemTouch)}
               >
                 <LogOut className="h-4 w-4" aria-hidden="true" />
                 Se déconnecter

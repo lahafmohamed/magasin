@@ -59,16 +59,18 @@ interface SheetContentProps
   /** Affiche le bouton de fermeture en haut à droite. Passer `false` quand
    *  l'en-tête du tiroir fournit déjà son propre `SheetClose`. */
   showClose?: boolean
+  /** Classes du voile (ex. `lg:hidden` pour un tiroir réservé au mobile). */
+  overlayClassName?: string
 }
 
 const SheetContent = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Content>,
   SheetContentProps
->(({ side = "right", showClose = true, className, children, onCloseAutoFocus, ...props }, ref) => {
+>(({ side = "right", showClose = true, overlayClassName, className, children, onCloseAutoFocus, ...props }, ref) => {
   const focusReturn = useFocusReturn(onCloseAutoFocus)
   return (
     <SheetPortal>
-      <SheetOverlay />
+      <SheetOverlay className={overlayClassName} />
       <DialogPrimitive.Content
         ref={ref}
         className={cn(sheetVariants({ side }), className)}

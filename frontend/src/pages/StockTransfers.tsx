@@ -318,7 +318,7 @@ function SourceProductPicker({ id, sourceId, sourceNom, addedIds, onPick, onOpen
       }}
     >
       <Search
-        className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+        className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
         aria-hidden="true"
       />
       <Input
@@ -341,7 +341,7 @@ function SourceProductPicker({ id, sourceId, sourceNom, addedIds, onPick, onOpen
         onFocus={() => setOpen(true)}
         onClick={() => setOpen(true)}
         onKeyDown={onKeyDown}
-        className="h-11 pl-10 sm:h-9"
+        className="h-11 ps-10 sm:h-9"
       />
       <p role="status" className="sr-only">
         {showList ? statusText : ''}
@@ -390,7 +390,9 @@ function SourceProductPicker({ id, sourceId, sourceNom, addedIds, onPick, onOpen
                     <span className="block truncate font-medium" title={p.produit_nom}>
                       {p.produit_nom}
                     </span>
-                    <DocumentCode className="block truncate text-xs text-muted-foreground">{p.reference}</DocumentCode>
+                    <span className="block truncate text-xs text-muted-foreground" title={p.reference}>
+                      <DocumentCode>{p.reference}</DocumentCode>
+                    </span>
                   </span>
                   <span className="shrink-0 text-right text-xs">
                     {added ? (
@@ -1208,7 +1210,7 @@ function ReceiveDialog({ transferId, onClose, onReceived }: ReceiveDialogProps) 
           </form>
         )}
 
-        <DialogFooter>
+        <DialogFooter className="gap-2 sm:gap-0">
           <Button variant="outline" size="touch" disabled={busy} onClick={onClose}>
             Annuler
           </Button>

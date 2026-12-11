@@ -2,8 +2,11 @@ import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Bell, CircleAlert, Truck, Package, Clock, RefreshCw, X, type LucideIcon } from 'lucide-react';
 import { Button, buttonVariants } from '@/components/ui/button';
-import { Spinner } from '@/components/ui/loading';
+import { DocumentCode } from '@/components/ui/document-code';
+import { LoadingState, Spinner } from '@/components/ui/loading';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { QueryErrorState } from '@/components/ui/query-state';
+import { Tooltip } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { useDemandeNotifications } from '../hooks/useDemandeNotifications';
 import { usePermission, Permissions } from '../hooks/usePermission';
@@ -60,7 +63,9 @@ function NotificationBellPanel() {
     pendingDecisionCount,
     pendingExecutionCount,
     pendingClosureCount,
+    lastUpdated,
     isLoading,
+    error,
     refresh,
     dismissNotification,
   } = useDemandeNotifications(); // SSE pilote le rafraîchissement ; sondage lent en filet
@@ -70,31 +75,57 @@ function NotificationBellPanel() {
     setOpen(false);
   };
 
-  const hasAnyPending = pendingDecisionCount > 0 || pendingExecutionCount > 0 || pendingClosureCount > 0;
+  const handleRefresh = () => {
+    if (!isLoading) refresh();
+  };
+
+  const pendingSummary = [
+    pendingDecisionCount > 0 && { key: 'decision', count: pendingDecisionCount, label: 'à décider', urgent: true },
+    pendingExecutionCount > 0 && { key: 'execution', count: pendingExecutionCount, label: 'à exécuter', urgent: false },
+    pendingClosureCount > 0 && { key: 'closure', count: pendingClosureCount, label: 'à clôturer', urgent: false },
+  ].filter(Boolean) as Array<{ key: string; count: number; label: string; urgent: boolean }>;
+
   const triggerLabel =
     unreadCount > 0
-      ? `Notifications : ${unreadCount} demande${unreadCount > 1 ? 's' : ''} en attente`
-      : 'Notifications';
+      ? pendingDecisionCount > 0
+        ? `Demandes à traiter : ${unreadCount} en attente, dont ${pendingDecisionCount} à décider`
+        : `Demandes à traiter : ${unreadCount} en attente`
+      : 'Demandes à traiter';
+
+  const showLoading = notifications.length === 0 && (isLoading || lastUpdated === null);
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button variant="ghost" size="sm" className="relative h-11 w-11 shrink-0 p-0 lg:h-10 lg:w-10" aria-label={triggerLabel}>
-          <Bell className="h-4 w-4" aria-hidden="true" />
-          {unreadCount > 0 && (
-            <span
-              aria-hidden="true"
-              className="absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-danger-600 px-1 text-3xs font-semibold leading-4 text-danger-50 tabular-nums ring-2 ring-background lg:right-0.5 lg:top-0.5"
-            >
-              {unreadCount > 9 ? '9+' : unreadCount}
-            </span>
-          )}
-        </Button>
-      </PopoverTrigger>
+      <Tooltip label={triggerLabel} side="bottom" enabled={!open}>
+        <PopoverTrigger asChild>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="relative h-11 w-11 shrink-0 p-0 lg:h-10 lg:w-10"
+            aria-label={triggerLabel}
+          >
+            <Bell className="h-4 w-4" aria-hidden="true" />
+            {unreadCount > 0 && (
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-3xs font-medium leading-4 tabular-nums ring-2 ring-background lg:right-0.5 lg:top-0.5',
+                  pendingDecisionCount > 0
+                    ? 'bg-warning-600 text-warning-50'
+                    : 'bg-foreground text-background'
+                )}
+              >
+                {unreadCount > 9 ? '9+' : unreadCount}
+              </span>
+            )}
+          </Button>
+        </PopoverTrigger>
+      </Tooltip>
       <PopoverContent
         align="end"
+        collisionPadding={8}
         className="w-[min(22rem,calc(100vw-1rem))] p-0"
-        aria-labelledby="notifications-titre"
+        aria-labelledby="demandes-a-traiter-titre"
         onCloseAutoFocus={(event) => {
           // Après un clic sur une demande, le Layout place le focus sur le titre
           // de la page ouverte : ne pas le renvoyer sur la cloche.
@@ -105,49 +136,72 @@ function NotificationBellPanel() {
         }}
       >
         <div className="flex items-center justify-between gap-2 border-b px-3 py-2">
-          <h2 id="notifications-titre" className="text-sm font-semibold">
-            Notifications
+          <h2 id="demandes-a-traiter-titre" className="text-sm font-medium">
+            Demandes à traiter
           </h2>
           <Button
             variant="ghost"
-            size="icon"
-            className="h-8 w-8"
-            onClick={refresh}
-            disabled={isLoading}
-            aria-label="Actualiser les notifications"
+            size="icon-touch"
+            onClick={handleRefresh}
+            aria-disabled={isLoading || undefined}
+            className={cn(isLoading && 'opacity-60')}
+            aria-label="Actualiser les demandes à traiter"
           >
             {isLoading ? <Spinner className="h-4 w-4" /> : <RefreshCw className="h-4 w-4" aria-hidden="true" />}
           </Button>
         </div>
 
-        {hasAnyPending && (
-          <div className="grid grid-cols-3 gap-2 bg-muted/50 px-3 py-2 text-center text-xs">
-            {pendingDecisionCount > 0 && (
-              <p>
-                <span className="block font-medium tabular-nums text-warning-700">{pendingDecisionCount}</span>
-                <span className="text-muted-foreground">à décider</span>
+        {pendingSummary.length > 0 && (
+          <div className="flex divide-x bg-muted/50 px-2 py-2 text-center text-xs">
+            {pendingSummary.map((entry) => (
+              <p key={entry.key} className="flex-1 px-2">
+                <span
+                  className={cn(
+                    'block font-medium tabular-nums',
+                    entry.urgent ? 'text-warning-700' : 'text-foreground'
+                  )}
+                >
+                  {entry.count}
+                </span>
+                <span className="text-muted-foreground">{entry.label}</span>
               </p>
-            )}
-            {pendingExecutionCount > 0 && (
-              <p>
-                <span className="block font-medium tabular-nums text-foreground">{pendingExecutionCount}</span>
-                <span className="text-muted-foreground">à exécuter</span>
-              </p>
-            )}
-            {pendingClosureCount > 0 && (
-              <p>
-                <span className="block font-medium tabular-nums text-foreground">{pendingClosureCount}</span>
-                <span className="text-muted-foreground">à clôturer</span>
-              </p>
-            )}
+            ))}
           </div>
         )}
 
+        <div role="status" aria-live="polite">
+          {error && notifications.length > 0 && (
+            <div className="flex items-center justify-between gap-2 border-b bg-warning-50 px-3 py-1.5 text-xs text-warning-800">
+              <span>Actualisation impossible — {error}</span>
+              <button
+                type="button"
+                onClick={handleRefresh}
+                aria-disabled={isLoading || undefined}
+                className={cn(
+                  'inline-flex min-h-11 shrink-0 items-center rounded-sm px-2 font-medium underline underline-offset-4 hover:text-warning-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-0 sm:px-1',
+                  isLoading && 'opacity-50'
+                )}
+              >
+                Réessayer
+              </button>
+            </div>
+          )}
+        </div>
+
         <div className="max-h-[300px] overflow-y-auto">
-          {notifications.length === 0 ? (
+          {error && notifications.length === 0 ? (
+            <QueryErrorState
+              compact
+              title="Impossible de charger les demandes à traiter"
+              error={error}
+              onRetry={handleRefresh}
+            />
+          ) : showLoading ? (
+            <LoadingState message="Chargement des demandes…" className="py-8" />
+          ) : notifications.length === 0 ? (
             <div className="px-3 py-8 text-center text-muted-foreground">
               <Bell className="mx-auto mb-2 h-8 w-8 opacity-50" aria-hidden="true" />
-              <p className="text-sm font-medium text-foreground">Aucune notification</p>
+              <p className="text-sm font-medium text-foreground">Aucune demande à traiter</p>
               <p className="mt-1 text-xs">Les demandes qui attendent votre action apparaîtront ici</p>
             </div>
           ) : (
@@ -155,7 +209,7 @@ function NotificationBellPanel() {
               {notifications.map((notification, index) => {
                 const config = TYPE_CONFIG[notification.type] ?? {
                   icon: Bell,
-                  label: 'Notification',
+                  label: 'Demande',
                   color: 'text-muted-foreground',
                 };
                 const Icon = config.icon;
@@ -166,10 +220,10 @@ function NotificationBellPanel() {
                       <Link
                         to={`/demandes/${notification.id}`}
                         onClick={followLink}
-                        className="block truncate rounded-sm font-mono text-sm after:absolute after:inset-0 after:content-[''] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="block truncate rounded-sm text-sm after:absolute after:inset-0 after:content-[''] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         title={notification.numero}
                       >
-                        {notification.numero}
+                        <DocumentCode>{notification.numero}</DocumentCode>
                         <span className="sr-only"> — {config.label}</span>
                       </Link>
                       <p className="line-clamp-2 text-xs text-muted-foreground">{notification.message}</p>
@@ -179,9 +233,9 @@ function NotificationBellPanel() {
                     </div>
                     <Button
                       variant="ghost"
-                      size="icon"
-                      className="relative z-10 h-8 w-8 shrink-0"
-                      aria-label={`Ignorer la notification ${notification.numero}`}
+                      size="icon-touch"
+                      className="relative z-10 shrink-0"
+                      aria-label={`Ignorer la demande ${notification.numero}`}
                       onClick={() => dismissNotification(notification.id)}
                     >
                       <X className="h-4 w-4" aria-hidden="true" />

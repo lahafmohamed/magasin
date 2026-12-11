@@ -303,6 +303,12 @@
        deux ou trois rangées (≈ 150 px), d'où la réserve plus haute. */
     scroll-padding-bottom: 10rem;
   }
+  /* Le bandeau « Hors ligne » colle sous la barre (53 px à 390 px) : la
+     réserve du haut le compte aussi, sinon le champ atteint au clavier
+     s'arrête dessous. */
+  html:has([data-hors-ligne]) {
+    scroll-padding-top: 8rem;
+  }
   @media (min-width: 1024px) {
     html {
       scroll-padding-bottom: 6rem;
@@ -428,9 +434,44 @@ html [data-sonner-toaster] [data-rich-colors='true'][data-sonner-toast][data-sty
     mask-image: none;
   }
 
-  /* Page / route enter transition — applied by Layout on each navigation */
-  .page-enter {
-    animation: fade-in-up 0.25s cubic-bezier(0.16, 1, 0.3, 1) both;
+  /* Même fondu à la verticale (rail de navigation) : 24 px sur le bord où des
+     entrées restent cachées. Retiré tant que le focus clavier est dedans :
+     l'entrée atteinte au clavier garde son anneau entier, même au bord. */
+  .scroll-fade-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent, #000 1.5rem);
+    mask-image: linear-gradient(to bottom, transparent, #000 1.5rem);
+  }
+  .scroll-fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 1.5rem), transparent);
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 1.5rem), transparent);
+  }
+  .scroll-fade-y {
+    -webkit-mask-image: linear-gradient(to bottom, transparent, #000 1.5rem, #000 calc(100% - 1.5rem), transparent);
+    mask-image: linear-gradient(to bottom, transparent, #000 1.5rem, #000 calc(100% - 1.5rem), transparent);
+  }
+  .scroll-fade-top:has(:focus-visible),
+  .scroll-fade-bottom:has(:focus-visible),
+  .scroll-fade-y:has(:focus-visible) {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+
+  /* Rail de navigation. La barre de Windows (17 px) rognait les libellés et
+     décentrait les icônes : barre fine, place réservée (le texte ne bouge
+     pas quand la barre apparaît), pouce `--input` (≥ 3:1 contre le rail). */
+  .nav-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--input)) transparent;
+    scrollbar-gutter: stable;
+  }
+  /* Rail réduit : pas de barre, les icônes restent centrées sous le
+     monogramme ; les fondus disent qu'il y a une suite, la molette et le
+     clavier défilent toujours. */
+  .nav-scroll-collapsed {
+    scrollbar-width: none;
+  }
+  .nav-scroll-collapsed::-webkit-scrollbar {
+    display: none;
   }
 
   /* Shimmer skeleton sweep (used by skeleton primitive) */

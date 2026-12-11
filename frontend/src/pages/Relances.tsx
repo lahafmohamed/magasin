@@ -526,7 +526,9 @@ export default function Relances() {
               {cible && (
                 <>
                   {formatCurrency(cible.total_du)} dû
-                  {joursCible !== null && ` · impayé depuis ${formatNumber(joursCible)} jours`}. La relance est
+                  {joursCible !== null &&
+                    joursCible > 0 &&
+                    ` · impayé depuis ${formatNumber(joursCible)} ${joursCible > 1 ? 'jours' : 'jour'}`}. La relance est
                   enregistrée dans l’historique du client.
                 </>
               )}
@@ -534,13 +536,25 @@ export default function Relances() {
           </DialogHeader>
 
           <div className="space-y-4">
-            {cible?.telephone && (
+            {/* Téléphone et e-mail, chacun s'il existe : un client joignable par e-mail seul garde son adresse sous les yeux. */}
+            {(cible?.telephone || cible?.email) && (
               <div className="rounded-md border bg-muted/40 p-3 text-sm">
-                Téléphone :{' '}
-                <a href={`tel:${cible.telephone}`} className="font-medium underline underline-offset-4">
-                  {cible.telephone}
-                </a>
-                {cible.email && <span className="block">E-mail : {cible.email}</span>}
+                {cible.telephone && (
+                  <span className="block">
+                    Téléphone{' '}:{' '}
+                    <a href={`tel:${cible.telephone}`} className="font-medium underline underline-offset-4">
+                      {cible.telephone}
+                    </a>
+                  </span>
+                )}
+                {cible.email && (
+                  <span className="block break-words">
+                    E-mail{' '}:{' '}
+                    <a href={`mailto:${cible.email}`} className="font-medium underline underline-offset-4">
+                      {cible.email}
+                    </a>
+                  </span>
+                )}
               </div>
             )}
 

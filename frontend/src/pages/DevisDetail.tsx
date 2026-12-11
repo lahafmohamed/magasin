@@ -103,6 +103,8 @@ const livreOf = (l: DevisLigne) => toNumber(l.livre) ?? 0;
 /** Unités sur un bon pas encore livré. */
 const prevuOf = (l: DevisLigne) => Math.max(0, (toNumber(l.deja_livre) ?? 0) - livreOf(l));
 const resteOf = (l: DevisLigne) => toNumber(l.reste) ?? 0;
+/** « 1 livré en trop », « 3 livrés en trop » (le pluriel français commence à 2). */
+const livreEnTrop = (n: number) => `${formatNumber(n)} ${n >= 2 ? 'livrés' : 'livré'} en trop`;
 /** Chemin de « Livrer » : le formulaire du bon, devis choisi. */
 const LIVRER_PATH = '/bons-livraison/nouveau';
 const totalLigne = (l: DevisLigne) => toNumber(l.total_ligne) ?? quantiteOf(l) * (toNumber(l.prix_unitaire) ?? 0);
@@ -534,7 +536,7 @@ export default function DevisDetail() {
                 </TableCell>
                 <TableCell numeric>
                   {resteOf(ligne) < 0 ? (
-                    <span className="text-warning-700">{formatNumber(-resteOf(ligne))} livrés en trop</span>
+                    <span className="text-warning-700">{livreEnTrop(-resteOf(ligne))}</span>
                   ) : (
                     formatNumber(resteOf(ligne))
                   )}
@@ -582,20 +584,16 @@ export default function DevisDetail() {
       <DataCardRow label="Quantité" value={formatNumber(quantiteOf(ligne))} numeric />
       {suiviLivraison && (
         <>
-          <DataCardRow
-            label="Livré"
-            value={
-              prevuOf(ligne) > 0
-                ? `${formatNumber(livreOf(ligne))} (+ ${formatNumber(prevuOf(ligne))} sur un bon à livrer)`
-                : formatNumber(livreOf(ligne))
-            }
-            numeric
-          />
+          {/* Deux rangées plutôt qu'une valeur longue : une rangée de carte tronque au-delà de sa largeur. */}
+          <DataCardRow label="Livré" value={formatNumber(livreOf(ligne))} numeric />
+          {prevuOf(ligne) > 0 && (
+            <DataCardRow label="Sur un bon à livrer" value={formatNumber(prevuOf(ligne))} numeric />
+          )}
           <DataCardRow
             label="Reste"
             value={
               resteOf(ligne) < 0 ? (
-                <span className="text-warning-700">{formatNumber(-resteOf(ligne))} livrés en trop</span>
+                <span className="text-warning-700">{livreEnTrop(-resteOf(ligne))}</span>
               ) : (
                 formatNumber(resteOf(ligne))
               )

@@ -12,6 +12,7 @@ import {
   creditNoteService,
 } from '../services/api';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { DocumentCode } from '@/components/ui/document-code';
 import { focusPageHeading } from '@/components/ui/focus-return';
 import { Spinner } from '@/components/ui/loading';
 import { cn } from '@/lib/utils';
@@ -19,6 +20,7 @@ import { formatCurrency, fuzzyScore, normalizeSearch } from '../utils/format';
 import { iconForPath, routeLabel } from '../config/routeAccess';
 import { useRouteAccess } from '../hooks/useRouteAccess';
 import { DASHBOARD_ITEM, useNavCategories } from './navConfig';
+import { OPEN_GLOBAL_SEARCH_EVENT } from '@/lib/navEvents';
 
 type SourceType = 'produit' | 'tiers' | 'facture' | 'devis' | 'bl' | 'commande' | 'avoir';
 type ResultType = 'page' | SourceType;
@@ -109,8 +111,13 @@ export function GlobalSearch() {
   }, []);
 
   useEffect(() => {
+    const onOpenEvent = () => setOpen(true);
     document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
+    window.addEventListener(OPEN_GLOBAL_SEARCH_EVENT, onOpenEvent);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener(OPEN_GLOBAL_SEARCH_EVENT, onOpenEvent);
+    };
   }, [onKeyDown]);
 
   // Pages du menu du rôle (+ créations), filtrées localement, sans requête.
@@ -327,6 +334,7 @@ export function GlobalSearch() {
       }}
     >
       <DialogContent
+        placement="top"
         className="max-w-2xl gap-0 p-0"
         onCloseAutoFocus={(event) => {
           // Après un choix, le focus va au titre de la page ouverte — pas au
@@ -343,7 +351,7 @@ export function GlobalSearch() {
         <DialogDescription className="sr-only">
           Tapez le nom d’une page, d’un produit, d’un contact ou un numéro de document, puis utilisez les flèches et Entrée pour l’ouvrir
         </DialogDescription>
-        <div className="border-b p-3 pr-12 sm:p-4 sm:pr-14">
+        <div className="shrink-0 border-b p-1 pr-12 sm:p-2 sm:pr-14">
           <div className="flex items-center gap-2 rounded-md px-2 focus-within:ring-2 focus-within:ring-ring">
             <Search className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
             <input
@@ -376,7 +384,7 @@ export function GlobalSearch() {
           role="listbox"
           aria-label="Résultats de recherche"
           hidden={flat.length === 0}
-          className="max-h-[60vh] overflow-y-auto py-1"
+          className="min-h-0 flex-1 overflow-y-auto py-1"
         >
           {groups.map((group) => (
             <div key={group.type} role="group" aria-label={GROUP_LABELS[group.type]} className="py-1">
@@ -404,8 +412,8 @@ export function GlobalSearch() {
                   >
                     <Icon className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
                     <div className="min-w-0 flex-1">
-                      <p className={cn('truncate text-sm', CODE_TYPES.has(result.type) ? 'font-mono' : 'font-medium')}>
-                        {result.title}
+                      <p className={cn('truncate text-sm', !CODE_TYPES.has(result.type) && 'font-medium')}>
+                        {CODE_TYPES.has(result.type) ? <DocumentCode>{result.title}</DocumentCode> : result.title}
                       </p>
                       {result.subtitle && (
                         <p className="truncate text-xs text-muted-foreground">{result.subtitle}</p>

@@ -921,7 +921,7 @@ export default function CommandeDetail() {
                       ? 'Écarts détectés : la facture fournisseur de cette commande est bloquée'
                       : 'Écarts détectés : vérifiez-les avant de payer la facture fournisseur'}
                   </p>
-                  <ul className="mt-1 list-disc space-y-0.5 pl-9">
+                  <ul className="mt-1 list-disc space-y-0.5 ps-9">
                     {violations.map((v, i) => (
                       <li key={`${v.produit_id}-${i}`}>
                         {v.produit_nom ?? 'Produit supprimé'} — {v.reasons.join(' ; ')}
@@ -1005,8 +1005,12 @@ export default function CommandeDetail() {
           <DialogHeader>
             <DialogTitle>Solder le reste de la commande {numero} ?</DialogTitle>
             <DialogDescription>
-              {formatNumber(commande.quantite_recue ?? 0)} reçu(s) sur {formatNumber(commande.quantite_commandee ?? 0)} : les{' '}
-              {formatNumber(reste)} restant(s) ne seront plus attendus et la commande ne se réceptionnera plus
+              {formatNumber(commande.quantite_recue ?? 0)} {(commande.quantite_recue ?? 0) > 1 ? 'reçus' : 'reçu'} sur{' '}
+              {formatNumber(commande.quantite_commandee ?? 0)} :{' '}
+              {reste > 1
+                ? `les ${formatNumber(reste)} restants ne seront plus attendus`
+                : 'l’unité restante ne sera plus attendue'}{' '}
+              et la commande ne se réceptionnera plus
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={solderReste} className="space-y-4" noValidate>

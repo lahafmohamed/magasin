@@ -28,6 +28,7 @@ vi.mock('../services/api', () => ({
 }));
 
 import { GlobalSearch } from './GlobalSearch';
+import { ouvrirRechercheGlobale } from '@/lib/navEvents';
 import {
   produitService,
   tiersService,
@@ -107,5 +108,14 @@ describe('GlobalSearch', () => {
     const input = openPalette();
     fireEvent.change(input, { target: { value: 'zzzz' } });
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Aucun résultat pour « zzzz ».'));
+  });
+
+  it('s’ouvre aussi via l’événement explicite ouvrirRechercheGlobale()', () => {
+    auth.role = 'manager';
+    render(<GlobalSearch />);
+    act(() => {
+      ouvrirRechercheGlobale();
+    });
+    expect(screen.getByRole('combobox', { name: /rechercher dans toute l’application/i })).toBeInTheDocument();
   });
 });

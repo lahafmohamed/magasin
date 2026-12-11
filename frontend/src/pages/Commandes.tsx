@@ -217,8 +217,8 @@ function CommandesList({ canWrite, onCreate }: { canWrite: boolean; onCreate: ()
     return { all, ...byStatus };
   };
 
-  // Texte seul, même largeur minimale : « Valider » et « Réceptionner » d'une
-  // ligne à l'autre commencent au même bord.
+  // Texte seul, même largeur minimale : « Marquer comme envoyée » et « Réceptionner »
+  // d'une ligne à l'autre commencent au même bord.
   const rowActions = (c: Commande) => {
     const receivable = canWrite && RECEIVABLE.includes(c.statut) && canOpen('/receptions');
     return (
@@ -227,18 +227,18 @@ function CommandesList({ canWrite, onCreate }: { canWrite: boolean; onCreate: ()
           <Button
             variant="outline"
             size="touch"
-            className="sm:min-w-32"
+            className="sm:min-w-44"
             onClick={() => void changeStatut(c, 'envoyee')}
-            aria-label={`Marquer la commande ${c.numero_commande} comme envoyée`}
+            aria-label={`Marquer comme envoyée la commande ${c.numero_commande}`}
           >
-            Envoyée
+            Marquer comme envoyée
           </Button>
         )}
         {receivable && (
           <Button
             variant="outline"
             size="touch"
-            className="sm:min-w-32"
+            className="sm:min-w-44"
             onClick={() => navigate(`/receptions?commande_id=${c.id}`)}
             aria-label={`Réceptionner la commande ${c.numero_commande}`}
           >
@@ -346,7 +346,9 @@ function CommandesList({ canWrite, onCreate }: { canWrite: boolean; onCreate: ()
         icon: ShoppingCart,
         title: 'Aucune commande fournisseur',
         description: 'Commandez des produits à un fournisseur, puis réceptionnez-les à leur arrivée',
-        filteredTitle: 'Aucune commande ne correspond à ces filtres',
+        filteredTitle: list.committedSearch
+          ? `Aucune commande ne correspond à « ${list.committedSearch} »`
+          : 'Aucune commande ne correspond à ces filtres',
         filteredDescription: 'Vérifiez le numéro ou le fournisseur, ou changez de statut',
         createAction: createButton,
       }}

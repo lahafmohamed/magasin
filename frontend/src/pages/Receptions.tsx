@@ -964,7 +964,7 @@ export default function Receptions() {
       toolbar={
         <div className="relative w-full sm:max-w-md">
           <Search
-            className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+            className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
             aria-hidden="true"
           />
           <Input
@@ -973,7 +973,7 @@ export default function Receptions() {
             onChange={(e) => setSearch(e.target.value)}
             placeholder="N° de commande ou fournisseur…"
             aria-label="Rechercher une commande à réceptionner"
-            className="h-11 pl-10 sm:h-9"
+            className="h-11 ps-10 sm:h-9"
           />
         </div>
       }
@@ -997,6 +997,13 @@ export default function Receptions() {
               search.trim()
                 ? 'Vérifiez le numéro de commande ou le nom du fournisseur'
                 : 'Les commandes fournisseur envoyées ou reçues en partie apparaîtront ici'
+            }
+            emptyAction={
+              search.trim() ? (
+                <Button variant="outline" size="touch" onClick={() => setSearch('')}>
+                  Effacer la recherche
+                </Button>
+              ) : undefined
             }
           >
             <ResponsiveTable

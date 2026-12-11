@@ -72,7 +72,7 @@ export function useDemandeNotifications(pollInterval = 300000) {
   const fetchNotifications = useCallback(async () => {
     if (!userRef.current || !isActiveRef.current || is429Ref.current) return;
 
-    setState((prev) => ({ ...prev, isLoading: true, error: null }));
+    setState((prev) => ({ ...prev, isLoading: true }));
 
     try {
       const now = new Date();
@@ -171,7 +171,10 @@ export function useDemandeNotifications(pollInterval = 300000) {
       setState((prev) => ({
         ...prev,
         isLoading: false,
-        error: error?.response?.status === 429 ? null : 'Impossible de charger les notifications.',
+        error:
+          error?.response?.status === 429
+            ? 'Trop de requêtes — réessayez dans quelques instants.'
+            : 'Vérifiez votre connexion puis réessayez.',
       }));
     }
   }, []);
@@ -226,8 +229,28 @@ export function useDemandeNotifications(pollInterval = 300000) {
   }, [fetchNotifications]);
 
   const dismissNotification = useCallback((id: number) => {
-    setNotifications((prev) => prev.filter((n) => n.id !== id));
-    setState((prev) => ({ ...prev, unreadCount: Math.max(0, prev.unreadCount - 1) }));
+    setNotifications((prev) => {
+      const removed = prev.find((n) => n.id === id);
+      if (removed) {
+        setState((s) => ({
+          ...s,
+          unreadCount: Math.max(0, s.unreadCount - 1),
+          pendingDecisionCount:
+            removed.type === 'awaiting_decision'
+              ? Math.max(0, s.pendingDecisionCount - 1)
+              : s.pendingDecisionCount,
+          pendingExecutionCount:
+            removed.type === 'awaiting_execution'
+              ? Math.max(0, s.pendingExecutionCount - 1)
+              : s.pendingExecutionCount,
+          pendingClosureCount:
+            removed.type === 'awaiting_closure'
+              ? Math.max(0, s.pendingClosureCount - 1)
+              : s.pendingClosureCount,
+        }));
+      }
+      return prev.filter((n) => n.id !== id);
+    });
   }, []);
 
   const clearAll = useCallback(() => {

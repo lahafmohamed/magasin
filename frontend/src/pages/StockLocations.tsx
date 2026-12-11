@@ -206,7 +206,7 @@ export default function StockLocations() {
               description="Créez vos magasins et dépôts pour suivre le stock de chacun"
               action={
                 canManage ? (
-                  <Button onClick={openCreate} className="gap-2">
+                  <Button size="touch" onClick={openCreate} className="gap-2">
                     <Plus className="h-4 w-4" aria-hidden="true" /> Nouvel emplacement
                   </Button>
                 ) : undefined
@@ -306,7 +306,7 @@ function LocationStockSheet({
             <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 sm:p-6">
               <div className="relative">
                 <Search
-                  className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                  className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
                   aria-hidden="true"
                 />
                 <Input
@@ -315,7 +315,7 @@ function LocationStockSheet({
                   placeholder="Rechercher par nom ou référence…"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  className="pl-10"
+                  className="h-11 ps-10 sm:h-9"
                 />
               </div>
               {loading ? (
@@ -334,7 +334,7 @@ function LocationStockSheet({
                     title={`Aucun produit ne correspond à « ${query.trim()} »`}
                     description="Cherchez par nom ou référence"
                     action={
-                      <Button variant="outline" onClick={() => setQuery('')} className="gap-2">
+                      <Button variant="outline" size="touch" onClick={() => setQuery('')} className="gap-2">
                         <X className="h-4 w-4" aria-hidden="true" /> Effacer la recherche
                       </Button>
                     }
@@ -407,7 +407,7 @@ function EquipeEmplacement({ locationId, nom }: { locationId: number; nom: strin
 
   return (
     <section aria-labelledby="equipe-emplacement" className="space-y-2 border-t pt-4">
-      <h3 id="equipe-emplacement" className="text-sm font-semibold">
+      <h3 id="equipe-emplacement" className="text-sm font-medium">
         Équipe
       </h3>
       {loading ? (
@@ -513,6 +513,7 @@ function CreateLocationDialog({
               value={values.code}
               onChange={(e) => setValues((v) => ({ ...v, code: e.target.value }))}
               placeholder="Ex. : MAG-02"
+              className="h-11 sm:h-9"
               maxLength={20}
               autoComplete="off"
               required
@@ -530,6 +531,7 @@ function CreateLocationDialog({
               value={values.nom}
               onChange={(e) => setValues((v) => ({ ...v, nom: e.target.value }))}
               placeholder="Ex. : Magasin centre-ville"
+              className="h-11 sm:h-9"
               maxLength={100}
               required
               {...fieldErrorProps('emplacement-nom', errors.nom)}
@@ -571,19 +573,20 @@ function CreateLocationDialog({
               checked={values.est_principal}
               onChange={(e) => setValues((v) => ({ ...v, est_principal: e.target.checked }))}
               className="mt-0.5"
+              aria-describedby="emplacement-principal-aide"
             />
             <div className="space-y-1">
               <Label htmlFor="emplacement-principal">Emplacement principal</Label>
-              <p className="text-xs text-muted-foreground">
+              <p id="emplacement-principal-aide" className="text-xs text-muted-foreground">
                 Il reçoit le stock quand aucun emplacement n’est précisé. Il remplace l’emplacement principal actuel.
               </p>
             </div>
           </div>
-          <DialogFooter className="gap-2">
-            <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>
+          <DialogFooter className="gap-2 sm:gap-0">
+            <Button size="touch" type="button" variant="outline" onClick={onClose} disabled={submitting}>
               Annuler
             </Button>
-            <Button type="submit" disabled={submitting} className="gap-2">
+            <Button size="touch" type="submit" disabled={submitting} className="gap-2">
               {submitting && <Spinner />}
               Créer l’emplacement
             </Button>

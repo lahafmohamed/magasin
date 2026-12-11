@@ -254,7 +254,7 @@ export default function BonsLivraison() {
         filteredDescription: 'Vérifiez le numéro ou le nom du client, ou changez de statut',
         createAction: (
           <Link to="/bons-livraison/nouveau" className={createLinkClass}>
-            <Plus className="h-4 w-4" aria-hidden="true" /> Nouveau bon de livraison
+            <Plus className="h-4 w-4" aria-hidden="true" /> Créer un bon de livraison
           </Link>
         ),
       }}

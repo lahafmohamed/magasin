@@ -70,7 +70,7 @@ export function LoadingState({
 /**
  * Chargement d'une page entière (retour anticipé d'une page avant que ses
  * données soient prêtes). Remplace les `<Loader2 className="animate-spin">`
- * recopiés dans chaque page — voir DESIGN-AUDIT.md §3.
+ * recopiés dans chaque page (audit de conception du 2026-07-29).
  */
 export function PageLoading({ message = 'Chargement…' }: { message?: string }) {
   return (

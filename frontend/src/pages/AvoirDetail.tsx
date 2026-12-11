@@ -595,7 +595,7 @@ export default function AvoirDetail() {
 
   const factureLink = (factureId: number, numeroFacture: string) =>
     canOpen(`/factures/${factureId}`) ? (
-      <Link to={`/factures/${factureId}`} className="text-primary underline-offset-4 hover:underline">
+      <Link to={`/factures/${factureId}`} className={HEADER_LINK_CLASS}>
         <DocumentCode>{numeroFacture}</DocumentCode>
       </Link>
     ) : (
@@ -730,7 +730,7 @@ export default function AvoirDetail() {
               )}
               {ancienneImputation && (
                 <KeyValue label="Imputé sur">
-                  <Link to={`/factures/${ancienneImputation}`} className="text-primary underline-offset-4 hover:underline">
+                  <Link to={`/factures/${ancienneImputation}`} className={HEADER_LINK_CLASS}>
                     Voir la facture
                   </Link>
                 </KeyValue>

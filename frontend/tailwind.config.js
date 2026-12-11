@@ -104,6 +104,9 @@ export default {
       },
       zIndex: {
         // Échelle nommée : les surcouches se comparaient jusqu'ici en z-[100].
+        // Bloc collant du haut (barre + bandeau « Hors ligne ») : sous le rail,
+        // les menus et les fenêtres.
+        header: "30",
         dropdown: "40",
         sidebar: "40",
         overlay: "50",

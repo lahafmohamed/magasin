@@ -996,7 +996,7 @@ export default function Retours() {
                   <span className="text-sm text-muted-foreground">
                     {selectedLignes.length} {selectedLignes.length > 1 ? 'produits à retourner' : 'produit à retourner'}
                   </span>
-                  <Money value={totalRetour} className="text-lg font-semibold" />
+                  <Money value={totalRetour} emphasis className="text-lg" />
                 </div>
               </>
             )}
@@ -1032,7 +1032,7 @@ export default function Retours() {
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <StatusBadge type="retour" statut={detail.statut} />
-                  <Money value={detail.total_remboursement} className="text-lg font-semibold" />
+                  <Money value={detail.total_remboursement} emphasis className="text-lg" />
                 </div>
 
                 {detail.avoir_id && detail.numero_avoir && (
@@ -1067,7 +1067,7 @@ export default function Retours() {
                           {detail.lignes.map((l) => (
                             <TableRow key={l.id}>
                               <TableCell>
-                                {l.produit_nom}
+                                {l.produit_nom || 'Produit supprimé'}
                                 {l.produit_reference && (
                                   <DocumentCode className="block text-xs text-muted-foreground">
                                     {l.produit_reference}

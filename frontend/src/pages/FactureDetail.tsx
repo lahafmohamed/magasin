@@ -720,7 +720,7 @@ export default function FactureDetail() {
         <Card>
           <CardHeader>
             <CardTitle>Rentabilité</CardTitle>
-            <p className="text-xs text-muted-foreground">Visible par les gérants et administrateurs</p>
+            <CardDescription>Visible par les gérants et administrateurs</CardDescription>
           </CardHeader>
           <CardContent>
             <KeyValueList columns={3}>
@@ -730,8 +730,9 @@ export default function FactureDetail() {
               <KeyValue label="Marge brute" numeric>
                 <Money value={profit} tone="delta" />
               </KeyValue>
+              {/* Sans chiffre d'affaires, un taux de marge n'a pas de sens : « — », jamais « 0 % ». */}
               <KeyValue label="Taux de marge" numeric>
-                {formatPercent(marginPercentage, 1)}
+                {total > 0 ? formatPercent(marginPercentage, 1) : '—'}
               </KeyValue>
             </KeyValueList>
           </CardContent>
@@ -867,7 +868,7 @@ export default function FactureDetail() {
             <DialogTitle>Changer le mode de paiement</DialogTitle>
             <DialogDescription>
               Paiement de <Money value={modeAChanger?.montant} /> enregistré {paymentMethodPhrase(modeAChanger?.methode_paiement)}. La
-              caisse garde la trace : l’ancien mouvement est contre-passé, ou corrigé dans la caisse ouverte si la journée est close
+              caisse garde la trace : l’ancien mouvement est contre-passé, ou corrigé dans la caisse ouverte si la journée est close.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
@@ -951,8 +952,8 @@ export default function FactureDetail() {
                 .filter(Boolean)
                 .join(' ')}
             />
-            <p id="apply-acompte-montant-help" className="text-xs text-muted-foreground tabular-nums">
-              Maximum : {formatCurrency(acompteMaxApply)}
+            <p id="apply-acompte-montant-help" className="text-xs text-muted-foreground">
+              Maximum{' '}: <Money value={acompteMaxApply} />
             </p>
             <FieldError id="apply-acompte-montant">{applyError}</FieldError>
           </div>

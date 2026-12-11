@@ -110,22 +110,27 @@ export default function Layout({ children }: LayoutProps) {
       />
       <GlobalSearch />
 
-      {/* Content column — offset by the fixed rail width on desktop */}
+      {/* Content column — offset by the fixed rail width on desktop
+          (`w-16` / `w-64` dans Sidebar.tsx : les deux changent ensemble). */}
       <div
         className={cn(
           // Pas de transition : animer `padding` (et la largeur du rail) recalcule
           // la mise en page à chaque image — saccadé sur les postes du comptoir.
           'flex min-h-screen flex-col',
-          collapsed ? 'lg:pl-16' : 'lg:pl-60'
+          collapsed ? 'lg:pl-16' : 'lg:pl-64'
         )}
       >
-        <Topbar
-          collapsed={collapsed}
-          mobileOpen={mobileOpen}
-          onToggleSidebar={() => setCollapsed((c) => !c)}
-          onOpenMobile={() => setMobileOpen(true)}
-        />
-        <BandeauHorsLigne />
+        {/* Barre du haut et bandeau « Hors ligne » collent ensemble : sur une
+            longue vente, l'état du réseau ne part plus avec le défilement. */}
+        <div className="sticky top-0 z-header">
+          <Topbar
+            collapsed={collapsed}
+            mobileOpen={mobileOpen}
+            onToggleSidebar={() => setCollapsed((c) => !c)}
+            onOpenMobile={() => setMobileOpen(true)}
+          />
+          <BandeauHorsLigne />
+        </div>
         {import.meta.env.DEV && (
           <div
             role="status"
@@ -134,13 +139,15 @@ export default function Layout({ children }: LayoutProps) {
             Environnement de développement — des données de test peuvent être présentes.
           </div>
         )}
-        {/* key forces the enter animation to replay on each route change */}
+        {/* `key` : chaque page repart d'un `ErrorBoundary` neuf — une page qui a
+            planté ne laisse pas son erreur à la suivante. Pas d'animation
+            d'entrée : le geste revient plus de cent fois par jour. */}
         <main
           ref={mainRef}
           key={location.pathname}
           id="contenu-principal"
           tabIndex={-1}
-          className="page-enter w-full flex-1 focus:outline-none"
+          className="w-full flex-1 focus:outline-none"
         >
           {/* Une page qui plante reste dans le cadre : menu et barre du haut
               restent utilisables pour aller ailleurs. */}

@@ -81,10 +81,10 @@ describe('Commandes fournisseur', () => {
   it('offers one labelled next step per status, and none once received', async () => {
     renderPage();
     await waitFor(() => expect(screen.getAllByText('CMD-2026-00005').length).toBeGreaterThan(0));
-    expect(screen.getAllByRole('button', { name: 'Marquer la commande CMD-2026-00005 comme envoyée' }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('button', { name: 'Marquer comme envoyée la commande CMD-2026-00005' }).length).toBeGreaterThan(0);
     expect(screen.getAllByRole('button', { name: 'Réceptionner la commande CMD-2026-00006' }).length).toBeGreaterThan(0);
     expect(screen.getAllByRole('button', { name: 'Réceptionner la commande CMD-2026-00007' }).length).toBeGreaterThan(0);
-    expect(screen.queryByRole('button', { name: /CMD-2026-00004 comme envoyée/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /comme envoyée la commande CMD-2026-00004/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /Réceptionner la commande CMD-2026-00004/ })).toBeNull();
     // Retard en mots, pas seulement en couleur : seule une commande attendue
     // (envoyée ou reçue en partie) l'est ; un brouillon daté du passé ne l'est pas.

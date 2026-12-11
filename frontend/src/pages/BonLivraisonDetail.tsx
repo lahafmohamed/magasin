@@ -341,14 +341,14 @@ export default function BonLivraisonDetail() {
   let primaryAction: ReactNode = undefined;
   if (canMarkDelivered) {
     primaryAction = (
-      <Button size="touch" onClick={() => void handleMarkDelivered()} disabled={actionLoading} className="gap-2">
+      <Button size="touch" onClick={() => void handleMarkDelivered()} disabled={actionLoading || !online} className="gap-2">
         <Truck className="h-4 w-4" aria-hidden="true" />
         Marquer comme livré
       </Button>
     );
   } else if (canConvert) {
     primaryAction = (
-      <Button size="touch" onClick={() => void handleConvert()} disabled={actionLoading} className="gap-2">
+      <Button size="touch" onClick={() => void handleConvert()} disabled={actionLoading || !online} className="gap-2">
         <FileCheck className="h-4 w-4" aria-hidden="true" />
         Créer la facture
       </Button>
@@ -485,6 +485,11 @@ export default function BonLivraisonDetail() {
         },
       ]}
     >
+      {/* Comme sur la fiche du devis : pourquoi les gestes sont grisés, en texte visible. */}
+      {!online && (canMarkDelivered || canConvert || canCancel) && (
+        <p className="text-sm text-warning-700">{HORS_LIGNE_ECRITURE}</p>
+      )}
+
       <DocumentLifecycle
         steps={[
           {

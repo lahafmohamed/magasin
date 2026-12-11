@@ -902,7 +902,11 @@ export default function InventairePhysiqueDetail() {
   if (!Number.isInteger(id) || id <= 0) {
     return (
       <PageShell title="Inventaire physique" backTo="/inventaire-physique" width="wide">
-        <EmptyState icon={ClipboardCheck} title="Cet inventaire n’existe pas" />
+        <EmptyState
+          icon={ClipboardCheck}
+          title="Cet inventaire n’existe pas"
+          description="Vérifiez le lien, ou retrouvez l’inventaire dans la liste des inventaires"
+        />
       </PageShell>
     );
   }
@@ -1031,14 +1035,16 @@ export default function InventairePhysiqueDetail() {
       meta={<StatusBadge type="inventaire" statut={inventaire.statut} size="md" />}
       description={description}
       actions={
-        <Button variant="outline" onClick={() => void exporter()} disabled={exporting} className="gap-2">
+        <Button variant="outline" size="touch" onClick={() => void exporter()} disabled={exporting} className="gap-2">
           {exporting && <Spinner />}
           Exporter en CSV
         </Button>
       }
       primaryAction={
         responsable && enCours ? (
-          <Button onClick={() => setValiderOpen(true)}>Valider l’inventaire</Button>
+          <Button size="touch" onClick={() => setValiderOpen(true)}>
+            Valider l’inventaire
+          </Button>
         ) : undefined
       }
       moreActions={[
@@ -1083,7 +1089,7 @@ export default function InventairePhysiqueDetail() {
                     }}
                     placeholder="Code-barres ou référence"
                     aria-describedby="inventaire-scan-aide"
-                    className="h-11 ps-9 font-mono sm:h-10"
+                    className="h-11 ps-9 font-mono sm:h-9"
                   />
                 </div>
                 {/* Jamais désactivé pendant un envoi : le scan suivant entre dans la file. */}

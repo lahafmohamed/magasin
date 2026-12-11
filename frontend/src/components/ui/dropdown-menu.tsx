@@ -72,16 +72,31 @@ const DropdownMenuContent = React.forwardRef<
 ))
 DropdownMenuContent.displayName = DropdownMenuPrimitive.Content.displayName
 
+/**
+ * Surbrillance d'une entrée (survol, flèches) : fond et barre de 2 px en tête,
+ * la grammaire de la sélection du rail. `destructive` (« Se déconnecter »,
+ * « Supprimer… ») reste neutre au repos — jamais rouge avant le survol — et ne
+ * passe en rouge qu'en surbrillance, sans le fond gris des autres entrées.
+ */
+const itemHighlight: Record<"default" | "destructive", string> = {
+  default:
+    "focus:bg-accent focus:text-accent-foreground data-[highlighted]:bg-accent data-[highlighted]:shadow-[inset_2px_0_0_0_hsl(var(--ring))]",
+  destructive:
+    "focus:bg-danger-50 focus:text-danger-700 data-[highlighted]:bg-danger-50 data-[highlighted]:text-danger-700 data-[highlighted]:shadow-[inset_2px_0_0_0_hsl(var(--danger-600))]",
+}
+
 const DropdownMenuItem = React.forwardRef<
   React.ElementRef<typeof DropdownMenuPrimitive.Item>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Item> & {
     inset?: boolean
+    variant?: "default" | "destructive"
   }
->(({ className, inset, ...props }, ref) => (
+>(({ className, inset, variant = "default", ...props }, ref) => (
   <DropdownMenuPrimitive.Item
     ref={ref}
     className={cn(
-      "relative flex cursor-default select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none transition-colors focus:bg-accent focus:text-accent-foreground data-[highlighted]:bg-accent data-[highlighted]:shadow-[inset_2px_0_0_0_hsl(var(--ring))] data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+      "relative flex cursor-default select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+      itemHighlight[variant],
       inset && "pl-8",
       className
     )}
@@ -145,7 +160,7 @@ const DropdownMenuLabel = React.forwardRef<
   <DropdownMenuPrimitive.Label
     ref={ref}
     className={cn(
-      "px-2 py-1.5 text-sm font-semibold",
+      "px-2 py-1.5 text-sm font-medium",
       inset && "pl-8",
       className
     )}
@@ -172,7 +187,7 @@ const DropdownMenuShortcut = ({
 }: React.HTMLAttributes<HTMLSpanElement>) => {
   return (
     <span
-      className={cn("ml-auto text-xs tracking-widest text-muted-foreground", className)}
+      className={cn("ml-auto text-xs text-muted-foreground", className)}
       {...props}
     />
   )

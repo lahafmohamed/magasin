@@ -6,11 +6,15 @@ Source de référence : https://interfaces.dev/cheat-sheet — adaptée ici au s
 
 ## UI
 
+- Jamais `window.confirm` ni `alert()` (→ `useConfirm()`), jamais de `<select>` natif (→ `ui/select`, Radix) : ni l'un ni l'autre n'est contrôlé par ESLint.
+
 - Border radius **concentrique** sur les éléments imbriqués : radius interne = radius externe − padding (ex. carte `rounded-xl` + padding `p-2` → enfant `rounded-lg`).
 - Aligner **optiquement**, pas géométriquement (icônes avec texte, chevrons, badges).
 - Images : outline `1px` offset `-1px` — noir 8% en clair, blanc 8% en sombre (`ring-1 ring-inset ring-black/[.08] dark:ring-white/[.08]` — seule exception tolérée à la règle "pas de `dark:`", car ce n'est pas une ramp sémantique).
 
-## Direction (passe *unslop* du 2026-10-30 — [docs/design/UNSLOP-2026-10-30.md](../docs/design/UNSLOP-2026-10-30.md))
+## Direction (passe *unslop* du 2026-10-30)
+
+Caractère : exact, posé, simple. Monde : la paperasse du comptoir — carnets à souches numérotés, bons de livraison tamponnés, tiroir-caisse, encre bleue de stylo à bille sur papier blanc ; le bleu profond de l'interface *est* cette encre. Les règles ci-dessous en découlent.
 
 - **Le bleu veut dire « on peut agir »** : boutons, liens dans le texte, focus, sélection — plus la seule valeur « encrée » d'un graphique. Rien de décoratif n'est bleu, aucun statut n'est bleu (`info` est un bleu ciel distinct). Un identifiant dans une liste ou un tableau est en couleur de texte avec `underline-offset-4 hover:underline` : c'est la ligne qui est le lien, pas une colonne bleue.
 - **Signature : numéros de pièce et références en mono** — `<DocumentCode>` (`ui/document-code`), poids normal, comme le numéro d'un carnet à souches. Partout où un code s'affiche (listes, fiches, caisse, recherche, cartes mobiles), nulle part ailleurs. `DocumentListPage` le fait pour sa colonne principale.
@@ -48,7 +52,7 @@ Source de référence : https://interfaces.dev/cheat-sheet — adaptée ici au s
 - `overflow-wrap: break-word` (`break-words`) là où références/liens/IDs longs peuvent déborder ; `whitespace-nowrap` sur labels et badges.
 - `-webkit-font-smoothing: antialiased` + `-moz-osx-font-smoothing: grayscale` une fois à la racine (`index.css`), jamais par composant.
 - Copie stockée en casse naturelle ; présentation via `text-transform`/`uppercase`.
-- Ponctuation soignée : guillemets français « », tiret demi-cadratin pour les plages, caractère ellipse unique « … ».
+- Ponctuation soignée : guillemets français « » avec une espace insécable (U+00A0) à l'intérieur, tiret demi-cadratin pour les plages, caractère ellipse unique « … ».
 - `text-underline-position: from-font` + `text-decoration-skip-ink: auto` pour que les soulignés évitent les descendantes.
 - Texte tronqué (`truncate`) : la valeur complète reste accessible (tooltip via `title` ou vue étendue).
 
@@ -110,3 +114,4 @@ Source de référence : https://interfaces.dev/cheat-sheet — adaptée ici au s
 - Toggles nommés par l'état qu'ils **activent** : « Envoyer les relances », jamais « Désactiver les relances ».
 - États vides : orienter le lecteur + une action suivante, pas « Aucun résultat » sec.
 - S'adresser au lecteur en « vous ».
+- Un mot par notion, partout : facture, devis, bon de livraison (BL), avoir, retour, paiement, acompte, relance, contact (un tiers client et/ou fournisseur), commande fournisseur, réception, demande de réapprovisionnement, transfert, caisse, session de caisse, dépense.

@@ -517,11 +517,11 @@ function NouvelleFactureDialog({
             <Textarea id="ff-notes" value={notes} onChange={(e) => setNotes(e.target.value)} rows={3} />
           </div>
 
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+          <DialogFooter className="gap-2 sm:gap-0">
+            <Button size="touch" type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Annuler
             </Button>
-            <Button type="submit" disabled={submitting} className="gap-2">
+            <Button size="touch" type="submit" disabled={submitting} className="gap-2">
               {submitting && <Spinner />}
               {submitting ? 'Enregistrement…' : 'Créer la facture'}
             </Button>
@@ -717,11 +717,11 @@ function PaiementDialog({
               placeholder="Ex. : n° de virement ou de chèque"
             />
           </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+          <DialogFooter className="gap-2 sm:gap-0">
+            <Button size="touch" type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Annuler
             </Button>
-            <Button type="submit" disabled={submitting} className="gap-2">
+            <Button size="touch" type="submit" disabled={submitting} className="gap-2">
               {submitting && <Spinner />}
               Enregistrer le paiement
             </Button>
@@ -835,8 +835,8 @@ function AcompteDialog({
               title="Aucun acompte disponible"
               description="Ce fournisseur n’a pas d’acompte en attente d’utilisation"
             />
-            <DialogFooter>
-              <Button variant="outline" onClick={() => onOpenChange(false)}>
+            <DialogFooter className="gap-2 sm:gap-0">
+              <Button size="touch" variant="outline" onClick={() => onOpenChange(false)}>
                 Fermer
               </Button>
             </DialogFooter>
@@ -879,11 +879,11 @@ function AcompteDialog({
                 Reste dû sur la facture : <Money value={reste} />
               </p>
             </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            <DialogFooter className="gap-2 sm:gap-0">
+              <Button size="touch" type="button" variant="outline" onClick={() => onOpenChange(false)}>
                 Annuler
               </Button>
-              <Button type="submit" disabled={submitting} className="gap-2">
+              <Button size="touch" type="submit" disabled={submitting} className="gap-2">
                 {submitting && <Spinner />}
                 Appliquer l’acompte
               </Button>
@@ -1006,7 +1006,7 @@ function FactureSheet({
                   Lignes de la facture
                 </h3>
                 {detail.lignes.length === 0 ? (
-                  <EmptyState compact icon={FileBarChart} title="Aucune ligne" description="Cette facture ne comporte aucune ligne" />
+                  <EmptyState compact icon={FileBarChart} title="Cette facture ne comporte aucune ligne" />
                 ) : (
                   <ResponsiveTable
                     table={
@@ -1212,7 +1212,9 @@ export default function FacturesFournisseur() {
           icon: FileBarChart,
           title: 'Aucune facture fournisseur',
           description: 'Enregistrez les factures reçues de vos fournisseurs pour suivre ce que vous leur devez',
-          filteredTitle: 'Aucune facture ne correspond à ces filtres',
+          filteredTitle: list.committedSearch
+            ? `Aucune facture ne correspond à « ${list.committedSearch} »`
+            : 'Aucune facture ne correspond à ces filtres',
           filteredDescription: 'Vérifiez le numéro ou le fournisseur, ou changez de statut',
           createAction: createButton,
         }}

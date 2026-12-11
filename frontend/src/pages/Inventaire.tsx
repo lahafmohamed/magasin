@@ -959,7 +959,7 @@ export default function Inventaire() {
   const cardsNode = produits.map((p) => (
     <article
       key={p.id}
-      className={cn('rounded-lg border bg-card p-3 shadow-xs', selected.has(p.id) && 'border-primary-300 bg-primary-50')}
+      className={cn('rounded-lg border bg-card p-3', selected.has(p.id) && 'border-primary-300 bg-primary-50')}
     >
       <div className="flex items-start gap-3">
         {canWrite && (
@@ -1131,7 +1131,7 @@ export default function Inventaire() {
           <div className="flex flex-col gap-3 lg:flex-row lg:items-end">
             <div className="relative min-w-0 flex-1">
               <Search
-                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
                 aria-hidden="true"
               />
               <Input
@@ -1139,7 +1139,7 @@ export default function Inventaire() {
                 enterKeyHint="search"
                 aria-label="Rechercher un produit"
                 placeholder="Nom, référence ou code-barres…"
-                className="pl-10"
+                className="h-11 ps-10 sm:h-9"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
@@ -1152,7 +1152,7 @@ export default function Inventaire() {
                   onValueChange={setLocationFilter}
                   disabled={!locationsReady}
                 >
-                  <SelectTrigger id="inventaire-emplacement">
+                  <SelectTrigger id="inventaire-emplacement" className="h-11 sm:h-9">
                     <SelectValue placeholder="Tous les emplacements" />
                   </SelectTrigger>
                   <SelectContent>
@@ -1175,7 +1175,7 @@ export default function Inventaire() {
                     setPage(1);
                   }}
                 >
-                  <SelectTrigger id="inventaire-categorie">
+                  <SelectTrigger id="inventaire-categorie" className="h-11 sm:h-9">
                     <SelectValue placeholder="Toutes les catégories" />
                   </SelectTrigger>
                   <SelectContent>
@@ -1723,7 +1723,7 @@ function AdjustStockDialog({
                         <span aria-hidden="true"> → </span>
                         <span className="sr-only"> passera à </span>
                         <span className="font-medium">{formatNumber(line.after)}</span>
-                        {line.delta === 0 && <span className="ml-2 text-xs text-muted-foreground">inchangé</span>}
+                        {line.delta === 0 && <span className="ms-2 text-xs text-muted-foreground">inchangé</span>}
                       </span>
                     )}
                   </li>
@@ -1749,11 +1749,11 @@ function AdjustStockDialog({
             </div>
           )}
 
-          <DialogFooter className="gap-2">
-            <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>
+          <DialogFooter className="gap-2 sm:gap-0">
+            <Button size="touch" type="button" variant="outline" onClick={onClose} disabled={submitting}>
               Annuler
             </Button>
-            <Button type="submit" disabled={submitting || stockLoading} className="gap-2">
+            <Button size="touch" type="submit" disabled={submitting || stockLoading} className="gap-2">
               {submitting ? <Spinner /> : <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />}
               {submitLabel}
             </Button>
@@ -2241,11 +2241,11 @@ function ProductFormDialog({
             </div>
           )}
 
-          <DialogFooter className="gap-2">
-            <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>
+          <DialogFooter className="gap-2 sm:gap-0">
+            <Button size="touch" type="button" variant="outline" onClick={onClose} disabled={submitting}>
               Annuler
             </Button>
-            <Button type="submit" disabled={submitting} className="gap-2">
+            <Button size="touch" type="submit" disabled={submitting} className="gap-2">
               {submitting && <Spinner />}
               {editing ? 'Enregistrer les modifications' : 'Créer le produit'}
             </Button>
@@ -2342,11 +2342,11 @@ function CategoryDialog({
             </datalist>
             <FieldError id="categorie-groupee">{submitted ? error : null}</FieldError>
           </div>
-          <DialogFooter className="gap-2">
-            <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>
+          <DialogFooter className="gap-2 sm:gap-0">
+            <Button size="touch" type="button" variant="outline" onClick={onClose} disabled={submitting}>
               Annuler
             </Button>
-            <Button type="submit" disabled={submitting} className="gap-2">
+            <Button size="touch" type="submit" disabled={submitting} className="gap-2">
               {submitting && <Spinner />}
               {n > 1 ? `Changer la catégorie des ${formatNumber(n)} produits` : 'Changer la catégorie'}
             </Button>

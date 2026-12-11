@@ -236,7 +236,7 @@ describe('CommandeDetail', () => {
     await user.keyboard('{Escape}');
     await user.click(screen.getByRole('button', { name: 'Solder le reste' }));
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText(/4 reçu\(s\) sur 10 : les 6 restant\(s\) ne seront plus attendus/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/4 reçus sur 10 : les 6 restants ne seront plus attendus/)).toBeInTheDocument();
     await user.type(within(dialog).getByLabelText(/Pourquoi le reste ne viendra pas/), 'Rupture chez le fournisseur');
     await user.click(within(dialog).getByRole('button', { name: 'Solder le reste' }));
     await waitFor(() =>
