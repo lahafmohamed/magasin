@@ -5,6 +5,7 @@ import { Spinner } from '@/components/ui/loading';
 import { cn } from '@/lib/utils';
 import { getErrorMessage } from '@/utils/errors';
 import { plural } from '@/validation/salesForms';
+import { exactMatch } from './productMatch';
 
 /** Champs minimaux d'un produit proposé (résultat de `searchFuzzy`). */
 export interface ProductOptionBase {
@@ -46,20 +47,16 @@ export interface ProductComboboxProps<P extends ProductOptionBase> {
   minChars?: number;
   /** Pause de frappe avant la recherche (défaut 250 ms). */
   debounceMs?: number;
+  /**
+   * Lot 07-D : Entrée sur une saisie qui ne trouve aucun produit (code inconnu).
+   * Fournie, le texte du champ est sélectionné : le scan suivant le remplace
+   * au lieu de s'y ajouter, et une frappe peut encore le corriger.
+   */
+  onNoMatch?: (query: string) => void;
   className?: string;
 }
 
 type Status = 'idle' | 'loading' | 'done' | 'error';
-
-/** Correspondance sans ambiguïté : code-barres exact, puis référence exacte. */
-function exactMatch<P extends ProductOptionBase>(results: P[], query: string): P | undefined {
-  const q = query.trim();
-  if (!q) return undefined;
-  const byBarcode = results.find((p) => p.code_barre && p.code_barre === q);
-  if (byBarcode) return byBarcode;
-  const lower = q.toLocaleLowerCase('fr-FR');
-  return results.find((p) => p.reference && p.reference.toLocaleLowerCase('fr-FR') === lower);
-}
 
 /**
  * Recherche de produit des documents de vente : combobox ARIA (flèches,
@@ -91,8 +88,10 @@ export function ProductCombobox<P extends ProductOptionBase>({
   disabled = false,
   minChars = 2,
   debounceMs = 250,
+  onNoMatch,
   className,
 }: ProductComboboxProps<P>) {
+  const inputRef = React.useRef<HTMLInputElement | null>(null);
   const listId = `${id}-options`;
   const [query, setQuery] = React.useState('');
   const [results, setResults] = React.useState<P[]>([]);
@@ -270,6 +269,10 @@ export function ProductCombobox<P extends ProductOptionBase>({
         pick(target);
         return;
       }
+      if (list.length === 0 && onNoMatch) {
+        onNoMatch(q);
+        inputRef.current?.select();
+      }
       setOpen(true);
       setActive(list.findIndex((p) => !reasonOf(p)));
     } finally {
@@ -342,6 +345,7 @@ export function ProductCombobox<P extends ProductOptionBase>({
         aria-hidden="true"
       />
       <Input
+        ref={inputRef}
         id={id}
         type="text"
         role="combobox"

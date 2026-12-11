@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import { AlertTriangle, Minus, Plus, Printer, ScanBarcode, X } from 'lucide-react';
 import { caisseService, factureService, tiersService, ventesService, type VenteComptoirResult } from '@/services/api';
 import { ProductCombobox } from '@/components/ProductCombobox';
+import { exactMatch } from '@/components/productMatch';
 import { StockAilleurs } from '@/components/StockAilleurs';
 import { NumericField } from '@/components/NumericField';
 import { TiersPicker, type TiersPickerValue } from '@/components/TiersPicker';
@@ -19,7 +20,7 @@ import { PageShell } from '@/components/ui/page-shell';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { ChoiceGroup } from '@/components/ui/choice-chips';
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { useConfirm } from '@/components/ui/confirm-dialog';
 import { DocumentCode } from '@/components/ui/document-code';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Input } from '@/components/ui/input';
@@ -37,6 +38,7 @@ import {
 } from '@/utils/errors';
 import { verifierApresCoupure } from '@/utils/apresCoupure';
 import { useNetworkStatus } from '@/hooks/useNetworkStatus';
+import { bipErreur, useScanner } from '@/hooks/useScanner';
 import { signalerSaisieEnCours } from '@/utils/chargementPage';
 import { formatCurrency, toNumber } from '@/utils/format';
 import {
@@ -62,10 +64,17 @@ const AUTO_PRINT_KEY = 'vente-comptoir:impression-auto';
 const MOBILE_MONEY = MOBILE_MONEY_METHODS;
 /** Longueur acceptée par l'API (`paiements[].reference`). */
 const REFERENCE_MAX = 100;
+/**
+ * Lot 07-D : des espèces reçues au-delà de 10 fois le total sont presque
+ * toujours un code-barres tombé dans le champ ; on demande confirmation.
+ */
+const RECU_INHABITUEL_FOIS = 10;
 
 const ID = {
   search: 'comptoir-produit-search',
   searchHint: 'comptoir-produit-aide',
+  avis: 'comptoir-avis',
+  venteTitre: 'comptoir-vente-titre',
   location: 'comptoir-location',
   client: 'comptoir-client',
   recu: 'comptoir-especes-recues',
@@ -87,6 +96,11 @@ type CaisseState =
   | { status: 'ouverte' }
   | { status: 'fermee'; magasinNom: string | null }
   | { status: 'inconnue' };
+
+interface Avis {
+  ton: 'erreur' | 'alerte';
+  texte: string;
+}
 
 interface VenteTerminee {
   result: VenteComptoirResult;
@@ -141,6 +155,12 @@ export default function VenteComptoir() {
   const [autoPrint, setAutoPrint] = useState(readAutoPrint);
   const [caisse, setCaisse] = useState<CaisseState>({ status: 'loading' });
   const [announce, setAnnounce] = useState('');
+  // Lot 07-D : message visible sous le champ de scan (code inconnu, scan
+  // refusé, quantité ramenée au stock).
+  const [avis, setAvis] = useState<Avis | null>(null);
+  const [confirmation, setConfirmation] = useState(false);
+  const confirmEnCours = useRef(false);
+  const confirm = useConfirm();
   const idempotencyKey = useRef(newIdempotencyKey());
   // Lot 29-B : après une coupure, la vente est vérifiée par sa clé avant que
   // le panier redevienne encaissable.
@@ -204,9 +224,28 @@ export default function VenteComptoir() {
     [locationId]
   );
 
+  // Lot 07-D : pendant l'encaissement (requête, vérification après coupure,
+  // confirmation du montant reçu), le panier envoyé est figé — un article
+  // ajouté maintenant serait affiché sans être facturé.
+  const fige = submitting || verification !== null || confirmation;
+  const figeRef = useRef(fige);
+  figeRef.current = fige;
+
+  const refuser = (texte: string) => {
+    setAvis({ ton: 'erreur', texte });
+    bipErreur();
+  };
+
   const addProduit = (p: SalesSearchProduct) => {
+    if (figeRef.current) {
+      refuser(`${p.nom} n’a pas été ajouté : encaissement en cours. Scannez-le de nouveau une fois la vente terminée.`);
+      return;
+    }
     const prix = getValidSalePrice(p.prix_vente);
     if (prix === null) return;
+    // Le panneau « Vente enregistrée » s'efface au premier article suivant.
+    setVente(null);
+    setAvis(null);
     setLignes((current) => {
       const index = current.findIndex((l) => l.produit_id === p.id);
       if (index >= 0) {
@@ -218,6 +257,49 @@ export default function VenteComptoir() {
 
   const setQuantite = (index: number, quantite: number) =>
     setLignes((current) => current.map((l, i) => (i === index ? { ...l, quantite } : l)));
+
+  const codeInconnu = (code: string) =>
+    refuser(`Aucun article pour « ${code} » dans ce magasin : rien n’a été ajouté.`);
+
+  /**
+   * Lot 07-D : une rafale de douchette tombée hors du champ de scan (après
+   * « + », dans la quantité, dans « Espèces reçues »). Le champ a déjà
+   * retrouvé sa valeur ; on cherche le code exact (code-barres ou référence),
+   * jamais « le seul résultat approchant ».
+   */
+  const scanHorsChamp = async (code: string) => {
+    if (figeRef.current) {
+      refuser(`Code « ${code} » non ajouté : encaissement en cours. Scannez-le de nouveau une fois la vente terminée.`);
+      return;
+    }
+    let rows: SalesSearchProduct[];
+    try {
+      rows = await searchProducts(code);
+    } catch (err) {
+      refuser(getErrorMessage(err, `La recherche du code « ${code} » a échoué : rien n’a été ajouté. Scannez de nouveau.`));
+      focusScan();
+      return;
+    }
+    const produit = exactMatch(rows, code);
+    if (!produit) {
+      codeInconnu(code);
+    } else {
+      const raison = saleDisabledReason(produit);
+      if (raison) refuser(`${produit.nom} : ${raison}`);
+      else {
+        addProduit(produit);
+        if (!figeRef.current) setAnnounce(`${produit.nom} ajouté.`);
+      }
+    }
+    focusScan();
+  };
+
+  useScanner((code) => void scanHorsChamp(code), {
+    ignorer: (target) => target.id === ID.search,
+  });
+
+  const plafondAtteint = (l: Ligne, dispo: number) =>
+    setAvis({ ton: 'alerte', texte: `Quantité de ${l.nom} ramenée à ${dispo} : c’est le stock de ce magasin.` });
 
   const retirer = (index: number) => {
     const nom = lignes[index]?.nom;
@@ -263,16 +345,28 @@ export default function VenteComptoir() {
     !submitting;
 
   // --- Encaissement ------------------------------------------------------------
-  const nouvelleVente = () => {
+  /**
+   * Vente enregistrée : le panier repart à vide avec une nouvelle clé, une
+   * seule fois, au moment où la vente est confirmée. Le panneau « Vente
+   * enregistrée » reste affiché jusqu'au premier article suivant (lot 07-D) :
+   * le curseur est déjà dans le champ de scan.
+   */
+  const terminerVente = (terminee: VenteTerminee) => {
+    setVente(terminee);
     setLignes([]);
     setRecu('');
     setReference('');
     setMethode('espece');
     setClient(comptoir);
     setChangerClient(false);
-    setVente(null);
+    setAvis(null);
     idempotencyKey.current = newIdempotencyKey();
     void stock.reload();
+    focusScan();
+  };
+
+  const nouvelleVente = () => {
+    setVente(null);
     focusScan();
   };
 
@@ -312,7 +406,7 @@ export default function VenteComptoir() {
       if (verdict.etat === 'fait') {
         setVerification(null);
         const terminee: VenteTerminee = { result: verdict.valeur, especesRecues: verdict.valeur.especes_recues };
-        setVente(terminee);
+        terminerVente(terminee);
         setAnnounce(`Vente bien enregistrée malgré la coupure. ${verdict.valeur.message}`);
         toast.success('Vente bien enregistrée malgré la coupure.');
         if (autoPrint) void imprimer(terminee);
@@ -339,12 +433,41 @@ export default function VenteComptoir() {
   }, [online, verification]);
 
   const encaisser = async () => {
+    if (confirmEnCours.current) return;
     if (!peutEncaisser) {
       if (lignes.length === 0) {
         toast.error('Scannez au moins un article avant d’encaisser.');
         focusScan();
       }
       return;
+    }
+    // Lot 07-D : un montant reçu démesuré (un code-barres tombé dans le champ)
+    // ne part jamais sans que le caissier l'ait relu.
+    if (methode === 'espece' && recuNum !== null && recuNum > RECU_INHABITUEL_FOIS * total) {
+      confirmEnCours.current = true;
+      setConfirmation(true);
+      let ok = false;
+      try {
+        ok = await confirm({
+          title: 'Montant reçu inhabituel',
+          description: `Espèces reçues : ${formatCurrency(recuNum)} pour un total de ${formatCurrency(total)}. Monnaie à rendre : ${formatCurrency(monnaie)}. Vérifiez le montant avant d’encaisser.`,
+          confirmLabel: `Encaisser et rendre ${formatCurrency(monnaie)}`,
+          cancelLabel: 'Corriger le montant reçu',
+        });
+      } finally {
+        confirmEnCours.current = false;
+        setConfirmation(false);
+      }
+      if (!ok) {
+        window.setTimeout(() => {
+          const champ = document.getElementById(ID.recu);
+          if (champ instanceof HTMLInputElement) {
+            champ.focus();
+            champ.select();
+          }
+        }, 0);
+        return;
+      }
     }
     setSubmitting(true);
     try {
@@ -376,21 +499,21 @@ export default function VenteComptoir() {
             ? especesRecues
             : null;
       const terminee: VenteTerminee = { result, especesRecues: especesVente };
-      setVente(terminee);
+      terminerVente(terminee);
       setAnnounce(result.message);
       // Lot 07-F : la même référence a déjà payé dans les dernières 24 heures.
       for (const avertissement of result.avertissements ?? []) toast.warning(avertissement);
       if (autoPrint) void imprimer(terminee);
     } catch (err) {
       // Lot 07-A : cette clé a déjà enregistré une vente (le panier a changé
-      // depuis, par exemple après une coupure). On montre la vente enregistrée,
-      // dont le dialogue propose « Nouvelle vente » ; la clé n'est jamais
-      // renouvelée en silence.
+      // depuis, par exemple après une coupure). On montre la vente enregistrée
+      // comme une vente terminée (panier vidé, nouvelle clé) : la clé n'est
+      // jamais renouvelée sans que cette vente soit montrée.
       if (getErrorCode(err) === 'VENTE_CLE_AUTRE_PANIER') {
         toast.error(getErrorMessage(err, 'Une vente est déjà enregistrée sous ce ticket.'));
         try {
           const enregistree = await factureService.getVenteComptoir(idempotencyKey.current);
-          setVente({ result: enregistree, especesRecues: enregistree.especes_recues });
+          terminerVente({ result: enregistree, especesRecues: enregistree.especes_recues });
           setAnnounce(enregistree.message);
         } catch {
           /* la vente enregistrée n'a pas pu être relue : le message suffit */
@@ -440,11 +563,27 @@ export default function VenteComptoir() {
                 describedBy={ID.searchHint}
                 getDisabledReason={saleDisabledReason}
                 addedMessage={(p) => `${p.nom} ajouté.`}
+                onNoMatch={codeInconnu}
                 noResultsHint="Seuls les produits en stock dans ce magasin sont proposés. Vérifiez le code-barres."
                 renderOption={(p, { disabledReason }) => (
                   <SalesProductOption product={p} stock={stock.stockOf(p.id, p.stock)} disabledReason={disabledReason} />
                 )}
               />
+              {/* Lot 07-D : on scanne sans regarder l'écran, mais ce qui n'est pas
+                  entré se lit ici (et s'entend : bip). Toujours rendu, pour que
+                  la région vivante existe avant son premier message. */}
+              <p
+                id={ID.avis}
+                role="status"
+                className={
+                  avis
+                    ? `flex items-start gap-1 text-sm ${avis.ton === 'erreur' ? 'text-danger-700' : 'text-warning-700'}`
+                    : 'sr-only'
+                }
+              >
+                {avis && <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />}
+                {avis?.texte}
+              </p>
             </div>
 
             <SalesLocationField
@@ -498,8 +637,11 @@ export default function VenteComptoir() {
                           variant="outline"
                           size="icon-touch"
                           aria-label={lineFieldLabel('Diminuer la quantité', l.nom)}
-                          disabled={!(l.quantite > 1)}
-                          onClick={() => setQuantite(i, Math.max(1, l.quantite - 1))}
+                          disabled={fige || !(l.quantite > 1)}
+                          onClick={() => {
+                            setQuantite(i, Math.max(1, l.quantite - 1));
+                            focusScan();
+                          }}
                         >
                           <Minus className="h-3.5 w-3.5" aria-hidden="true" />
                         </Button>
@@ -508,6 +650,13 @@ export default function VenteComptoir() {
                           mode="integer"
                           value={l.quantite}
                           onValueChange={(v) => setQuantite(i, v)}
+                          disabled={fige}
+                          // Lot 07-D : une saisie au-delà du stock du magasin est
+                          // ramenée au stock (plus de 32 000 000 000 022 pièces).
+                          plafond={dispo !== null && dispo > 0 ? dispo : undefined}
+                          onPlafond={() => {
+                            if (dispo !== null) plafondAtteint(l, dispo);
+                          }}
                           aria-label={lineFieldLabel('Quantité', l.nom)}
                           aria-invalid={!(Number.isInteger(l.quantite) && l.quantite > 0) ? true : undefined}
                           className="h-11 w-14 px-2 text-center sm:h-9"
@@ -517,7 +666,11 @@ export default function VenteComptoir() {
                           variant="outline"
                           size="icon-touch"
                           aria-label={lineFieldLabel('Augmenter la quantité', l.nom)}
-                          onClick={() => setQuantite(i, (Number.isFinite(l.quantite) ? l.quantite : 0) + 1)}
+                          disabled={fige}
+                          onClick={() => {
+                            setQuantite(i, (Number.isFinite(l.quantite) ? l.quantite : 0) + 1);
+                            focusScan();
+                          }}
                         >
                           <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                         </Button>
@@ -533,6 +686,7 @@ export default function VenteComptoir() {
                         className="text-muted-foreground hover:bg-danger-50 hover:text-danger-700"
                         aria-label={`Retirer ${l.nom} de la vente`}
                         title="Retirer de la vente"
+                        disabled={fige}
                         onClick={() => retirer(i)}
                       >
                         <X className="h-4 w-4" aria-hidden="true" />
@@ -546,213 +700,21 @@ export default function VenteComptoir() {
         </Card>
 
         {/* Encaissement */}
-        {/* Sans en-tête : le total EST le titre de cette colonne, et chaque ligne
-            gagnée garde « Encaisser » au-dessus du pli sur un portable 1366 × 768. */}
-        <Card className="lg:sticky lg:top-4" aria-labelledby="comptoir-encaissement-titre">
-          <CardContent inset="standalone" className="space-y-5">
-            <div>
-              <h2 id="comptoir-encaissement-titre" className="flex justify-between gap-2 text-sm text-muted-foreground">
-                <span>Total à payer</span>
-                <span>
-                  {lignes.length === 0
-                    ? 'Aucun article'
-                    : `${plural(lignes.length, 'ligne', 'lignes')} · ${plural(articles, 'article', 'articles')}`}
-                </span>
-              </h2>
-              <Money value={total} emphasis className="block text-4xl" aria-live="polite" />
-            </div>
-
-            <div className="space-y-2">
-              {changerClient || !client ? (
-                <>
-                  <p className="text-sm font-medium" id={`${ID.client}-label`}>
-                    Client
-                  </p>
-                  <TiersPicker
-                    id={ID.client}
-                    role="client"
-                    value={client}
-                    onChange={(t) => {
-                      setClient(t ?? comptoir);
-                      if (t) setChangerClient(false);
-                    }}
-                    aria-labelledby={`${ID.client}-label`}
-                  />
-                </>
-              ) : (
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-sm">
-                    <span className="text-muted-foreground">Client : </span>
-                    {client.raison_sociale}
-                    {client.prenom ? ` ${client.prenom}` : ''}
-                  </p>
-                  <Button type="button" variant="ghost" size="sm" onClick={() => setChangerClient(true)}>
-                    {estComptoir ? 'Nommer le client' : 'Changer de client'}
-                  </Button>
-                </div>
-              )}
-            </div>
-
-            <ChoiceGroup<PaymentMethod>
-              label="Mode de paiement"
-              value={methode}
-              onValueChange={(m) => {
-                setMethode(m);
-                if (m !== 'espece') setRecu('');
-                // Gardée d'un mode mobile à l'autre (le caissier corrige l'opérateur),
-                // effacée ailleurs : un champ caché n'envoie rien.
-                if (!MOBILE_MONEY.has(m)) setReference('');
-              }}
-              options={PAYMENT_METHOD_OPTIONS.filter((o) => o.value !== 'cheque' && o.value !== 'virement')}
-              layout="grid-2"
-              shape="tile"
-              size="touch"
-            />
-
-            {paiementMobile && (
-              <div className="space-y-2">
-                <Label htmlFor={ID.reference}>
-                  Référence <span className="font-normal text-muted-foreground">(facultatif)</span>
-                </Label>
-                <Input
-                  id={ID.reference}
-                  value={reference}
-                  onChange={(e) => setReference(e.target.value)}
-                  maxLength={REFERENCE_MAX}
-                  autoComplete="off"
-                  spellCheck={false}
-                  aria-describedby={ID.referenceHint}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      void encaisser();
-                    }
-                  }}
-                  className="h-11"
-                />
-                <p id={ID.referenceHint} className="text-xs text-muted-foreground">
-                  Numéro de la transaction {formatPaymentMethod(methode)}, imprimé sur le ticket
-                </p>
-              </div>
-            )}
-
-            {caisseFermee && (
-              <InlineNotice tone="warning">
-                <span>
-                  La caisse{caisse.status === 'fermee' && caisse.magasinNom ? ` de ${caisse.magasinNom}` : ''} est fermée :
-                  ouvrez-la pour encaisser {paymentMethodPhrase(methode)}.
-                  {caisseHref && (
-                    <>
-                      {' '}
-                      <Link to={caisseHref} className="font-medium underline underline-offset-4">
-                        Ouvrir la caisse
-                      </Link>
-                    </>
-                  )}
-                </span>
-              </InlineNotice>
-            )}
-
-            {methode === 'espece' && (
-              <div className="space-y-2">
-                <Label htmlFor={ID.recu}>Espèces reçues</Label>
-                <MoneyInput
-                  id={ID.recu}
-                  value={recu}
-                  onChange={setRecu}
-                  placeholder={total > 0 ? formatCurrency(total).replace(/\s?FCFA$/, '') : ''}
-                  aria-invalid={recuInsuffisant ? true : undefined}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      void encaisser();
-                    }
-                  }}
-                  className="h-11 text-lg"
-                />
-                {total > 0 && (
-                  <div className="flex flex-wrap gap-2" aria-label="Montants reçus courants" role="group">
-                    {montantsProposes(total).map((m) => (
-                      <Button key={m} type="button" variant="outline" size="sm" onClick={() => setRecu(String(m))}>
-                        <Money value={m} />
-                      </Button>
-                    ))}
-                  </div>
-                )}
-                <div className="flex items-baseline justify-between border-t pt-3">
-                  <span className="text-sm">{recuInsuffisant ? 'Il manque' : 'Monnaie à rendre'}</span>
-                  <Money
-                    value={Math.abs(monnaie)}
-                    className={recuInsuffisant ? 'text-2xl text-danger-700' : 'text-2xl'}
-                  />
-                </div>
-              </div>
-            )}
-
-            {surStock && (
-              <p className="flex items-start gap-1 text-xs text-warning-700">
-                <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
-                Une quantité dépasse le stock du magasin : réduisez-la ou retirez l’article pour encaisser.
-              </p>
-            )}
-
-            {verification !== null ? (
-              <p className="text-sm text-warning-700">
-                {verification === 'en_cours' ? VERIFICATION_EN_COURS : VERIFICATION_IMPOSSIBLE}
-              </p>
-            ) : (
-              !online && <p className="text-sm text-warning-700">{HORS_LIGNE_ECRITURE}</p>
-            )}
-
-            <Button
-              type="button"
-              size="touch"
-              className="w-full gap-2 text-base"
-              disabled={!peutEncaisser}
-              onClick={() => void encaisser()}
-            >
-              {submitting || verification === 'en_cours' ? <Spinner /> : null}
-              {verification === 'en_cours'
-                ? 'Vérification…'
-                : submitting
-                  ? 'Encaissement…'
-                  : total > 0
-                    ? `Encaisser ${formatCurrency(total)}`
-                    : 'Encaisser'}
-            </Button>
-
-            <label className="flex cursor-pointer items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={autoPrint}
-                onChange={(e) => {
-                  setAutoPrint(e.target.checked);
-                  writeAutoPrint(e.target.checked);
-                }}
-                className="h-4 w-4 accent-primary"
-              />
-              Imprimer le ticket après chaque vente sur ce poste
-            </label>
-          </CardContent>
-        </Card>
-      </div>
-
-      <Dialog
-        open={vente !== null}
-        onOpenChange={(open) => {
-          if (!open) nouvelleVente();
-        }}
-      >
-        <DialogContent>
-          {vente && (
-            <>
-              <DialogHeader>
-                <DialogTitle>Vente enregistrée</DialogTitle>
-                <DialogDescription>
+        {vente ? (
+          // Lot 07-D : la vente enregistrée s'affiche dans la colonne, pas dans
+          // une fenêtre modale qui avalait l'article scanné suivant. Le panneau
+          // s'efface au premier article ajouté.
+          <Card className="lg:sticky lg:top-4" role="region" aria-labelledby={ID.venteTitre}>
+            <CardContent inset="standalone" className="space-y-5">
+              <div>
+                <h2 id={ID.venteTitre} className="text-lg font-medium">
+                  Vente enregistrée
+                </h2>
+                <p className="text-sm text-muted-foreground">
                   Ticket <DocumentCode>{vente.result.numero_facture}</DocumentCode> ·{' '}
                   <Money value={vente.result.total} />
-                </DialogDescription>
-              </DialogHeader>
+                </p>
+              </div>
               {vente.especesRecues !== null && (
                 <div className="rounded-md bg-muted/50 p-4 text-center">
                   <p className="text-sm text-muted-foreground">Monnaie à rendre</p>
@@ -762,35 +724,235 @@ export default function VenteComptoir() {
                   </p>
                 </div>
               )}
-              <DialogFooter className="gap-2 sm:justify-between">
-                <div className="flex gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    className="gap-2"
-                    disabled={printing}
-                    onClick={() => void imprimer(vente)}
+              <p className="text-sm text-muted-foreground">Scannez l’article suivant pour commencer la vente suivante</p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="touch"
+                  className="gap-2"
+                  disabled={printing}
+                  onClick={() => void imprimer(vente)}
+                >
+                  {printing ? <Spinner /> : <Printer className="h-4 w-4" aria-hidden="true" />}
+                  Imprimer le ticket
+                </Button>
+                {canOpen(`/factures/${vente.result.facture_id}`) && (
+                  <Link
+                    to={`/factures/${vente.result.facture_id}`}
+                    className={buttonVariants({ variant: 'ghost', size: 'touch' })}
                   >
-                    {printing ? <Spinner /> : <Printer className="h-4 w-4" aria-hidden="true" />}
-                    Imprimer le ticket
-                  </Button>
-                  {canOpen(`/factures/${vente.result.facture_id}`) && (
-                    <Link
-                      to={`/factures/${vente.result.facture_id}`}
-                      className={buttonVariants({ variant: 'ghost' })}
-                    >
-                      Voir la facture
-                    </Link>
-                  )}
-                </div>
-                <Button type="button" autoFocus onClick={nouvelleVente}>
+                    Voir la facture
+                  </Link>
+                )}
+                <Button type="button" size="touch" className="ms-auto" onClick={nouvelleVente}>
                   Nouvelle vente
                 </Button>
-              </DialogFooter>
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
+              </div>
+            </CardContent>
+          </Card>
+        ) : (
+          /* Sans en-tête : le total EST le titre de cette colonne, et chaque ligne
+             gagnée garde « Encaisser » au-dessus du pli sur un portable 1366 × 768. */
+          <Card className="lg:sticky lg:top-4" aria-labelledby="comptoir-encaissement-titre">
+            <CardContent inset="standalone" className="space-y-5">
+              <div>
+                <h2 id="comptoir-encaissement-titre" className="flex justify-between gap-2 text-sm text-muted-foreground">
+                  <span>Total à payer</span>
+                  <span>
+                    {lignes.length === 0
+                      ? 'Aucun article'
+                      : `${plural(lignes.length, 'ligne', 'lignes')} · ${plural(articles, 'article', 'articles')}`}
+                  </span>
+                </h2>
+                <Money value={total} emphasis className="block text-4xl" aria-live="polite" />
+              </div>
+
+              <div className="space-y-2">
+                {changerClient || !client ? (
+                  <>
+                    <p className="text-sm font-medium" id={`${ID.client}-label`}>
+                      Client
+                    </p>
+                    <TiersPicker
+                      id={ID.client}
+                      role="client"
+                      value={client}
+                      onChange={(t) => {
+                        setClient(t ?? comptoir);
+                        if (t) setChangerClient(false);
+                      }}
+                      aria-labelledby={`${ID.client}-label`}
+                    />
+                  </>
+                ) : (
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-sm">
+                      <span className="text-muted-foreground">Client : </span>
+                      {client.raison_sociale}
+                      {client.prenom ? ` ${client.prenom}` : ''}
+                    </p>
+                    <Button type="button" variant="ghost" size="sm" onClick={() => setChangerClient(true)}>
+                      {estComptoir ? 'Nommer le client' : 'Changer de client'}
+                    </Button>
+                  </div>
+                )}
+              </div>
+
+              <ChoiceGroup<PaymentMethod>
+                label="Mode de paiement"
+                value={methode}
+                onValueChange={(m) => {
+                  setMethode(m);
+                  if (m !== 'espece') setRecu('');
+                  // Gardée d'un mode mobile à l'autre (le caissier corrige l'opérateur),
+                  // effacée ailleurs : un champ caché n'envoie rien.
+                  if (!MOBILE_MONEY.has(m)) setReference('');
+                  focusScan();
+                }}
+                options={PAYMENT_METHOD_OPTIONS.filter((o) => o.value !== 'cheque' && o.value !== 'virement')}
+                layout="grid-2"
+                shape="tile"
+                size="touch"
+              />
+
+              {paiementMobile && (
+                <div className="space-y-2">
+                  <Label htmlFor={ID.reference}>
+                    Référence <span className="font-normal text-muted-foreground">(facultatif)</span>
+                  </Label>
+                  <Input
+                    id={ID.reference}
+                    value={reference}
+                    onChange={(e) => setReference(e.target.value)}
+                    maxLength={REFERENCE_MAX}
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-describedby={ID.referenceHint}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void encaisser();
+                      }
+                    }}
+                    className="h-11"
+                  />
+                  <p id={ID.referenceHint} className="text-xs text-muted-foreground">
+                    Numéro de la transaction {formatPaymentMethod(methode)}, imprimé sur le ticket
+                  </p>
+                </div>
+              )}
+
+              {caisseFermee && (
+                <InlineNotice tone="warning">
+                  <span>
+                    La caisse{caisse.status === 'fermee' && caisse.magasinNom ? ` de ${caisse.magasinNom}` : ''} est fermée :
+                    ouvrez-la pour encaisser {paymentMethodPhrase(methode)}.
+                    {caisseHref && (
+                      <>
+                        {' '}
+                        <Link to={caisseHref} className="font-medium underline underline-offset-4">
+                          Ouvrir la caisse
+                        </Link>
+                      </>
+                    )}
+                  </span>
+                </InlineNotice>
+              )}
+
+              {methode === 'espece' && (
+                <div className="space-y-2">
+                  <Label htmlFor={ID.recu}>Espèces reçues</Label>
+                  <MoneyInput
+                    id={ID.recu}
+                    value={recu}
+                    onChange={setRecu}
+                    placeholder={total > 0 ? formatCurrency(total).replace(/\s?FCFA$/, '') : ''}
+                    aria-invalid={recuInsuffisant ? true : undefined}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void encaisser();
+                      }
+                    }}
+                    className="h-11 text-lg"
+                  />
+                  {total > 0 && (
+                    <div className="flex flex-wrap gap-2" aria-label="Montants reçus courants" role="group">
+                      {montantsProposes(total).map((m) => (
+                        <Button
+                          key={m}
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setRecu(String(m));
+                            focusScan();
+                          }}
+                        >
+                          <Money value={m} />
+                        </Button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex items-baseline justify-between border-t pt-3">
+                    <span className="text-sm">{recuInsuffisant ? 'Il manque' : 'Monnaie à rendre'}</span>
+                    <Money
+                      value={Math.abs(monnaie)}
+                      className={recuInsuffisant ? 'text-2xl text-danger-700' : 'text-2xl'}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {surStock && (
+                <p className="flex items-start gap-1 text-xs text-warning-700">
+                  <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                  Une quantité dépasse le stock du magasin : réduisez-la ou retirez l’article pour encaisser.
+                </p>
+              )}
+
+              {verification !== null ? (
+                <p className="text-sm text-warning-700">
+                  {verification === 'en_cours' ? VERIFICATION_EN_COURS : VERIFICATION_IMPOSSIBLE}
+                </p>
+              ) : (
+                !online && <p className="text-sm text-warning-700">{HORS_LIGNE_ECRITURE}</p>
+              )}
+
+              <Button
+                type="button"
+                size="touch"
+                className="w-full gap-2 text-base"
+                disabled={!peutEncaisser}
+                onClick={() => void encaisser()}
+              >
+                {submitting || verification === 'en_cours' ? <Spinner /> : null}
+                {verification === 'en_cours'
+                  ? 'Vérification…'
+                  : submitting
+                    ? 'Encaissement…'
+                    : total > 0
+                      ? `Encaisser ${formatCurrency(total)}`
+                      : 'Encaisser'}
+              </Button>
+
+              <label className="flex cursor-pointer items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={autoPrint}
+                  onChange={(e) => {
+                    setAutoPrint(e.target.checked);
+                    writeAutoPrint(e.target.checked);
+                  }}
+                  className="h-4 w-4 accent-primary"
+                />
+                Imprimer le ticket après chaque vente sur ce poste
+              </label>
+            </CardContent>
+          </Card>
+        )}
+      </div>
     </PageShell>
   );
 }
