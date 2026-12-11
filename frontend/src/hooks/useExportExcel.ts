@@ -1,9 +1,8 @@
 import { useCallback } from 'react';
-import * as XLSX from 'xlsx';
 import { toast } from 'sonner';
 import { getErrorMessage } from '../utils/errors';
 
-interface ExportColumn {
+export interface ExportColumn {
   key: string;
   label: string;
 }
@@ -21,36 +20,58 @@ function sanitizeCell<T>(value: T): T | string {
   return value;
 }
 
+/** Lignes de la feuille : une par élément, une colonne par libellé, cellules neutralisées. */
+export function lignesExport<T extends Record<string, any>>(
+  data: T[],
+  columns: ExportColumn[]
+): Record<string, unknown>[] {
+  return data.map(item => {
+    const row: Record<string, unknown> = {};
+    columns.forEach(col => {
+      let value: unknown = item[col.key];
+      if (typeof value === 'number') {
+        value = Math.round(value * 100) / 100;
+      }
+      if (value instanceof Date) {
+        value = value.toLocaleDateString('fr-FR');
+      }
+      if (value === null || value === undefined) {
+        value = '';
+      }
+      row[col.label] = sanitizeCell(value);
+    });
+    return row;
+  });
+}
+
+/**
+ * Export Excel. `xlsx` (≈ 400 Ko) n'est chargé qu'au premier export : il ne pèse
+ * plus sur le premier affichage de l'application.
+ */
 export function useExportExcel() {
-  const exportToExcel = useCallback(<T extends Record<string, any>>(
+  const exportToExcel = useCallback(async <T extends Record<string, any>>(
     data: T[],
     columns: ExportColumn[],
     filename: string
-  ) => {
+  ): Promise<void> => {
     if (!data || data.length === 0) {
       toast.error('Rien à exporter : la liste est vide.');
       return;
     }
 
+    let XLSX: typeof import('xlsx');
     try {
-      const rows = data.map(item => {
-        const row: Record<string, any> = {};
-        columns.forEach(col => {
-          let value = item[col.key];
-          if (typeof value === 'number') {
-            value = Math.round(value * 100) / 100;
-          }
-          if (value instanceof Date) {
-            value = value.toLocaleDateString('fr-FR');
-          }
-          if (value === null || value === undefined) {
-            value = '';
-          }
-          row[col.label] = sanitizeCell(value);
-        });
-        return row;
-      });
+      XLSX = await import('xlsx');
+    } catch (error) {
+      // Morceau introuvable (coupure réseau, nouvelle version déployée) : le message
+      // du navigateur est en anglais, on dit ce qui s'est passé.
+      console.error('Export error:', error);
+      toast.error('Impossible de charger l’export Excel. Vérifiez la connexion, puis réessayez.');
+      return;
+    }
 
+    try {
+      const rows = lignesExport(data, columns);
       const worksheet = XLSX.utils.json_to_sheet(rows);
       const workbook = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(workbook, worksheet, 'Export');
