@@ -329,6 +329,11 @@ describe('Traces d’argent et de stock dans leur transaction (W5)', () => {
     });
     expect(sup.document_numero).toBe(res.body.data.numero_reception);
     expect(Number(sup.montant)).toBe(4800);
+ 
+    // Rien de reçu après la suppression : la commande est annulée, elle ne
+    // reste pas ouverte dans « à payer » ni « reste à recevoir ».
+    const annule = await request(app).put(`/api/commandes/${cmd.body.id}/statut`).set(auth()).send({ statut: 'annulee' });
+    expect(annule.status, JSON.stringify(annule.body)).toBe(200);
   });
 
   it('facture fournisseur et son paiement (renvoi de la clé sans seconde trace)', async () => {
