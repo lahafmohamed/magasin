@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import app from '../server';
 import pool from '../db/connection';
-import { costedStockIn } from './StockCostingService';
+import { applyStockMovement, costedStockIn } from './StockCostingService';
 import { choisirBoutiquesDeVente } from './StockMagasinService';
 import { TestDB } from '../test/helpers';
 import { createRoleFixtures, removeRoleFixtures, RoleFixture } from '../test/roleFixtures';
@@ -271,6 +271,39 @@ describe('Vendre et encaisser dans sa boutique (lot 13-D1)', () => {
         WHERE statut = 'ouverte' AND magasin_id IN (SELECT id FROM magasins WHERE location_id = ANY($1::int[]) OR location_id = $2)`,
       [autresIds, principal.id]
     );
+    // Une boutique dont le Défectueux garde des articles refuse de se désactiver (trigger 140). Les suites
+    // d'avant (retours, transferts) peuvent en laisser : on les sort par une perte, comme à l'écran, pour que
+    // ce test ne dépende pas de l'ordre ni du ménage des autres fichiers.
+    const { rows: defectueuxPleins } = await pool.query(
+      `SELECT spl.produit_id, spl.location_id, spl.quantite
+         FROM stock_par_location spl
+         JOIN stock_locations d ON d.id = spl.location_id AND d.location_type = 'defectueux'
+        WHERE d.boutique_id = ANY($1::int[]) AND spl.quantite > 0`,
+      [autresIds]
+    );
+    if (defectueuxPleins.length > 0) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const r of defectueuxPleins) {
+          await applyStockMovement(client, {
+            produitId: Number(r.produit_id),
+            locationId: Number(r.location_id),
+            delta: -Number(r.quantite),
+            type: 'perte',
+            raison: 'Nettoyage test 13-D1',
+            reference: null,
+            motifCode: 'casse',
+          });
+        }
+        await client.query('COMMIT');
+      } catch (e) {
+        await client.query('ROLLBACK');
+        throw e;
+      } finally {
+        client.release();
+      }
+    }
     await pool.query('UPDATE stock_locations SET actif = false WHERE id = ANY($1::int[])', [autresIds]);
     try {
       const jeton = (await request(app).post('/api/auth/login').send({ username: `vc-seul-${suffix}`, password: fixture('caissier').password })).body.data.token;
