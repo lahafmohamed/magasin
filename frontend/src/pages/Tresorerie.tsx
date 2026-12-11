@@ -11,7 +11,11 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { comptabiliteService } from '@/services/api';
+import {
+  comptabiliteService,
+  type LignePrevision,
+  type TresoreriePrevision,
+} from '@/services/api';
 import { PageShell } from '@/components/ui/page-shell';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { StatGrid, StatTile } from '@/components/ui/stat-tile';
@@ -43,45 +47,11 @@ const HORIZONS: ReadonlyArray<{ value: Horizon; label: string }> = [
   { value: '90', label: '90 jours' },
 ];
 
-/** `GET /comptabilite/tresorerie` — semaines glissantes à partir d'aujourd'hui. */
-interface Semaine {
-  debut: string;
-  fin: string;
-  date_debut?: string;
-  date_fin?: string;
-  encaissements: number | string;
-  decaissements: number | string;
-  solde: number | string;
-}
-
 /**
  * Lot 21-A : une pièce de la prévision. En retard (ou sans date) : jour 0 ;
  * `deduit` = part couverte par un acompte ou un avoir déjà en main.
  */
-interface Echeance {
-  type: 'facture' | 'facture_fournisseur' | 'commande' | 'paie';
-  document_id: number;
-  reference: string | null;
-  tiers_nom?: string | null;
-  echeance: string | null;
-  jour: number;
-  en_retard: boolean;
-  montant_brut: number | string;
-  deduit: number | string;
-  montant: number | string;
-}
-
-interface TresorerieData {
-  echeancier?: Semaine[];
-  encaissements?: Echeance[];
-  decaissements?: Echeance[];
-  total_encaissements?: number | string;
-  total_decaissements?: number | string;
-  retard_encaissements?: number | string;
-  retard_decaissements?: number | string;
-  a_deduire_encaissements?: number | string;
-  a_deduire_decaissements?: number | string;
-}
+type Echeance = LignePrevision;
 
 /** Nature d'un décaissement (une facture client n'a pas d'étiquette : c'est la règle de la liste). */
 const NATURES: Record<Exclude<Echeance['type'], 'facture'>, { label: string; hue: 2 | 4 | 6 }> = {
@@ -185,7 +155,7 @@ function EcheanceList({
 }
 
 export default function TresoreriePage() {
-  const [data, setData] = useState<TresorerieData | null>(null);
+  const [data, setData] = useState<TresoreriePrevision | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [horizon, setHorizon] = useState<Horizon>('90');
@@ -199,7 +169,7 @@ export default function TresoreriePage() {
     setError(null);
     comptabiliteService
       .getTresorerie(jours)
-      .then((d: TresorerieData) => setData(d))
+      .then((d) => setData(d))
       .catch((err) => {
         setError(err);
         setData(null);

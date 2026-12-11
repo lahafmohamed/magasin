@@ -83,15 +83,17 @@ describe('Employes', () => {
   // vente sur téléphone — montant de la vente, taux et commission lisibles.
   it('lists the commissions as a table and as one phone card per sale', async () => {
     vi.mocked(employeService.getCommissionSummary).mockResolvedValue({
-      total_ventes: 2,
+      // COUNT PostgreSQL : des chaînes, comme le serveur les rend.
+      total_ventes: '2',
       total_montant_ventes: '350000',
       total_commissions: '7000',
-      commissions_en_attente: 1,
-      commissions_payees: 1,
+      commissions_en_attente: '1',
+      commissions_payees: '1',
     });
     vi.mocked(employeService.getCommissions).mockResolvedValue([
       {
         id: 1,
+        employe_id: 11,
         facture_id: 40,
         numero_facture: 'FAC-2026-00040',
         date_vente: '2026-03-02',
@@ -99,9 +101,11 @@ describe('Employes', () => {
         taux_commission: '2',
         montant_commission: '5000',
         statut: 'payee',
+        created_at: '2026-03-02T10:00:00.000Z',
       },
       {
         id: 2,
+        employe_id: 11,
         facture_id: 41,
         numero_facture: null,
         date_vente: '2026-03-05',
@@ -109,6 +113,7 @@ describe('Employes', () => {
         taux_commission: '2',
         montant_commission: '2000',
         statut: 'en_attente',
+        created_at: '2026-03-05T10:00:00.000Z',
       },
     ]);
     renderPage();

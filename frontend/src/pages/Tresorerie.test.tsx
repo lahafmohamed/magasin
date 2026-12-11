@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import Tresorerie from './Tresorerie';
-import { comptabiliteService } from '@/services/api';
+import { comptabiliteService, type TresoreriePrevision } from '@/services/api';
 
 vi.mock('@/services/api', () => ({
   comptabiliteService: { getTresorerie: vi.fn() },
@@ -13,7 +13,9 @@ vi.mock('@/services/api', () => ({
  * et commandes fournisseur et paies dans « À payer », avances déduites, plus
  * aucune dépense « prévue ».
  */
-const data = {
+const data: TresoreriePrevision = {
+  horizon: 90,
+  aujourd_hui: '2026-12-08',
   echeancier: [
     { debut: '8 déc.', fin: '14 déc.', date_debut: '2026-12-08', date_fin: '2026-12-14', encaissements: 130000, decaissements: 400000, solde: -270000 },
     { debut: '15 déc.', fin: '21 déc.', date_debut: '2026-12-15', date_fin: '2026-12-21', encaissements: 0, decaissements: 30000, solde: -30000 },

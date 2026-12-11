@@ -77,7 +77,23 @@ describe('AuditLog — page Journal (lot 26-C2)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(auditService.getLogs).mockResolvedValue({ data: ROWS, total: 158 });
-    vi.mocked(adminUserService.getAll).mockResolvedValue({ data: [{ id: 4, username: 'awa', nom_complet: 'Awa Koné' }] });
+    vi.mocked(adminUserService.getAll).mockResolvedValue({
+      data: [
+        {
+          id: 4,
+          username: 'awa',
+          nom_complet: 'Awa Koné',
+          email: null,
+          actif: true,
+          created_at: '2026-01-05T08:00:00.000Z',
+          role_id: 4,
+          role: 'magasin_staff',
+          locations: null,
+          location_defaut_id: null,
+        },
+      ],
+      pagination: { page: 1, limit: 200, total: 1, pages: 1 },
+    });
     vi.mocked(caisseService.getMagasins).mockResolvedValue([{ id: 1, nom: 'Plateau' }, { id: 2, nom: 'Yopougon' }]);
   });
 

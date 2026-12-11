@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { attachmentService } from '../services/api';
+import { attachmentService, type Attachment } from '../services/api';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -11,15 +11,6 @@ import { useOptionalAuth } from '@/lib/AuthContext';
 import { getErrorMessage } from '@/utils/errors';
 import { formatDate, formatFileSize } from '@/utils/format';
 import { Paperclip, Upload, Download, Trash2, FileText } from 'lucide-react';
-
-interface Attachment {
-  id: number;
-  filename: string;
-  mime_type: string;
-  taille: number;
-  created_at: string;
-  cree_par_nom?: string | null;
-}
 
 /** Rôles autorisés par l'API à supprimer une pièce jointe (`DELETE /attachments/:id`). */
 const DELETE_ROLES = ['admin', 'manager'];

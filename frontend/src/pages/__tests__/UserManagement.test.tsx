@@ -46,7 +46,7 @@ const renderPage = () =>
 describe('UserManagement — lot 13-C : affectations sur la fiche', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(adminUserService.getAll).mockResolvedValue({ data: [AWA] });
+    vi.mocked(adminUserService.getAll).mockResolvedValue({ data: [AWA], pagination: { page: 1, limit: 100, total: 1, pages: 1 } });
     vi.mocked(adminUserService.getRoles).mockResolvedValue([{ id: 4, nom: 'magasin_staff', description: '', is_system: true }]);
     vi.mocked(stockLocationService.getAll).mockResolvedValue(LOCATIONS);
     vi.mocked(adminUserService.update).mockResolvedValue({ success: true });
