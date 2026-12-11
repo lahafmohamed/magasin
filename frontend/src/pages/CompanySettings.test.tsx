@@ -68,7 +68,7 @@ describe('CompanySettings', () => {
     vi.clearAllMocks();
     vi.mocked(companySettingsService.get).mockResolvedValue({ ...SETTINGS });
     vi.mocked(companySettingsService.update).mockImplementation(async (s) => ({ ...SETTINGS, ...s }));
-    roleCourant.role = null;
+    roleCourant.role = 'admin';
   });
 
   it('sauvegardes (28-A) : la carte est montrée à l’admin, cachée au gérant', async () => {
