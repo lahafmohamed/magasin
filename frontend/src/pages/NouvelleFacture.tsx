@@ -124,11 +124,19 @@ const LINE_COLUMNS: DocumentLineColumn[] = [
   {
     id: 'prix',
     header: 'Prix unitaire',
+    numeric: true,
     mobile: 'field',
-    headClassName: 'text-right',
-    cellClassName: 'text-right',
+    mobileAlign: 'start',
+    cellClassName: 'whitespace-normal',
   },
-  { id: 'remise', header: 'Remise', mobile: 'field', headClassName: 'text-right', cellClassName: 'text-right' },
+  {
+    id: 'remise',
+    header: 'Remise',
+    numeric: true,
+    mobile: 'field',
+    mobileAlign: 'start',
+    cellClassName: 'whitespace-normal',
+  },
   { id: 'total', header: 'Total', numeric: true, mobile: 'field' },
   {
     id: 'retirer',

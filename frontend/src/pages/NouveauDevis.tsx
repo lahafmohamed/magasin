@@ -143,16 +143,37 @@ const ID = {
 /** Colonnes des lignes : tableau quand la colonne du formulaire a la place, cartes sinon (`DocumentLines`). */
 const LINE_COLUMNS: DocumentLineColumn[] = [
   { id: 'produit', header: 'Produit', mobile: 'title', cellClassName: 'min-w-[11rem]' },
-  { id: 'quantite', header: 'Quantité', mobile: 'field', headClassName: 'text-right', cellClassName: 'text-right' },
+  {
+    id: 'quantite',
+    header: 'Quantité',
+    numeric: true,
+    mobile: 'field',
+    mobileAlign: 'start',
+    cellClassName: 'whitespace-normal',
+  },
   {
     id: 'prix',
     header: 'Prix unitaire',
+    numeric: true,
     mobile: 'field',
-    headClassName: 'text-right',
-    cellClassName: 'min-w-[9rem] text-right',
+    mobileAlign: 'start',
+    cellClassName: 'min-w-[9rem] whitespace-normal',
   },
-  { id: 'remise', header: 'Remise', mobile: 'field', headClassName: 'text-right', cellClassName: 'text-right' },
-  { id: 'stock', header: 'Stock', numeric: true, mobile: 'field', mobileAlign: 'start' },
+  {
+    id: 'remise',
+    header: 'Remise',
+    numeric: true,
+    mobile: 'field',
+    mobileAlign: 'start',
+    cellClassName: 'whitespace-normal',
+  },
+  {
+    id: 'stock',
+    header: 'Stock',
+    numeric: true,
+    mobile: 'field',
+    mobileAlign: 'start',
+  },
   { id: 'total', header: 'Total', numeric: true, mobile: 'field' },
   {
     id: 'retirer',

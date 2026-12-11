@@ -11,6 +11,7 @@ import { PageShell } from '@/components/ui/page-shell';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { NumericField } from '@/components/NumericField';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { DocumentCode } from '@/components/ui/document-code';
@@ -658,15 +659,12 @@ export default function DemandeForm() {
                           <Label htmlFor={qtyId} className="sr-only">
                             Quantité demandée — {item.produit_nom}
                           </Label>
-                          <Input
+                          <NumericField
                             id={qtyId}
-                            type="number"
-                            inputMode="numeric"
-                            min={1}
-                            step={1}
-                            value={item.quantite}
-                            onChange={(e) => setQuantity(item.produit_id, e.target.value)}
-                            className="h-11 w-20 text-center tabular-nums sm:h-9"
+                            mode="integer"
+                            value={item.quantite.trim() === '' ? Number.NaN : Number(item.quantite)}
+                            onValueChange={(v) => setQuantity(item.produit_id, Number.isNaN(v) ? '' : String(v))}
+                            className="h-11 w-20 text-center sm:h-9"
                           />
                           <Button
                             type="button"

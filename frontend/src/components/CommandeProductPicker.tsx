@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { MoneyInput } from '@/components/ui/money-input';
+import { NumericField } from '@/components/NumericField';
 import { Money } from '@/components/ui/money';
 import { DocumentCode } from '@/components/ui/document-code';
 import { RequiredMark } from '@/components/ui/required-mark';
@@ -674,15 +675,13 @@ export function CommandeLinesEditor({ idPrefix, lignes, onChange, error }: Comma
   const remove = (index: number) => onChange(lignes.filter((_, i) => i !== index));
 
   const quantityInput = (ligne: CommandeLigneDraft, index: number, mobile = false) => (
-    <Input
-      type="number"
-      inputMode="numeric"
-      min={1}
-      step={1}
+    <NumericField
+      mode="integer"
       value={ligne.quantite}
-      onChange={(e) => update(index, { quantite: Math.max(1, parseInt(e.target.value, 10) || 1) })}
+      onValueChange={(v) => update(index, { quantite: Math.max(1, Number.isFinite(v) ? v : 1) })}
       aria-label={`Quantité — ${ligne.produit_nom}`}
-      className={cn('text-right tabular-nums', mobile ? 'h-11 w-24' : 'ms-auto w-20')}
+      containerClassName={cn(mobile ? 'w-24' : 'ms-auto w-20')}
+      className={cn(mobile && 'h-11')}
     />
   );
 

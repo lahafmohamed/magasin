@@ -107,6 +107,8 @@ export interface PlancheOptions {
   apercu?: boolean;
   /** Étiquettes déjà prises sur une planche A4 entamée : on commence à `debut` (1 = première case). */
   debut?: number;
+  /** Titre du document (nom du travail dans la file d'impression). */
+  titre?: string;
 }
 
 /** Marge intérieure d'une étiquette, en mm (chaque côté). */
@@ -181,7 +183,7 @@ export function buildEtiquettesHtml(etiquettes: EtiquetteProduit[], options: Pla
 <html lang="fr">
 <head>
 <meta charset="utf-8" />
-<title>Étiquettes</title>
+<title>${escapeHtml(options.titre ?? 'Étiquettes')}</title>
 <style>
   ${page}
   * { box-sizing: border-box; }
@@ -204,4 +206,66 @@ export function buildEtiquettesHtml(etiquettes: EtiquetteProduit[], options: Pla
 /** Étiquettes à imprimer : chaque produit répété `copies` fois, dans l'ordre de la liste. */
 export function developperCopies<T extends { copies: number }>(lignes: T[]): T[] {
   return lignes.flatMap((l) => Array.from({ length: Math.max(0, Math.floor(l.copies)) }, () => l));
+}
+
+/**
+ * Grandes impressions par paquets (lot 11-E). Au-delà, le navigateur fige le
+ * poste : 1 531 étiquettes de rouleau prenaient 45 s à rendre, 2 000 en
+ * prenaient 122 (une page par étiquette) ; 500 se rendaient en 0,7 s.
+ */
+export const PAQUET_ROULEAU_MAX = 300;
+/** Planches A4 par paquet (2 000 étiquettes sur A4 se rendaient en 1 s). */
+export const PAQUET_PLANCHES_MAX = 20;
+
+export interface PaquetEtiquettes {
+  /** Numéro du paquet, à partir de 1. */
+  numero: number;
+  /** Tranche des étiquettes du paquet : `[de, a)`, indices dans la liste développée. */
+  de: number;
+  a: number;
+  /** Case de départ sur la première planche du paquet (A4) ; 1 sur rouleau. */
+  debut: number;
+  /** Planches (A4) ou étiquettes (rouleau) du paquet. */
+  feuilles: number;
+}
+
+/**
+ * Découpe `total` étiquettes en paquets imprimables sans figer le poste :
+ * 300 étiquettes au plus sur rouleau, 20 planches au plus sur A4. Sur une
+ * planche entamée, les cases déjà prises ne comptent que dans le premier
+ * paquet ; les suivants commencent à la case 1.
+ */
+export function decouperEnPaquets(total: number, format: FormatEtiquette, debut = 1): PaquetEtiquettes[] {
+  const n = Math.max(0, Math.floor(total));
+  if (n === 0) return [];
+  const f = formatEtiquette(format);
+  const paquets: PaquetEtiquettes[] = [];
+
+  if (f.support === 'rouleau') {
+    for (let de = 0; de < n; de += PAQUET_ROULEAU_MAX) {
+      const a = Math.min(n, de + PAQUET_ROULEAU_MAX);
+      paquets.push({ numero: paquets.length + 1, de, a, debut: 1, feuilles: a - de });
+    }
+    return paquets;
+  }
+
+  const parPage = f.colonnes * f.lignes;
+  const premiereCase = Math.min(Math.max(1, Math.floor(debut)), parPage);
+  const capacite = PAQUET_PLANCHES_MAX * parPage;
+  let de = 0;
+  let caseDepart = premiereCase;
+  while (de < n) {
+    const place = capacite - (caseDepart - 1);
+    const a = Math.min(n, de + place);
+    paquets.push({
+      numero: paquets.length + 1,
+      de,
+      a,
+      debut: caseDepart,
+      feuilles: Math.ceil((a - de + caseDepart - 1) / parPage),
+    });
+    de = a;
+    caseDepart = 1;
+  }
+  return paquets;
 }
