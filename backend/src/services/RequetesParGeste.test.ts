@@ -110,6 +110,7 @@ describe('Requêtes par geste (W2) : 1, 5 et 20 lignes', () => {
       const lignes = Object.entries(mesures).map(
         ([geste, m]) => `${geste.padEnd(28)} ${TAILLES.map((t) => String(m[t] ?? '—').padStart(5)).join(' ')}`
       );
+      // eslint-disable-next-line no-console -- tableau de mesure lu dans la sortie du test
       console.log(['Requêtes par geste       1 ligne  5   20', ...lignes].join('\n'));
       await pool.query('UPDATE employes SET actif = false WHERE matricule LIKE $1', [`RPG-${suffix}-%`]);
       // Les factures du test ne restent pas dues : un autre fichier compte les débiteurs.
