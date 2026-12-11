@@ -583,19 +583,22 @@ export class CreditNoteService {
       // Lot 05-B (D1) : déduit d'office de la facture d'origine.
       const { montant: montantImpute, avoir } = await imputerSurOrigine(client, avoirId, { userId, req });
 
-      await client.query('COMMIT');
-
-      // Audit log
+      // Trace dans la transaction : un ROLLBACK l'efface avec l'avoir.
       if (userId) {
-        await AuditService.noter({
+        await AuditService.trace(client, {
           userId: userId,
           action: 'create_from_retour',
           table: 'factures_avoir',
           recordId: avoirId,
+          documentNumero: avoir.numero_avoir,
+          montant: avoir.total,
+          magasinId: avoir.magasin_id != null ? Number(avoir.magasin_id) : null,
           req,
-          apres: { retour_id, numero_avoir: avoir.numero_avoir },
+          apres: { retour_id, numero_avoir: avoir.numero_avoir, total: avoir.total, montant_impute: montantImpute },
         });
       }
+
+      await client.query('COMMIT');
 
       logger.info({ avoirId, retour_id, montantImpute }, 'Credit note created from return');
       return {
@@ -791,19 +794,23 @@ export class CreditNoteService {
       // Lot 05-B (D1) : déduit d'office de la facture d'origine.
       const { montant: montantImpute, avoir } = await imputerSurOrigine(client, avoirId, { userId: cree_par ?? null, req });
 
-      await client.query('COMMIT');
-
-      // Audit log
+      // Trace dans la transaction : un ROLLBACK l'efface avec l'avoir.
       if (cree_par) {
-        await AuditService.noter({
+        await AuditService.trace(client, {
           userId: cree_par,
           action: 'create',
           table: 'factures_avoir',
           recordId: avoirId,
+          documentNumero: numeroAvoir,
+          montant: total,
+          motif: notes || null,
+          magasinId: avoir.magasin_id != null ? Number(avoir.magasin_id) : null,
           req,
-          apres: { numero_avoir: numeroAvoir, tiers_id, total },
+          apres: { numero_avoir: numeroAvoir, tiers_id, total, montant_impute: montantImpute },
         });
       }
+
+      await client.query('COMMIT');
 
       logger.info({ avoirId, numero_avoir: numeroAvoir, montantImpute }, 'Manual credit note created');
       return {
