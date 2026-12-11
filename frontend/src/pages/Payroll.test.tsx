@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import Payroll from './Payroll';
 import { ConfirmProvider } from '@/components/ui/confirm-dialog';
-import { payrollService } from '../services/api';
+import { payrollService, type PayrollRun } from '../services/api';
 
 vi.mock('../services/api', () => ({
   payrollService: {
@@ -32,7 +32,7 @@ vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }));
 
-const RUN_VALIDE = {
+const RUN_VALIDE: PayrollRun = {
   id: 1,
   numero: 'PAIE-2026-0001',
   periode: '2026-09',
@@ -45,12 +45,19 @@ const RUN_VALIDE = {
   total_deductions: '0',
   total_cnps: '91350',
   total_its: '74100',
+  total_charges_patronales: '0',
   total_net: '1284550',
   nb_bulletins: '6',
   notes: null,
+  cree_par: 1,
+  valide_par: 1,
+  date_validation: '2026-10-01T09:00:00.000Z',
+  date_paiement: null,
+  created_at: '2026-10-01T08:00:00.000Z',
+  updated_at: '2026-10-01T09:00:00.000Z',
 };
 
-const RUN_BROUILLON = { ...RUN_VALIDE, id: 2, numero: 'PAIE-2026-0002', periode: '2026-10', statut: 'brouillon' };
+const RUN_BROUILLON: PayrollRun = { ...RUN_VALIDE, id: 2, numero: 'PAIE-2026-0002', periode: '2026-10', statut: 'brouillon' };
 
 function renderPage() {
   return render(
@@ -68,7 +75,7 @@ describe('Payroll', () => {
     auth.role = 'admin';
     vi.mocked(payrollService.getAll).mockResolvedValue({
       data: [RUN_VALIDE, RUN_BROUILLON],
-      pagination: { total: 2, totalPages: 1 },
+      pagination: { page: 1, limit: 100, total: 2, totalPages: 1 },
     });
     vi.mocked(payrollService.getById).mockResolvedValue({ ...RUN_VALIDE, payslips: [] });
   });

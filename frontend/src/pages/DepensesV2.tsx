@@ -32,7 +32,7 @@ import { DataCard, DataCardRow, ResponsiveTable } from '@/components/ui/responsi
 import { Pagination } from '@/components/ui/pagination';
 import { ListSkeleton, TableSkeleton } from '@/components/ui/skeleton';
 import { Spinner } from '@/components/ui/loading';
-import { caisseService, depenseService } from '@/services/api';
+import { caisseService, depenseService, type CategorieDepense, type Depense } from '@/services/api';
 import { useRouteAccess } from '@/hooks/useRouteAccess';
 import { useSearchParamsPatch } from '@/hooks/useUrlState';
 import { getErrorCode, getErrorMessage } from '@/utils/errors';
@@ -48,27 +48,6 @@ interface Magasin {
   id: number;
   code: string;
   nom: string;
-}
-
-interface CategorieDepense {
-  id: number;
-  code: string;
-  nom: string;
-}
-
-interface Depense {
-  id: number;
-  numero_depense: string;
-  magasin_id: number;
-  magasin_nom?: string;
-  categorie_nom: string | null;
-  montant: number | string;
-  methode_paiement: string;
-  date_depense: string;
-  description: string;
-  beneficiaire_libre: string | null;
-  fournisseur_nom: string | null;
-  session_caisse_id: number | null;
 }
 
 /** Date du jour en heure LOCALE (YYYY-MM-DD) — toISOString() renverrait la date UTC. */
@@ -97,7 +76,7 @@ function nouvelleCleSaisie(): string {
   return c?.randomUUID ? `dep-${c.randomUUID()}` : `dep-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-function MethodTag({ method }: { method: string }) {
+function MethodTag({ method }: { method: string | null }) {
   return <Tag hue={paymentMethodHue(method)}>{formatPaymentMethod(method)}</Tag>;
 }
 
@@ -167,7 +146,7 @@ export default function DepensesV2() {
     setCategoriesLoading(true);
     setCategoriesError(null);
     try {
-      setCategories((await depenseService.getCategories()) as CategorieDepense[]);
+      setCategories(await depenseService.getCategories());
     } catch (err) {
       setCategoriesError(err);
     } finally {
@@ -201,7 +180,7 @@ export default function DepensesV2() {
         date_fin: dateFin || undefined,
       });
       if (req !== listReq.current) return;
-      const rows = (res.data ?? []) as Depense[];
+      const rows = res.data ?? [];
       setDepenses(rows);
       setTotal(res.pagination?.total ?? rows.length);
       setTotalPages(res.pagination?.totalPages ?? 1);
