@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import pool from '../db/connection';
-import { AuditService } from './AuditService';
+import { AuditService, champsChanges } from './AuditService';
 import { logger } from '../utils/logger';
 import { businessError } from '../utils/errors';
 import { caisseMagasinService } from './CaisseMagasinService';
@@ -237,19 +237,23 @@ export class DepenseServiceV2 {
         [mouvementCaisseId, depenseId]
       );
 
-      await client.query('COMMIT');
-
-      // Audit log
+      // Trace dans la transaction : un ROLLBACK l'efface avec la dépense.
       if (cree_par) {
-        await AuditService.noter({
+        await AuditService.trace(client, {
           userId: cree_par,
           action: 'create',
           table: 'depenses',
           recordId: depenseId,
+          documentNumero: numeroDepense,
+          montant: Number(montant),
+          motif: description || null,
+          magasinId: Number(magasin_id),
           req: input.req,
-          apres: { numero_depense: numeroDepense, montant, categorie_id, magasin_id },
+          apres: { numero_depense: numeroDepense, montant, categorie_id, magasin_id, methode_paiement },
         });
       }
+
+      await client.query('COMMIT');
 
       logger.info({ depenseId, numeroDepense, mouvementCaisseId }, 'Dépense créée');
       
@@ -416,18 +420,41 @@ export class DepenseServiceV2 {
         );
       }
 
-      await client.query('COMMIT');
-
-      // Audit log
-      if (input.modifie_par) {
-        await AuditService.noter({
-          userId: input.modifie_par,
-          action: 'update',
-          table: 'depenses',
-          recordId: id,
-          apres: input,
-        });
+      // Trace dans la transaction : seuls les champs envoyés et changés.
+      // L'auteur est celui qui modifie (le contrôleur n'envoie pas
+      // `modifie_par` : la modification n'était jamais tracée).
+      const auteur = input.modifie_par ?? userId;
+      if (auteur) {
+        const avantDepense: Record<string, unknown> = {
+          categorie_id: existing.categorie_id,
+          montant: existing.montant,
+          methode_paiement: existing.methode_paiement,
+          date_depense: existing.jour_depense,
+          description: existing.description,
+          beneficiaire_libre: existing.beneficiaire_libre,
+          fournisseur_id: existing.tiers_id,
+          justificatif_url: existing.justificatif_url,
+        };
+        const envoyes = Object.keys(avantDepense).filter(
+          (c) => (input as unknown as Record<string, unknown>)[c] !== undefined
+        );
+        const changes = champsChanges(avantDepense, input, envoyes);
+        if (changes) {
+          await AuditService.trace(client, {
+            userId: auteur,
+            action: 'update',
+            table: 'depenses',
+            recordId: id,
+            documentNumero: existing.numero_depense,
+            montant: newMontant,
+            magasinId: existing.magasin_id != null ? Number(existing.magasin_id) : null,
+            avant: changes.avant,
+            apres: changes.apres,
+          });
+        }
       }
+
+      await client.query('COMMIT');
 
       logger.info({ depenseId: id }, 'Dépense mise à jour');
       return { id };
@@ -507,16 +534,26 @@ export class DepenseServiceV2 {
         [id]
       );
 
-      await client.query('COMMIT');
-
-      // Audit log
-      await AuditService.noter({
+      // Trace dans la transaction, avec ce qu'était la dépense.
+      await AuditService.trace(client, {
         userId: userId,
         action: 'delete',
         table: 'depenses',
         recordId: id,
+        documentNumero: expense.numero_depense,
+        montant: parseFloat(expense.montant),
+        magasinId: expense.magasin_id != null ? Number(expense.magasin_id) : null,
+        avant: {
+          numero_depense: expense.numero_depense,
+          montant: expense.montant,
+          methode_paiement: expense.methode_paiement,
+          categorie_id: expense.categorie_id,
+          date_depense: expense.jour_depense,
+        },
         req,
       });
+
+      await client.query('COMMIT');
 
       logger.info({ depenseId: id }, 'Dépense supprimée');
     } catch (error) {

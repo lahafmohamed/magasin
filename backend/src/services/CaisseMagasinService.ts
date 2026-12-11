@@ -502,14 +502,15 @@ export class CaisseMagasinService {
         ]
       );
 
-      await client.query('COMMIT');
-
-      // Audit log
-      await AuditService.noter({
+      // Trace dans la transaction : un ROLLBACK l'efface avec la session.
+      await AuditService.trace(client, {
         userId: input.user_id,
         action: 'create',
         table: 'sessions_caisse',
         recordId: rows[0].id,
+        montant: fondInitial,
+        motif: ecartOuverture ? motif : null,
+        magasinId: Number(input.magasin_id),
         apres: {
           magasin_id: input.magasin_id,
           fond_initial: input.fond_initial,
@@ -518,6 +519,8 @@ export class CaisseMagasinService {
           motif_ecart_ouverture: ecartOuverture ? motif : null,
         },
       });
+
+      await client.query('COMMIT');
 
       logger.info({ sessionId: rows[0].id, magasinId: input.magasin_id }, 'Session caisse ouverte');
 
@@ -831,13 +834,17 @@ export class CaisseMagasinService {
         ]
       );
 
-      await client.query('COMMIT');
-
-      await AuditService.noter({
+      // Trace dans la transaction ; un renvoi de la même clé de clôture est
+      // rendu plus haut (`clotureParCle`), sans seconde trace.
+      await AuditService.trace(client, {
         userId: input.user_id,
         action: 'update',
         table: 'sessions_caisse',
         recordId: input.session_id,
+        montant: Number(input.fond_final_compte),
+        motif: input.commentaire_cloture?.trim() || null,
+        magasinId: Number(session.magasin_id),
+        avant: { statut: 'ouverte' },
         apres: {
           statut: 'cloturee',
           ecart,
@@ -847,6 +854,8 @@ export class CaisseMagasinService {
           remis_a: remis > 0 ? remisA : null,
         },
       });
+
+      await client.query('COMMIT');
 
       logger.info({ sessionId: input.session_id, ecart, expectedCash }, 'Session caisse clôturée');
 

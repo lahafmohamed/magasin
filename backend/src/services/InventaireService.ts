@@ -416,16 +416,19 @@ export class InventaireService {
         [id, input.location_id, categorie]
       );
 
-      await client.query('COMMIT');
-
-      await AuditService.noter({
+      // Trace dans la transaction : un ROLLBACK l'efface avec l'inventaire.
+      await AuditService.trace(client, {
         userId: input.cree_par,
         action: 'create',
         table: 'inventaires',
         recordId: id,
+        documentNumero: numero,
+        magasinId: await magasinDeLocation(client, input.location_id),
         req: input.req,
         apres: { numero, location_id: input.location_id, categorie, nb_lignes: rowCount ?? 0 },
       });
+
+      await client.query('COMMIT');
       logger.info({ inventaireId: id, numero }, 'Inventaire ouvert');
 
       return { id, numero, nb_lignes: rowCount ?? 0 };
@@ -897,19 +900,25 @@ export class InventaireService {
   /** Annule un inventaire en cours. Aucun stock n'a bougé : simple changement d'état. */
   async annuler(id: number, userId?: number, req?: Request): Promise<void> {
     const { rows } = await pool.query(
-      `UPDATE inventaires SET statut = 'annule' WHERE id = $1 AND statut = 'en_cours' RETURNING id`,
+      `UPDATE inventaires SET statut = 'annule' WHERE id = $1 AND statut = 'en_cours' RETURNING id, numero, location_id`,
       [id]
     );
     if (!rows[0]) {
       const { rows: existe } = await pool.query('SELECT 1 FROM inventaires WHERE id = $1', [id]);
       throw existe[0] ? businessError(409, CLOTURE, 'INVENTAIRE_CLOTURE') : businessError(404, INTROUVABLE);
     }
+    // Reste écrit après coup : ce geste n'a ni transaction ni connexion à lui
+    // (une seule requête sur le pool) ; aucun stock ni argent ne bouge.
     await AuditService.noter({
       userId: userId,
       action: 'cancel',
       table: 'inventaires',
       recordId: id,
+      documentNumero: rows[0].numero,
+      magasinId: await magasinDeLocation(pool, rows[0].location_id),
       req,
+      avant: { statut: 'en_cours' },
+      apres: { statut: 'annule' },
     });
     logger.info({ inventaireId: id }, 'Inventaire annulé');
   }
