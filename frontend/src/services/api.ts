@@ -1300,8 +1300,56 @@ export const factureFournisseurService = {
 // Lot 22-A : `generalLedgerService` retiré avec l'écran Comptabilité.
 
 // ========== EMPLOYES ==========
+/**
+ * Ligne `employes` (`EmployeService`). Les NUMERIC arrivent en chaînes ; les
+ * dates en chaînes ISO. `username` (compte lié) n'est servi que par la liste et
+ * le détail, pas par la création ni la modification (`RETURNING *`).
+ */
+export interface Employe {
+  id: number;
+  utilisateur_id: number | null;
+  username?: string | null;
+  matricule: string;
+  nom_complet: string;
+  poste: string | null;
+  departement: string | null;
+  date_embauche: string;
+  date_naissance: string | null;
+  telephone: string | null;
+  email: string | null;
+  adresse: string | null;
+  salaire_base: string | null;
+  commission_taux: string | null;
+  actif: boolean;
+  created_at: string;
+  updated_at?: string;
+}
+
+/** `GET /employes/:id/commission-summary` : COUNT et SUM PostgreSQL, donc des chaînes. */
+export interface EmployeCommissionResume {
+  total_ventes: string;
+  total_montant_ventes: string;
+  total_commissions: string;
+  commissions_en_attente: string;
+  commissions_payees: string;
+}
+
+/** Une ligne `commissions_ventes` (+ numéro de sa facture), `GET /employes/:id/commissions`. */
+export interface EmployeCommission {
+  id: number;
+  employe_id: number;
+  facture_id: number;
+  numero_facture: string | null;
+  montant_vente: string;
+  taux_commission: string;
+  montant_commission: string;
+  date_vente: string;
+  statut: 'en_attente' | 'validee' | 'payee' | null;
+  created_at: string;
+}
+
 export const employeService = {
-  getAll: async (search?: string, departement?: string, actif?: boolean, page = 1, limit = 20, sort?: string, order?: string): Promise<any> => {
+  getAll: async (search?: string, departement?: string, actif?: boolean, page = 1, limit = 20, sort?: string, order?: string): Promise<Page<Employe>> => {
     const params = new URLSearchParams();
     if (search) params.append('search', search);
     if (departement) params.append('departement', departement);
@@ -1326,7 +1374,7 @@ export const employeService = {
     adresse?: string;
     salaire_base?: number;
     commission_taux?: number;
-  }): Promise<any> => {
+  }): Promise<Employe> => {
     const { data } = await api.post('/employes', employe);
     return data;
   },
@@ -1344,7 +1392,7 @@ export const employeService = {
     salaire_base: number;
     commission_taux: number;
     actif: boolean;
-  }>): Promise<any> => {
+  }>): Promise<Employe> => {
     const { data } = await api.put(`/employes/${id}`, employe);
     return data;
   },
@@ -1354,14 +1402,14 @@ export const employeService = {
    * `trg_commission_vente` (migration 100) à chaque facture émise ; celles dont
    * la facture a été annulée ou supprimée sont exclues côté serveur.
    */
-  getCommissions: async (employeId: number, dateDebut: string, dateFin: string): Promise<any> => {
+  getCommissions: async (employeId: number, dateDebut: string, dateFin: string): Promise<EmployeCommission[]> => {
     const { data } = await api.get(`/employes/${employeId}/commissions`, {
       params: { date_debut: dateDebut, date_fin: dateFin }
     });
     return data;
   },
 
-  getCommissionSummary: async (employeId: number, dateDebut: string, dateFin: string): Promise<any> => {
+  getCommissionSummary: async (employeId: number, dateDebut: string, dateFin: string): Promise<EmployeCommissionResume> => {
     const { data } = await api.get(`/employes/${employeId}/commission-summary`, {
       params: { date_debut: dateDebut, date_fin: dateFin }
     });
@@ -1371,30 +1419,117 @@ export const employeService = {
 
 
 // ========== PAYROLL (PAIE) ==========
+export type PayrollRunStatut = 'brouillon' | 'valide' | 'paye' | 'annule';
+
+/** Ligne `payroll_runs` (`PayrollService`). NUMERIC en chaînes. */
+export interface PayrollRun {
+  id: number;
+  numero: string;
+  periode: string;
+  date_debut: string;
+  date_fin: string;
+  statut: PayrollRunStatut;
+  total_brut: string;
+  total_commissions: string;
+  total_primes: string;
+  total_deductions: string;
+  total_cnps: string;
+  total_its: string;
+  total_charges_patronales: string;
+  total_net: string;
+  notes: string | null;
+  cree_par: number | null;
+  valide_par: number | null;
+  date_validation: string | null;
+  date_paiement: string | null;
+  created_at: string;
+  updated_at: string;
+  /** Liste seulement (`COUNT` PostgreSQL, donc une chaîne). */
+  nb_bulletins?: string;
+}
+
+/** Un bulletin du cycle (`payslips` + nom, matricule et poste de l'employé). */
+export interface Payslip {
+  id: number;
+  payroll_run_id: number;
+  employe_id: number;
+  nom_complet: string;
+  matricule: string;
+  poste: string | null;
+  salaire_base: string;
+  commissions: string;
+  primes: string;
+  deductions: string;
+  retenue_cnps: string;
+  retenue_its: string;
+  cotisations_patronales: string;
+  salaire_brut: string;
+  salaire_net: string;
+  statut: 'en_attente' | 'paye';
+  methode_paiement: string | null;
+  date_paiement: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Cycle avec ses bulletins : `GET /payroll/:id` et la réponse de chaque geste sur un cycle. */
+export interface PayrollRunDetail extends PayrollRun {
+  payslips: Payslip[];
+}
+
+/** Cotisation (CNPS…) : taux en FRACTION (0,063), NUMERIC en chaînes. */
+export interface PayrollCotisation {
+  id: number;
+  code: string;
+  libelle: string;
+  taux_salarial: string;
+  taux_patronal: string;
+  plafond: string | null;
+  actif: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+/** Tranche du barème ITS : bornes en FCFA, taux en fraction. */
+export interface PayrollBareme {
+  id: number;
+  ordre: number;
+  tranche_min: string;
+  tranche_max: string | null;
+  taux: string;
+  actif: boolean;
+}
+
+export interface PayrollConfig {
+  cotisations: PayrollCotisation[];
+  baremes: PayrollBareme[];
+}
+
 export const payrollService = {
-  getAll: async (page = 1, limit = 20): Promise<any> => {
+  getAll: async (page = 1, limit = 20): Promise<Page<PayrollRun>> => {
     const { data } = await api.get(`/payroll?page=${page}&limit=${limit}`);
     return data;
   },
 
-  getById: async (id: number): Promise<any> => {
+  getById: async (id: number): Promise<PayrollRunDetail> => {
     const { data } = await api.get(`/payroll/${id}`);
     return data;
   },
-  create: async (periode: string, notes?: string): Promise<any> => {
+  create: async (periode: string, notes?: string): Promise<PayrollRunDetail> => {
     const { data } = await api.post('/payroll', { periode, notes });
     return data;
   },
 
-  validate: async (id: number): Promise<any> => {
+  validate: async (id: number): Promise<PayrollRunDetail> => {
     const { data } = await api.post(`/payroll/${id}/valider`);
     return data;
   },
-  markPaid: async (id: number, methode_paiement?: string): Promise<any> => {
+  markPaid: async (id: number, methode_paiement?: string): Promise<PayrollRunDetail> => {
     const { data } = await api.post(`/payroll/${id}/payer`, { methode_paiement });
     return data;
   },
-  cancel: async (id: number): Promise<any> => {
+  cancel: async (id: number): Promise<PayrollRunDetail> => {
     const { data } = await api.post(`/payroll/${id}/annuler`);
     return data;
   },
@@ -1405,11 +1540,11 @@ export const payrollService = {
     const response = await api.get(`/payroll/payslips/${payslipId}/pdf`, { responseType: 'blob' });
     return response.data;
   },
-  getConfig: async (): Promise<any> => {
+  getConfig: async (): Promise<PayrollConfig> => {
     const { data } = await api.get('/payroll/config');
     return data?.data ?? data;
   },
-  updateCotisation: async (id: number, payload: { taux_salarial?: number; taux_patronal?: number; plafond?: number | null; actif?: boolean }): Promise<any> => {
+  updateCotisation: async (id: number, payload: { taux_salarial?: number; taux_patronal?: number; plafond?: number | null; actif?: boolean }): Promise<PayrollCotisation> => {
     const { data } = await api.put(`/payroll/config/cotisations/${id}`, payload);
     return data?.data ?? data;
   },
@@ -1425,11 +1560,11 @@ export const payrollService = {
     taux_patronal: number;
     plafond?: number | null;
     actif?: boolean;
-  }): Promise<any> => {
+  }): Promise<PayrollCotisation> => {
     const { data } = await api.post('/payroll/config/cotisations', payload);
     return data?.data ?? data;
   },
-  replaceBaremes: async (baremes: { tranche_min: number; tranche_max: number | null; taux: number }[]): Promise<any> => {
+  replaceBaremes: async (baremes: { tranche_min: number; tranche_max: number | null; taux: number }[]): Promise<PayrollBareme[]> => {
     const { data } = await api.put('/payroll/config/baremes', { baremes });
     return data?.data ?? data;
   },
@@ -2141,8 +2276,85 @@ export const demandeService = {
 };
 
 // ========== ADMIN USER MANAGEMENT ==========
+/** Emplacement affecté à un compte (lot 13-C), tel que `GET /admin/users` le rend. */
+export interface AdminUserLocation {
+  id: number;
+  nom: string;
+  type: string;
+  est_defaut: boolean;
+}
+
+/** Compte de `GET /admin/users` (`AdminUserService.getAllUsers`). */
+export interface AdminUser {
+  id: number;
+  username: string;
+  email: string | null;
+  nom_complet: string | null;
+  actif: boolean;
+  created_at: string;
+  role_id: number;
+  /** Nom du rôle (`roles.nom` ; `role_id` est NOT NULL avec sa clé étrangère). */
+  role: string;
+  /** `json_agg` : `null` quand le compte n'a aucun emplacement. */
+  locations: AdminUserLocation[] | null;
+  /** Lot 13-C : emplacement par défaut, parmi les emplacements cochés. */
+  location_defaut_id: number | null;
+}
+
+/**
+ * `GET /admin/users` : la pagination de ce contrôleur porte `pages`, pas
+ * `totalPages` comme les autres listes (`AdminUserController.getUsers`).
+ */
+export interface AdminUserPage {
+  data: AdminUser[];
+  pagination: { page: number; limit: number; total: number; pages: number };
+}
+
+export interface AdminRole {
+  id: number;
+  nom: string;
+  description: string | null;
+  is_system: boolean | null;
+}
+
+/** Corps de `POST /admin/users` (`adminCreateUserSchema`). */
+export interface AdminUserCreatePayload {
+  username: string;
+  password: string;
+  role_id: number;
+  email?: string;
+  nom_complet?: string;
+  location_ids?: number[];
+  location_defaut_id?: number | null;
+}
+
+/** Corps de `PUT /admin/users/:id` (`adminUpdateUserSchema`) : sans `password`, il ne change pas. */
+export interface AdminUserUpdatePayload {
+  email?: string;
+  nom_complet?: string;
+  role_id?: number;
+  actif?: boolean;
+  password?: string;
+  location_ids?: number[];
+  location_defaut_id?: number | null;
+}
+
+/** Compte créé : la ligne `utilisateurs` sans `password_hash`. */
+export interface AdminUserCree {
+  id: number;
+  username: string;
+  email: string | null;
+  nom_complet: string | null;
+  actif: boolean;
+  role_id: number;
+  must_change_password: boolean;
+  dernier_login: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export const adminUserService = {
-  getAll: async (page = 1, limit = 20): Promise<any> => {
+  getAll: async (page = 1, limit = 20): Promise<AdminUserPage> => {
     const params = new URLSearchParams();
     params.append('page', page.toString());
     params.append('limit', limit.toString());
@@ -2150,17 +2362,18 @@ export const adminUserService = {
     return data;
   },
 
-  getRoles: async (): Promise<any[]> => {
+  getRoles: async (): Promise<AdminRole[]> => {
     const { data } = await api.get('/admin/users/roles');
     return data?.data || data;
   },
 
-  create: async (user: any): Promise<any> => {
+  create: async (user: AdminUserCreatePayload): Promise<AdminUserCree> => {
     const { data } = await api.post('/admin/users', user);
     return data;
   },
 
-  update: async (id: number, user: any): Promise<any> => {
+  /** Le serveur ne renvoie pas le compte : seulement `{ success, message }`. */
+  update: async (id: number, user: AdminUserUpdatePayload): Promise<{ success: boolean; message?: string }> => {
     const { data } = await api.put(`/admin/users/${id}`, user);
     return data;
   },
@@ -2332,6 +2545,62 @@ export interface PertesRapport {
 }
 
 // ========== DÉPENSES ==========
+/** Ligne de `GET /depenses` (`DepenseServiceV2.getAll`) : `montant` y est converti en nombre. */
+export interface Depense {
+  id: number;
+  numero_depense: string;
+  location_id: number | null;
+  session_caisse_id: number | null;
+  categorie_id: number;
+  tiers_id: number | null;
+  montant: number;
+  methode_paiement: string | null;
+  date_depense: string;
+  description: string;
+  justificatif_url: string | null;
+  cree_par: number | null;
+  created_at: string;
+  updated_at: string;
+  magasin_id: number | null;
+  mouvement_caisse_id: number | null;
+  beneficiaire_libre: string | null;
+  categorie_nom: string | null;
+  magasin_nom: string | null;
+  magasin_code: string | null;
+  fournisseur_nom: string | null;
+  createur_username: string | null;
+}
+
+/** `GET /depenses/:id` : `montant` reste la chaîne NUMERIC, plus la session et le mouvement de caisse. */
+export interface DepenseDetail extends Omit<Depense, 'montant'> {
+  montant: string;
+  categorie_code: string | null;
+  session_statut: string | null;
+  session_date_ouverture: string | null;
+  session_date_cloture: string | null;
+  createur_nom: string | null;
+  date_mouvement_caisse: string | null;
+  solde_caisse_apres: string | null;
+}
+
+/** Dépense créée, ou retrouvée par sa clé de saisie (`idempotent`, lot 09-A). */
+export interface DepenseCreee {
+  id: number;
+  numero_depense: string;
+  mouvement_caisse_id?: number;
+  idempotent?: boolean;
+}
+
+export interface CategorieDepense {
+  id: number;
+  code: string;
+  nom: string;
+  description: string | null;
+  compte_comptable_id: number | null;
+  actif: boolean | null;
+  created_at: string;
+}
+
 export const depenseService = {
   /** Dépenses paginées ; un magasin non affecté à l'utilisateur répond 403. */
   getAll: async (params: {
@@ -2343,7 +2612,7 @@ export const depenseService = {
     search?: string;
     page?: number;
     limit?: number;
-  } = {}): Promise<Page<any>> => {
+  } = {}): Promise<Page<Depense>> => {
     const { data } = await api.get('/depenses', { params });
     if (Array.isArray(data)) {
       return { data, pagination: { page: 1, limit: data.length, total: data.length, totalPages: 1 } };
@@ -2351,13 +2620,13 @@ export const depenseService = {
     return data;
   },
 
-  getById: async (id: number): Promise<any> => {
+  getById: async (id: number): Promise<DepenseDetail> => {
     const { data } = await api.get(`/depenses/${id}`);
     return data;
   },
 
   /** Catégories de dépense (liste vide sur une instance neuve non initialisée). */
-  getCategories: async (): Promise<any[]> => {
+  getCategories: async (): Promise<CategorieDepense[]> => {
     const { data } = await api.get('/depenses/categories/list');
     return Array.isArray(data) ? data : [];
   },
@@ -2374,7 +2643,7 @@ export const depenseService = {
     justificatif_url?: string;
     /** Lot 09-A : une clé par formulaire ouvert, gardée après une erreur réseau. */
     cle_saisie?: string;
-  }): Promise<any> => {
+  }): Promise<DepenseCreee> => {
     const { data } = await api.post('/depenses', payload);
     return data;
   },
@@ -2388,7 +2657,7 @@ export const depenseService = {
     beneficiaire_libre: string;
     fournisseur_id: number | null;
     justificatif_url: string;
-  }>): Promise<any> => {
+  }>): Promise<{ id: number }> => {
     const { data } = await api.put(`/depenses/${id}`, payload);
     return data;
   },
@@ -2564,21 +2833,75 @@ export const auditService = {
 };
 
 // ========== COMPTABILITÉ ==========
+/** Lot 21-A : une pièce de la prévision (`LignePrevision` de `ComptabiliteService`). */
+export interface LignePrevision {
+  type: 'facture' | 'facture_fournisseur' | 'commande' | 'paie';
+  document_id: number;
+  reference: string;
+  tiers_nom: string | null;
+  echeance: string | null;
+  jour: number;
+  en_retard: boolean;
+  montant_brut: number;
+  deduit: number;
+  montant: number;
+}
+
+/** Semaine de 7 jours de l'échéancier (la dernière peut être plus courte). */
+export interface SemainePrevision {
+  debut: string;
+  fin: string;
+  date_debut: string;
+  date_fin: string;
+  encaissements: number;
+  decaissements: number;
+  solde: number;
+}
+
+/** `GET /comptabilite/tresorerie?jours=` (montants en nombres, arrondis par le serveur). */
+export interface TresoreriePrevision {
+  horizon: number;
+  aujourd_hui: string;
+  echeancier: SemainePrevision[];
+  encaissements: LignePrevision[];
+  decaissements: LignePrevision[];
+  total_encaissements: number;
+  total_decaissements: number;
+  retard_encaissements: number;
+  retard_decaissements: number;
+  a_deduire_encaissements: number;
+  a_deduire_decaissements: number;
+}
+
 export const comptabiliteService = {
-  getTresorerie: async (jours: number = 90): Promise<any> => {
+  getTresorerie: async (jours: number = 90): Promise<TresoreriePrevision> => {
     const { data } = await api.get(`/comptabilite/tresorerie?jours=${jours}`);
     return data?.data || data;
   },
 };
 
 // ========== ATTACHMENTS ==========
+/** Pièce jointe, sans son contenu (`AttachmentService`). */
+export interface Attachment {
+  id: number;
+  entity_type: string;
+  entity_id: number;
+  filename: string;
+  mime_type: string;
+  taille: number;
+  cree_par: number | null;
+  created_at: string;
+  /** Liste seulement. */
+  cree_par_nom?: string | null;
+}
+
 export const attachmentService = {
-  list: async (entity_type: string, entity_id: number): Promise<any[]> => {
+  list: async (entity_type: string, entity_id: number): Promise<Attachment[]> => {
     const { data } = await api.get('/attachments', { params: { entity_type, entity_id } });
     return data?.data ?? data ?? [];
   },
 
-  upload: async (entity_type: string, entity_id: number, file: File): Promise<any> => {
+  upload: async (entity_type: string, entity_id: number, file: File): Promise<Attachment> => {
     const contenu_base64 = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result));

@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Percent, Plus, Save, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { payrollService, factureFournisseurService } from '@/services/api';
+import {
+  payrollService,
+  factureFournisseurService,
+  type PayrollBareme,
+  type PayrollConfig,
+  type PayrollCotisation,
+} from '@/services/api';
 import { getErrorMessage } from '@/utils/errors';
 import { PageShell } from '@/components/ui/page-shell';
 import { Button } from '@/components/ui/button';
@@ -47,23 +53,6 @@ interface BaremeRow {
   taux: string;
 }
 
-interface ApiCotisation {
-  id: number;
-  code: string;
-  libelle: string;
-  taux_salarial: number | string;
-  taux_patronal: number | string;
-  plafond: number | string | null;
-  actif: boolean;
-}
-
-interface ApiBareme {
-  id?: number;
-  tranche_min: number | string;
-  tranche_max: number | string | null;
-  taux: number | string;
-}
-
 interface MatchConfig {
   qte_tolerance_pct: number;
   prix_tolerance_pct: number;
@@ -91,7 +80,7 @@ const toDigits = (v: number | string | null | undefined) => {
 let baremeSeq = 0;
 const newKey = () => `tranche-${++baremeSeq}`;
 
-const toCotisationRow = (c: ApiCotisation): CotisationRow => ({
+const toCotisationRow = (c: PayrollCotisation): CotisationRow => ({
   id: c.id,
   code: c.code,
   libelle: c.libelle,
@@ -101,7 +90,7 @@ const toCotisationRow = (c: ApiCotisation): CotisationRow => ({
   actif: c.actif,
 });
 
-const toBaremeRow = (b: ApiBareme): BaremeRow => ({
+const toBaremeRow = (b: PayrollBareme): BaremeRow => ({
   key: newKey(),
   min: toDigits(b.tranche_min),
   max: toDigits(b.tranche_max),
@@ -153,10 +142,11 @@ export default function ParametresFinance() {
     setLoading(true);
     setError(null);
     try {
-      const [cfg, mc] = (await Promise.all([payrollService.getConfig(), factureFournisseurService.getMatchConfig()])) as [
-        { cotisations?: ApiCotisation[]; baremes?: ApiBareme[] } | null,
-        MatchConfig | null,
-      ];
+      // `getMatchConfig` n'est pas encore typé (service des factures fournisseur) : la forme est dite ici.
+      const [cfg, mc]: [PayrollConfig | null, MatchConfig | null] = await Promise.all([
+        payrollService.getConfig(),
+        factureFournisseurService.getMatchConfig(),
+      ]);
       setCotisations((cfg?.cotisations ?? []).map(toCotisationRow));
       setBaremes((cfg?.baremes ?? []).map(toBaremeRow));
       setMatch(

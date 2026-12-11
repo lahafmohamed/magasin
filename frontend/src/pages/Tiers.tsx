@@ -325,7 +325,7 @@ export default function TiersPage() {
         const pages = Array.isArray(res) ? 1 : res?.pagination?.totalPages ?? 1;
         if (p >= pages || rows.length === 0) break;
       }
-      exportToExcel(
+      await exportToExcel(
         all.map((t) => ({
           code: t.code,
           raison_sociale: t.raison_sociale,

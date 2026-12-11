@@ -77,6 +77,23 @@ describe('Nouvelle demande de réapprovisionnement', () => {
     expect(await screen.findByText('Fiche de la demande')).toBeInTheDocument();
   });
 
+  it('envoie la quantité saisie au clavier (champ texte numérique, plus de type="number")', async () => {
+    renderNew();
+    fireEvent.click(await screen.findByRole('button', { name: 'Ajouter Souris sans fil à la demande' }));
+    const qty = screen.getByRole('textbox', { name: /Quantité demandée — Souris sans fil/ });
+    expect(qty).toHaveAttribute('inputmode', 'numeric');
+    fireEvent.focus(qty);
+    fireEvent.change(qty, { target: { value: '' } });
+    fireEvent.change(qty, { target: { value: '4' } });
+    fireEvent.blur(qty);
+    fireEvent.click(screen.getByRole('button', { name: 'Enregistrer le brouillon' }));
+    await waitFor(() =>
+      expect(demandeService.create).toHaveBeenCalledWith(
+        expect.objectContaining({ lignes: [{ produit_id: 101, quantite_demandee: 4, notes: undefined }] })
+      )
+    );
+  });
+
   it('sends the notes with the request', async () => {
     renderNew();
     fireEvent.click(await screen.findByRole('button', { name: 'Ajouter Souris sans fil à la demande' }));

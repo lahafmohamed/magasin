@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { LogOut, MapPin, MoreHorizontal, Pencil, Plus, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
-import { adminUserService, stockLocationService } from '../services/api';
+import {
+  adminUserService,
+  stockLocationService,
+  type AdminRole as Role,
+  type AdminUser as User,
+} from '../services/api';
 import { iconForPath } from '@/config/routeAccess';
 import { PageShell } from '@/components/ui/page-shell';
 import { Button } from '@/components/ui/button';
@@ -32,27 +37,6 @@ import { StatusBadge } from '@/components/StatusBadge';
 import { getErrorMessage } from '@/utils/errors';
 import { formatLocationType, formatRole } from '@/utils/roles';
 import { formatNumber } from '@/utils/format';
-
-interface User {
-  id: number;
-  username: string;
-  email: string | null;
-  nom_complet: string | null;
-  role: string;
-  role_id: number;
-  actif: boolean;
-  locations: { id: number; nom: string; type: string; est_defaut?: boolean }[] | null;
-  /** Lot 13-C : emplacement par défaut, parmi les emplacements cochés. */
-  location_defaut_id?: number | null;
-  created_at: string;
-}
-
-interface Role {
-  id: number;
-  nom: string;
-  description: string;
-  is_system: boolean;
-}
 
 interface Location {
   id: number;
@@ -112,8 +96,8 @@ export default function UserManagement() {
         adminUserService.getRoles(),
         stockLocationService.getAll(),
       ]);
-      setUsers(asArray<User>(usersRes));
-      setRoles(asArray<Role>(rolesRes));
+      setUsers(usersRes.data ?? []);
+      setRoles(rolesRes);
       setLocations(asArray<Location>(locationsRes));
     } catch (err) {
       // Échec affiché comme tel (« Réessayer »), jamais comme « Aucun utilisateur ».
@@ -222,7 +206,7 @@ export default function UserManagement() {
 
     setSubmitting(true);
     try {
-      const payload: Record<string, unknown> = {
+      const payload = {
         ...formData,
         username,
         email,
@@ -230,8 +214,9 @@ export default function UserManagement() {
         role_id: roleId,
       };
       if (editingUser) {
-        if (!payload.password) delete payload.password;
-        await adminUserService.update(editingUser.id, payload);
+        // Sans mot de passe saisi, il n'est pas envoyé : le serveur garde l'ancien.
+        const { password, ...sansMotDePasse } = payload;
+        await adminUserService.update(editingUser.id, password ? payload : sansMotDePasse);
         toast.success('Utilisateur modifié');
       } else {
         await adminUserService.create(payload);

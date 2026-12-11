@@ -2,7 +2,12 @@ import { useCallback, useEffect, useState, type MouseEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { CheckCircle2, FileDown, Plus, Trash2, Wallet, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
-import { payrollService } from '../services/api';
+import {
+  payrollService,
+  type PayrollRun,
+  type PayrollRunDetail,
+  type PayrollRunStatut,
+} from '../services/api';
 import { useAuth } from '@/lib/AuthContext';
 import { useRouteAccess } from '@/hooks/useRouteAccess';
 import { PageShell } from '@/components/ui/page-shell';
@@ -32,50 +37,8 @@ import { formatCurrency, formatDate, formatMonthYear, formatNumber, toNumber } f
 import { PAYMENT_METHOD_OPTIONS } from '@/utils/paymentMethod';
 import { getErrorMessage } from '@/utils/errors';
 
-type RunStatut = 'brouillon' | 'valide' | 'paye' | 'annule';
-
-interface PayrollRun {
-  id: number;
-  numero: string;
-  periode: string;
-  date_debut: string;
-  date_fin: string;
-  statut: RunStatut;
-  total_brut: string;
-  total_commissions: string;
-  total_primes: string;
-  total_deductions: string;
-  total_cnps?: string;
-  total_its?: string;
-  total_charges_patronales?: string;
-  total_net: string;
-  nb_bulletins?: string;
-  notes: string | null;
-}
-
-interface Payslip {
-  id: number;
-  employe_id: number;
-  nom_complet: string;
-  matricule: string;
-  poste: string | null;
-  salaire_base: string;
-  commissions: string;
-  primes: string;
-  deductions: string;
-  retenue_cnps: string;
-  retenue_its: string;
-  cotisations_patronales: string;
-  salaire_brut: string;
-  salaire_net: string;
-  statut: 'en_attente' | 'paye';
-}
-
-type RunDetail = PayrollRun & { payslips?: Payslip[] };
-
-interface PayrollConfig {
-  cotisations?: Array<{ actif?: boolean }>;
-}
+type RunStatut = PayrollRunStatut;
+type RunDetail = PayrollRunDetail;
 
 const PAYSLIPS_PAGE_SIZE = 50;
 const STATUT_FILTERS: ReadonlyArray<{ value: 'all' | RunStatut; label: string }> = [
@@ -86,12 +49,6 @@ const STATUT_FILTERS: ReadonlyArray<{ value: 'all' | RunStatut; label: string }>
 const n = (v: string | number | null | undefined) => toNumber(v) ?? 0;
 const retenuesOf = (cnps: string | number | null | undefined, its: string | number | null | undefined, autres: string | number | null | undefined) =>
   n(cnps) + n(its) + n(autres);
-
-function asRuns(value: unknown): PayrollRun[] {
-  if (Array.isArray(value)) return value as PayrollRun[];
-  const data = (value as { data?: unknown } | null)?.data;
-  return Array.isArray(data) ? (data as PayrollRun[]) : [];
-}
 
 /** Rend le focus au bouton du cycle quitté (carte mobile ou ligne de tableau, celui qui est visible). */
 function focusRunTrigger(id: number) {
@@ -137,7 +94,7 @@ export default function Payroll() {
     setLoading(true);
     setError(null);
     try {
-      setRuns(asRuns(await payrollService.getAll(1, 100)));
+      setRuns((await payrollService.getAll(1, 100)).data ?? []);
     } catch (e) {
       setError(e);
     } finally {
@@ -152,7 +109,7 @@ export default function Payroll() {
   const openRun = async (id: number) => {
     setOpeningId(id);
     try {
-      const run = (await payrollService.getById(id)) as RunDetail;
+      const run = await payrollService.getById(id);
       setPayslipPage(1);
       setSelected(run);
     } catch (err) {
@@ -173,7 +130,7 @@ export default function Payroll() {
     setCreateOpen(true);
     setConfig({ loading: true, error: null, cotisationsActives: 0 });
     try {
-      const cfg = (await payrollService.getConfig()) as PayrollConfig | null;
+      const cfg = await payrollService.getConfig();
       const actives = (cfg?.cotisations ?? []).filter((c) => c.actif !== false).length;
       setConfig({ loading: false, error: null, cotisationsActives: actives });
     } catch (err) {
@@ -189,7 +146,7 @@ export default function Payroll() {
     }
     setBusy(true);
     try {
-      const run = (await payrollService.create(periode, notes || undefined)) as RunDetail | null;
+      const run = await payrollService.create(periode, notes || undefined);
       const nb = run?.payslips?.length ?? toNumber(run?.nb_bulletins) ?? 0;
       toast.success(
         run?.numero
@@ -223,10 +180,10 @@ export default function Payroll() {
     }
   };
 
-  const runAction = async (fn: () => Promise<unknown>, okMsg: string, errMsg: string) => {
+  const runAction = async (fn: () => Promise<RunDetail>, okMsg: string, errMsg: string) => {
     setBusy(true);
     try {
-      const updated = (await fn()) as RunDetail | null;
+      const updated = await fn();
       toast.success(okMsg);
       await loadRuns();
       if (updated?.id) setSelected(updated);

@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { Download, Pencil, Plus, Search, UserCheck, UserX, X } from 'lucide-react';
 import { toast } from 'sonner';
-import { employeService } from '../services/api';
+import {
+  employeService,
+  type Employe,
+  type EmployeCommission as CommissionLigne,
+  type EmployeCommissionResume as CommissionSummary,
+} from '../services/api';
 import { iconForPath } from '@/config/routeAccess';
 import { PageShell } from '@/components/ui/page-shell';
 import { MoneyInput } from '@/components/ui/money-input';
@@ -32,54 +37,6 @@ import { StatusBadge, getStatusOptions } from '@/components/StatusBadge';
 import { useExportExcel } from '../hooks/useExportExcel';
 import { formatDate, formatNumber, formatPercent, toNumber } from '../utils/format';
 import { getErrorMessage } from '@/utils/errors';
-
-interface Employe {
-  id: number;
-  utilisateur_id: number | null;
-  username: string | null;
-  matricule: string;
-  nom_complet: string;
-  poste: string | null;
-  departement: string | null;
-  date_embauche: string;
-  date_naissance: string | null;
-  telephone: string | null;
-  email: string | null;
-  adresse: string | null;
-  salaire_base: string | null;
-  commission_taux: string;
-  actif: boolean;
-  created_at: string;
-}
-
-interface CommissionSummary {
-  total_ventes: number | string;
-  total_montant_ventes: string;
-  total_commissions: string;
-  commissions_en_attente: number | string;
-  commissions_payees: number | string;
-}
-
-/**
- * Une commission par facture émise. Les lignes sont créées automatiquement à la
- * facturation (trigger `trg_commission_vente`, migration 100) d'après le taux
- * de l'employé ; celles dont la facture a été annulée sont exclues côté serveur.
- */
-interface CommissionLigne {
-  id: number;
-  facture_id: number;
-  numero_facture: string | null;
-  date_vente: string;
-  montant_vente: string;
-  taux_commission: string;
-  montant_commission: string;
-  statut: string;
-}
-
-interface EmployesPage {
-  data?: Employe[];
-  pagination?: { total?: number; totalPages?: number };
-}
 
 /** Suggestions tant qu'aucun employé n'a de département saisi. */
 const DEPARTEMENTS = ['Vente', 'Magasin', 'Administration'];
@@ -116,10 +73,6 @@ function mergeDepartements(current: string[], rows: Employe[]): string[] {
     if (d) all.add(d);
   });
   return all.size === current.length ? current : Array.from(all).sort((a, b) => a.localeCompare(b, 'fr'));
-}
-
-function asArray<T>(value: unknown): T[] {
-  return Array.isArray(value) ? (value as T[]) : [];
 }
 
 export default function Employes() {
@@ -174,7 +127,7 @@ export default function Employes() {
     setError(null);
     try {
       const actif = filterStatut === 'all' ? undefined : filterStatut === 'actif';
-      const res = (await employeService.getAll(
+      const res = await employeService.getAll(
         debouncedSearch || undefined,
         filterDepartement || undefined,
         actif,
@@ -182,13 +135,13 @@ export default function Employes() {
         PAGE_SIZE,
         sort?.key,
         sort?.dir
-      )) as EmployesPage | Employe[];
+      );
       if (seq !== requestSeq.current) return;
-      const rows = Array.isArray(res) ? res : res?.data ?? [];
+      const rows = res?.data ?? [];
       setEmployes(rows);
       setKnownDepartements((prev) => mergeDepartements(prev, rows));
-      setTotal(Array.isArray(res) ? rows.length : res?.pagination?.total ?? rows.length);
-      setTotalPages(Array.isArray(res) ? 1 : res?.pagination?.totalPages ?? 1);
+      setTotal(res?.pagination?.total ?? rows.length);
+      setTotalPages(res?.pagination?.totalPages ?? 1);
     } catch (err) {
       if (seq !== requestSeq.current) return;
       // Erreur gardée en état : « Impossible de charger » + « Réessayer », jamais une liste vide.
@@ -224,8 +177,8 @@ export default function Employes() {
         employeService.getCommissionSummary(employe.id, dateDebut, dateFin),
         employeService.getCommissions(employe.id, dateDebut, dateFin),
       ]);
-      setCommissionSummary((summary?.data ?? summary) as CommissionSummary);
-      setCommissionLignes(asArray<CommissionLigne>(lignes?.data ?? lignes));
+      setCommissionSummary(summary);
+      setCommissionLignes(lignes);
     } catch (err) {
       setCommissionsError(err);
     } finally {

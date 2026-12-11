@@ -125,7 +125,7 @@ export default function AuditLog() {
 
   // Listes des filtres : un échec laisse le filtre vide, jamais la page en erreur.
   useEffect(() => {
-    adminUserService.getAll(1, 200).then((r) => setPersonnes(asArray<Personne>(r))).catch(() => setPersonnes([]));
+    adminUserService.getAll(1, 200).then((r) => setPersonnes(r.data ?? [])).catch(() => setPersonnes([]));
     caisseService.getMagasins().then((r) => setBoutiques(asArray<Boutique>(r))).catch(() => setBoutiques([]));
   }, []);
 

@@ -1,6 +1,6 @@
 import pool from '../db/connection';
 import { BaseService } from './BaseService';
-import { AuditService } from './AuditService';
+import { AuditService, magasinDeLocation } from './AuditService';
 import { logger } from '../utils/logger';
 import { checkPeriodIsOpen } from './PeriodService';
 import { costedStockIn, declarerActeur } from './StockCostingService';
@@ -463,19 +463,28 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
       // Lot 16-B : « reçue » quand rien ne reste, « reçue en partie » sinon.
       await synchroniserStatutCommande(client, commande_id);
 
-      await client.query('COMMIT');
-
-      // Audit log
+      // Trace dans la transaction : un ROLLBACK l'efface avec la réception.
+      // Un renvoi de la même clé est rendu plus haut, sans seconde trace.
       if (receptionne_par) {
-        await AuditService.noter({
+        await AuditService.trace(client, {
           userId: receptionne_par,
           action: 'create',
           table: 'receptions',
           recordId: receptionId,
+          documentNumero: numeroReception,
+          montant: Math.round(rlTotaux.reduce((s, t) => s + t, 0) * 100) / 100,
+          magasinId: await magasinDeLocation(client, effectiveLocationId),
           req,
-          apres: { numero_reception: numeroReception, commande_id },
+          apres: {
+            numero_reception: numeroReception,
+            commande_id,
+            numero_commande: commande.numero_commande,
+            location_id: effectiveLocationId,
+          },
         });
       }
+
+      await client.query('COMMIT');
 
       logger.info({ receptionId, numeroReception, commande_id }, 'Reception created');
 
@@ -653,9 +662,11 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
       const effectiveLocationId = receptionLocationRows[0]?.effective_location_id;
 
       const { rows: lignesRows } = await client.query(
-        'SELECT produit_id, quantite_recue FROM reception_lignes WHERE reception_id = $1',
+        'SELECT produit_id, quantite_recue, total_ligne FROM reception_lignes WHERE reception_id = $1',
         [id]
       );
+      const montantReception =
+        Math.round(lignesRows.reduce((s: number, l: any) => s + (Number(l.total_ligne) || 0), 0) * 100) / 100;
       // Même ordre de verrous que la réception (produit_id croissant).
       await client.query(
         `SELECT produit_id FROM stock_par_location
@@ -705,17 +716,27 @@ export class ReceptionService extends BaseService<ReceptionRecord> {
       // annulée n'est jamais rouverte.
       await synchroniserStatutCommande(client, receptionRows[0].commande_id);
 
-      await client.query('COMMIT');
-
+      // Trace dans la transaction, avec ce qu'était la réception.
       if (userId) {
-        await AuditService.noter({
+        await AuditService.trace(client, {
           userId: userId,
           action: 'delete',
           table: 'receptions',
           recordId: id,
+          documentNumero: receptionRows[0].numero_reception,
+          montant: montantReception,
+          magasinId: await magasinDeLocation(client, effectiveLocationId),
           req,
+          avant: {
+            numero_reception: receptionRows[0].numero_reception,
+            commande_id: receptionRows[0].commande_id,
+            numero_commande: cmd?.numero_commande ?? null,
+            lignes: lignesRows.map((l: any) => ({ produit_id: l.produit_id, quantite_recue: l.quantite_recue })),
+          },
         });
       }
+
+      await client.query('COMMIT');
 
       return true;
     } catch (error) {

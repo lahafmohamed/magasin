@@ -419,7 +419,9 @@ export function PertesEcarts({ dateDebut, dateFin, emplacements }: PertesEcartsP
                                 {l.produit}
                               </span>
                               {tousLesSites && l.emplacement && (
-                                <span className="block truncate text-xs text-muted-foreground">{l.emplacement}</span>
+                                <span className="block truncate text-xs text-muted-foreground" title={l.emplacement}>
+                                  {l.emplacement}
+                                </span>
                               )}
                             </TableCell>
                             <TableCell>
@@ -431,7 +433,9 @@ export function PertesEcarts({ dateDebut, dateFin, emplacements }: PertesEcartsP
                               <Money value={l.valeur} tone="auto" />
                             </TableCell>
                             <TableCell className="max-w-[12rem]">
-                              <span className="block truncate">{l.auteur ?? '—'}</span>
+                              <span className="block truncate" title={l.auteur ?? undefined}>
+                                {l.auteur ?? '—'}
+                              </span>
                               {l.compteurs && (
                                 <span className="block truncate text-xs text-muted-foreground" title={l.compteurs}>
                                   Compté par {l.compteurs}

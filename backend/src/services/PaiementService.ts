@@ -5,7 +5,7 @@ import { checkPeriodIsOpen } from './PeriodService';
 import { caisseMagasinService } from './CaisseMagasinService';
 import { ClientAllocationService } from './ClientAllocationService';
 import { logger } from '../utils/logger';
-import { AuditService } from './AuditService';
+import { AuditService, champsChanges } from './AuditService';
 import { PAYMENT_METHODS, PaymentMethod, paymentMethodPhrase } from '../utils/paymentMethods';
 import { NotificationService } from './NotificationService';
 import { formatMontantFcfa } from '../utils/money';
@@ -209,8 +209,9 @@ export class PaiementService {
 
   /**
    * Corps de `create` dans une transaction ouverte par l'appelant (vente
-   * comptoir : facture et paiements validés ensemble). `afterCommit` écrit le
-   * journal d'audit et notifie : à n'appeler qu'après le COMMIT.
+   * comptoir : facture et paiements validés ensemble). La trace du journal
+   * est écrite ici, dans la transaction ; `afterCommit` notifie : à n'appeler
+   * qu'après le COMMIT.
    */
   async createInTransaction(
     client: PoolClient,
@@ -522,21 +523,27 @@ export class PaiementService {
       const resteDu = roundMoney(parseFloat(afterRows[0].reste_du));
       const acomptesDisponibles = roundMoney(parseFloat(afterRows[0].acomptes_disponibles));
 
-      const afterCommit = async () => {
-      await AuditService.noter({
+      // Trace dans la transaction (vente comptoir comprise) : un ROLLBACK
+      // l'efface avec le paiement. La notification reste après le COMMIT.
+      await AuditService.trace(client, {
         userId: userId,
         action: 'create',
         table: 'paiements',
         recordId: directPaiementId ?? applications[0]?.paiement_id ?? factureId,
+        documentNumero: facture.numero_facture,
+        montant: montantNum,
+        magasinId: effectiveMagasinId != null ? Number(effectiveMagasinId) : null,
         apres: {
           facture_id: factureId,
           montant: montantNum,
           methode_paiement,
           applique_depuis_acomptes: appliedFromAcomptes,
           direct_montant: directMontant,
+          ...(reference ? { reference } : {}),
         },
       });
 
+      const afterCommit = async () => {
       // Notification après COMMIT, non bloquante (cf. FactureService.create).
       NotificationService.safely(() =>
         NotificationService.paymentReceived({
@@ -592,7 +599,7 @@ export class PaiementService {
       await client.query('BEGIN');
 
       const { rows: existingPayment } = await client.query(
-        `SELECT p.*, f.tiers_id
+        `SELECT p.*, f.tiers_id, f.numero_facture
          FROM paiements p
          JOIN factures f ON f.id = p.facture_id
          WHERE p.id = $1
@@ -673,15 +680,26 @@ export class PaiementService {
       // Lot 05-B : l'argent déjà rendu par les avoirs d'une vente reste reçu.
       refuserArgentRenduDepasse(renduAvant, await argentRenduParVente(client, payment.tiers_id));
 
-      await client.query('COMMIT');
+      // Trace dans la transaction : seuls les champs envoyés et changés.
+      const envoyes = (['montant', 'methode_paiement', 'reference', 'notes', 'date_paiement'] as const).filter(
+        (c) => input[c] !== undefined && input[c] !== null
+      );
+      const changes = champsChanges(payment, input, [...envoyes]);
+      if (changes) {
+        await AuditService.trace(client, {
+          userId: userId,
+          action: 'update',
+          table: 'paiements',
+          recordId: id,
+          documentNumero: payment.numero_facture,
+          montant: montant !== undefined ? Number(montant) : parseFloat(payment.montant),
+          magasinId: payment.magasin_id != null ? Number(payment.magasin_id) : null,
+          avant: changes.avant,
+          apres: changes.apres,
+        });
+      }
 
-      await AuditService.noter({
-        userId: userId,
-        action: 'update',
-        table: 'paiements',
-        recordId: id,
-        apres: { montant, methode_paiement, reference, notes, date_paiement },
-      });
+      await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
@@ -795,15 +813,19 @@ export class PaiementService {
       // Lot 05-B : l'argent déjà rendu par les avoirs d'une vente reste reçu.
       refuserArgentRenduDepasse(renduAvant, await argentRenduParVente(client, payment.tiers_id));
 
-      await client.query('COMMIT');
-
-      await AuditService.noter({
+      // Trace dans la transaction, avec ce qu'était le paiement.
+      await AuditService.trace(client, {
         userId: userId,
         action: 'delete',
         table: 'paiements',
         recordId: id,
+        documentNumero: payment.numero_facture,
+        montant: parseFloat(payment.montant),
+        magasinId: payment.magasin_id != null ? Number(payment.magasin_id) : null,
         avant: { facture_id: payment.facture_id, montant: payment.montant, methode_paiement: payment.methode_paiement },
       });
+
+      await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
       logger.debug({ err: error, paiementId: id }, 'Suppression paiement annulée');

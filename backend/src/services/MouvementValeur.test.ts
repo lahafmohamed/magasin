@@ -242,7 +242,8 @@ describe('Chaque mouvement de stock garde sa valeur (lot 15-C)', () => {
       lignes: [{ produit_id: p, quantite_commandee: 2, quantite_livree: 2, prix_unitaire: 2000 }],
     });
     blIds.push(bl.id);
-    const req = { user: { id: adminId } };
+    // Une requête Express a `get` : la trace du bon s'écrit dans sa transaction (W2).
+    const req = { user: { id: adminId }, get: () => undefined };
     await bonLivraisonService.updateStatut(bl.id, 'livre', req);
     await justifie(p);
     await bonLivraisonService.updateStatut(bl.id, 'annule', req);

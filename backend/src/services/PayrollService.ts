@@ -189,19 +189,37 @@ export class PayrollService {
         [dateDebut, dateFin]
       );
 
+      // Les bulletins se calculent ici, puis s'écrivent en une requête.
       const cfg = await this.loadStatutoryConfig(client);
-      for (const e of employes) {
+      const bulletins = employes.map((e: any) => {
         const base = Number(e.salaire_base);
         const commissions = Number(e.commissions);
         const brutOnly = Math.round((base + commissions) * 100) / 100;
         const { cnps, its, patronal } = this.computeStatutory(brutOnly, cfg);
         const { brut, net } = this.computeAmounts(base, commissions, 0, 0, cnps, its);
+        return { employeId: e.id, base, commissions, cnps, its, patronal, brut, net };
+      });
+      if (bulletins.length > 0) {
         await client.query(
           `INSERT INTO payslips
              (payroll_run_id, employe_id, salaire_base, commissions, primes, deductions,
               retenue_cnps, retenue_its, cotisations_patronales, salaire_brut, salaire_net)
-           VALUES ($1, $2, $3, $4, 0, 0, $5, $6, $7, $8, $9)`,
-          [runId, e.id, base, commissions, cnps, its, patronal, brut, net]
+           SELECT $1, v.employe_id, v.base, v.commissions, 0, 0, v.cnps, v.its, v.patronal, v.brut, v.net
+             FROM unnest($2::int[], $3::numeric[], $4::numeric[], $5::numeric[], $6::numeric[],
+                         $7::numeric[], $8::numeric[], $9::numeric[])
+                  WITH ORDINALITY AS v(employe_id, base, commissions, cnps, its, patronal, brut, net, rang)
+            ORDER BY v.rang`,
+          [
+            runId,
+            bulletins.map((b) => b.employeId),
+            bulletins.map((b) => b.base),
+            bulletins.map((b) => b.commissions),
+            bulletins.map((b) => b.cnps),
+            bulletins.map((b) => b.its),
+            bulletins.map((b) => b.patronal),
+            bulletins.map((b) => b.brut),
+            bulletins.map((b) => b.net),
+          ]
         );
       }
 

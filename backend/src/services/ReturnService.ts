@@ -1,5 +1,5 @@
 import pool from '../db/connection';
-import { AuditService } from './AuditService';
+import { AuditService, magasinDeLocation } from './AuditService';
 import { logger } from '../utils/logger';
 import { checkPeriodIsOpen } from './PeriodService';
 import { costedStockIn, declarerActeur } from './StockCostingService';
@@ -235,19 +235,23 @@ export class ReturnService {
         );
       }
 
-      await client.query('COMMIT');
-
-      // Audit log
+      // Trace dans la transaction : un ROLLBACK l'efface avec le retour.
       if (cree_par) {
-        await AuditService.noter({
+        await AuditService.trace(client, {
           userId: cree_par,
           action: 'create',
           table: 'retours',
           recordId: returnId,
+          documentNumero: numeroRetour,
+          montant: totalRemboursement,
+          motif: notes || null,
+          magasinId: await magasinDeLocation(client, boutique),
           req,
           apres: { numero_retour: numeroRetour, tiers_id: client_id, total: totalRemboursement, location_id: boutique },
         });
       }
+
+      await client.query('COMMIT');
 
       return { id: returnId, numero_retour: numeroRetour, total: totalRemboursement };
     } catch (error) {
@@ -620,7 +624,7 @@ export class ReturnService {
       const facturesDuRetour = statut === 'traite' ? await verrouillerFacturesDuRetour(client, id) : [];
 
       const { rows: retRows } = await client.query(
-        'SELECT statut, numero_retour FROM retours WHERE id = $1 FOR UPDATE',
+        'SELECT statut, numero_retour, total_remboursement, location_id FROM retours WHERE id = $1 FOR UPDATE',
         [id]
       );
       if (retRows.length === 0) {
@@ -690,12 +694,16 @@ export class ReturnService {
       );
 
       if ((rowCount ?? 0) > 0 && userId) {
-        await AuditService.noter({
+        await AuditService.trace(client, {
           userId: userId,
           action: 'update',
           table: 'retours',
           recordId: id,
+          documentNumero: numeroRetour,
+          montant: retRows[0].total_remboursement != null ? Number(retRows[0].total_remboursement) : null,
+          magasinId: await magasinDeLocation(client, retRows[0].location_id),
           req,
+          avant: { statut: previousStatut },
           apres: { statut },
         });
       }
