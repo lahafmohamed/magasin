@@ -29,6 +29,7 @@ let principal: number;
 let depotA: number;
 let depotB: number;
 const produits: number[] = [];
+const factures: number[] = [];
 const mesures: Record<string, Partial<Record<Taille, number>>> = {};
 const auth = () => ({ Authorization: `Bearer ${adminToken}` });
 const req = () =>
@@ -111,6 +112,8 @@ describe('Requêtes par geste (W2) : 1, 5 et 20 lignes', () => {
       );
       console.log(['Requêtes par geste       1 ligne  5   20', ...lignes].join('\n'));
       await pool.query('UPDATE employes SET actif = false WHERE matricule LIKE $1', [`RPG-${suffix}-%`]);
+      // Les factures du test ne restent pas dues : un autre fichier compte les débiteurs.
+      await TestDB.deleteInvoicesByIds(factures);
     } finally {
       await pool.end();
     }
@@ -143,14 +146,16 @@ describe('Requêtes par geste (W2) : 1, 5 et 20 lignes', () => {
   });
 
   it('bon de livraison : livrer, facturer, annuler un bon livré', async () => {
-    const tiersId = await TestDB.createTestClient({ nom: `Test Client mesure BL ${suffix}` });
     for (const n of TAILLES) {
+      // Un client par taille : le recalcul de ses soldes ne grossit pas d'une taille à l'autre.
+      const tiersId = await TestDB.createTestClient({ nom: `Test Client mesure BL ${n} ${suffix}` });
       const devisId = await devisConfirme(tiersId, n);
       const bl1 = await bon(tiersId, devisId, n);
       const l = await compterRequetes(() => bonLivraisonService.updateStatut(bl1, 'livre', req()));
       noter('BL livrer', n, l.requetes);
       const f = await compterRequetes(() => bonLivraisonService.convertToFacture(bl1, adminId, req()));
       noter('BL facturer', n, f.requetes);
+      factures.push(f.resultat.facture_id);
 
       const bl2 = await bon(tiersId, devisId, n);
       await bonLivraisonService.updateStatut(bl2, 'livre', req());
@@ -175,6 +180,7 @@ describe('Requêtes par geste (W2) : 1, 5 et 20 lignes', () => {
           .send({ tiers_id: tiersId, location_id: principal, lignes: [{ produit_id: produits[0], quantite: 1, prix_unitaire: 1000 }] });
         expect(res.status, JSON.stringify(res.body)).toBe(201);
         facturesClient.push(Number(res.body.data.id));
+        factures.push(Number(res.body.data.id));
       }
       const ff = await request(app)
         .post('/api/factures-fournisseur')
