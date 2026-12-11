@@ -35,7 +35,9 @@ function lire(fichier) {
 function importsStatiques(fichier) {
   const { texte } = lire(fichier);
   const trouves = new Set();
-  for (const m of texte.matchAll(/(?:^|[;}\s])import\s*(?:[^'"();]*?\sfrom\s*)?["']\.\/([^"']+\.js)["']/g)) trouves.add(m[1]);
+  // `import{a as b}from"./x.js"` (sans espace), `import*as X from"./x.js"`, `import"./x.js"`,
+  // `export{a}from"./x.js"`.
+  for (const m of texte.matchAll(/\b(?:import|export)\s*(?:[\w$*{][^'"();]*?from\s*)?["']\.\/([^"']+\.js)["']/g)) trouves.add(m[1]);
   return [...trouves];
 }
 
@@ -78,18 +80,23 @@ function morceauDePage(nom) {
 const initial = fermeture(depuisHtml);
 afficher('Avant toute route (entrée + modulepreload)', initial);
 
+// Présence d'une bibliothèque, par une signature de son code (le nom du fichier
+// ne suffit pas : avant découpage, tout était dans « vendor »).
+const signatures = [['xlsx', 'json_to_sheet'], ['recharts', 'recharts'], ['react-day-picker', 'rdp-']];
+function bibliotheques(titre, ensemble) {
+  console.log(`  bibliothèques chargées (${titre}) :`);
+  for (const [lib, sig] of signatures) {
+    const dans = [...ensemble].filter((f) => lire(f).texte.includes(sig)).map((f) => basename(f));
+    console.log(`    ${lib.padEnd(17)} ${dans.length ? `OUI (${dans.join(', ')})` : 'non'}`);
+  }
+}
+bibliotheques('avant toute route', initial);
+
 const routes = [['Connexion', 'Login'], ['Vente comptoir', 'VenteComptoir']];
 for (const [titre, nom] of routes) {
   const propre = fermeture([morceauDePage(nom)], initial);
   afficher(`  + ${titre} (morceaux en plus)`, propre);
-  afficher(`Première visite « ${titre} » (total)`, new Set([...initial, ...propre]), false);
-}
-
-// Présence d'une bibliothèque dans le premier chargement, par une signature de son code
-// (le nom du fichier ne suffit pas : avant découpage, tout est dans « vendor »).
-const signatures = [['xlsx', 'json_to_sheet'], ['recharts', 'recharts'], ['react-day-picker', 'rdp-']];
-console.log('');
-for (const [lib, sig] of signatures) {
-  const dans = [...initial].filter((f) => lire(f).texte.includes(sig)).map((f) => basename(f));
-  console.log(`${lib.padEnd(17)} dans le premier chargement : ${dans.length ? `OUI (${dans.join(', ')})` : 'non'}`);
+  const visite = new Set([...initial, ...propre]);
+  afficher(`Première visite « ${titre} » (total)`, visite, false);
+  bibliotheques(titre, visite);
 }
