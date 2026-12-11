@@ -243,6 +243,74 @@ describe('Expédier, puis réceptionner (lot 13-E/1)', () => {
     expect(admin.body.data.lignes[0]).toHaveProperty('cout_unitaire');
   });
 
+  it('trois produits en un transfert (écritures groupées) : chaque mouvement garde sa valeur, manquants compris', async () => {
+    const couts = [1000, 2500, 4000];
+    const ids: number[] = [];
+    for (const [i, cout] of couts.entries()) {
+      const id = await TestDB.createTestProduct({ reference: `TEST-REF-TER3-${i}-${suffix}`, nom: `Article groupé ${i} ${suffix}`, prix_vente: 9000, stock: 0 });
+      await costedStockIn(pool, { produitId: id, locationId: depot, quantite: 10, unitCost: cout });
+      ids.push(id);
+    }
+    const res = await request(app)
+      .post('/api/stock-transfers')
+      .set(auth(adminToken))
+      .send({
+        location_source_id: depot,
+        location_destination_id: boutique,
+        lignes: ids.map((produit_id, i) => ({ produit_id, quantite_demandee: 4 + i })),
+      });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const t = res.body.data as { id: number };
+    expect((await post(adminToken, t.id, 'expedier')).status).toBe(200);
+    // 4, 5 et 6 expédiés ; 4, 3 et 5 reçus : deux manquants.
+    const recu = await post(adminToken, t.id, 'recevoir', {
+      lignes: [
+        { produit_id: ids[1], quantite_recue: 3 },
+        { produit_id: ids[2], quantite_recue: 5 },
+      ],
+    });
+    expect(recu.status, JSON.stringify(recu.body)).toBe(200);
+    expect(recu.body.data.manquants.map((m: any) => [m.produit_id, m.quantite])).toEqual([
+      [ids[1], 2],
+      [ids[2], 1],
+    ]);
+
+    const { rows } = await pool.query(
+      `SELECT produit_id, location_id, type_mouvement, quantite, stock_avant, stock_apres, valeur::float AS valeur
+         FROM mouvements_stock WHERE transfer_id = $1 ORDER BY id`,
+      [t.id]
+    );
+    const attendu = (i: number, location: number, type: string, quantite: number, avant: number, apres: number) => ({
+      produit_id: ids[i],
+      location_id: location,
+      type_mouvement: type,
+      quantite,
+      stock_avant: avant,
+      stock_apres: apres,
+      valeur: quantite * couts[i],
+    });
+    expect(rows).toEqual([
+      attendu(0, depot, 'transfert', -4, 10, 6),
+      attendu(1, depot, 'transfert', -5, 10, 5),
+      attendu(2, depot, 'transfert', -6, 10, 4),
+      attendu(0, boutique, 'transfert', 4, 0, 4),
+      attendu(1, boutique, 'transfert', 5, 0, 5),
+      attendu(2, boutique, 'transfert', 6, 0, 6),
+      attendu(1, boutique, 'perte', -2, 5, 3),
+      attendu(2, boutique, 'perte', -1, 6, 5),
+    ]);
+    const { rows: lignes } = await pool.query(
+      'SELECT produit_id, quantite_transferee, quantite_recue, cout_unitaire::float AS cout FROM stock_transfer_lignes WHERE transfer_id = $1 ORDER BY produit_id',
+      [t.id]
+    );
+    expect(lignes).toEqual(ids.map((produit_id, i) => ({
+      produit_id,
+      quantite_transferee: 4 + i,
+      quantite_recue: [4, 3, 5][i],
+      cout: couts[i],
+    })));
+  });
+
   it('après tous ces gestes, chaque ligne de stock est justifiée par ses mouvements (contrôle de verifier-base)', async () => {
     // Le dépôt a reçu 40 × 13 200 hors mouvement (mise en place du test) ;
     // tout le reste — expéditions, réceptions, manquant, retour, inventaire —

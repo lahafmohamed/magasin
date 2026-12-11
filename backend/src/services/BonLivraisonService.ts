@@ -1,5 +1,5 @@
 import pool from '../db/connection';
-import { AuditService } from './AuditService';
+import { AuditService, magasinDeLocation } from './AuditService';
 import { logger } from '../utils/logger';
 import { businessError } from '../utils/errors';
 import { assertPositiveSalePrices } from './PricingService';
@@ -230,19 +230,22 @@ export class BonLivraisonService {
       const blId = blResult[0].id;
       await insererLignesDuBon(client, blId, lignesCalculees);
 
-      await client.query('COMMIT');
-
-      // Audit log
+      // Trace dans la transaction (lot 26-A2) : numéro, montant, boutique.
       if (cree_par) {
-        await AuditService.noter({
+        await AuditService.trace(client, {
           userId: cree_par,
           action: 'create',
           table: 'bons_livraison',
           recordId: blId,
+          documentNumero: numeroBL,
+          montant: total,
+          magasinId: await magasinDeLocation(client, effectiveLocationId),
           req,
           apres: { numero_bl: numeroBL, tiers_id, total },
         });
       }
+
+      await client.query('COMMIT');
 
       logger.info({ blId, numero_bl: numeroBL }, 'Delivery note created successfully');
       return { id: blId, numero_bl: numeroBL, total };
@@ -270,7 +273,7 @@ export class BonLivraisonService {
 
       // Check if BL exists and is editable
       const { rows: existingRows } = await client.query(
-        'SELECT id, statut, location_id, devis_id, tiers_id, total FROM bons_livraison WHERE id = $1 FOR UPDATE',
+        'SELECT id, numero_bl, statut, location_id, devis_id, tiers_id, total FROM bons_livraison WHERE id = $1 FOR UPDATE',
         [id]
       );
 
@@ -374,20 +377,23 @@ export class BonLivraisonService {
         });
       }
 
-      await client.query('COMMIT');
-
-      // Audit log (l'auteur est l'appelant : le schéma ne transmet pas `cree_par`).
+      // Trace dans la transaction (l'auteur est l'appelant : le schéma ne transmet pas `cree_par`).
       const auteur = cree_par ?? req?.user?.id;
       if (auteur) {
-        await AuditService.noter({
+        await AuditService.trace(client, {
           userId: auteur,
           action: 'update',
           table: 'bons_livraison',
           recordId: id,
+          documentNumero: existingRows[0].numero_bl,
+          montant: nouveauTotal,
+          magasinId: await magasinDeLocation(client, location_id ?? existingRows[0].location_id),
           req,
           apres: input,
         });
       }
+
+      await client.query('COMMIT');
 
       logger.info({ blId: id }, 'Delivery note updated');
       return { id };
@@ -495,7 +501,9 @@ export class BonLivraisonService {
         effectiveLocationId = mainLocRows[0]?.id;
       }
 
-      // 1. Stock deduction when status changes to 'livre' (only if it wasn't already 'livre')
+      // 1. Sortie du stock au passage à « livré ». Verrou, coût, sortie et
+      //    mouvements : une requête chacun, quel que soit le nombre de lignes
+      //    (modèle de `FactureService.create`).
       if (normalizedStatut === 'livre' && oldStatut !== 'livre') {
         const { rows: lignesRows } = await client.query(
           `SELECT id, produit_id, quantite_livree, quantite as quantite_commandee 
@@ -504,30 +512,44 @@ export class BonLivraisonService {
            ORDER BY id`,
           [id]
         );
+        // Lot 03-A : une ligne livrée à 0 ne sort rien (`||` la livrait en entier).
+        const aLivrer = lignesRows
+          .filter((ligne: any) => ligne.produit_id)
+          .map((ligne: any) => ({
+            id: Number(ligne.id),
+            produitId: Number(ligne.produit_id),
+            quantite: Number(ligne.quantite_livree ?? ligne.quantite_commandee ?? 0),
+          }))
+          .filter((ligne: { quantite: number }) => ligne.quantite > 0);
 
-        for (const ligne of lignesRows) {
-          if (!ligne.produit_id) continue;
-
-          // Lot 03-A : une ligne livrée à 0 ne sort rien (`||` la livrait en entier).
-          const qtyToDeduct = Number(ligne.quantite_livree ?? ligne.quantite_commandee ?? 0);
-          if (qtyToDeduct <= 0) continue;
-
-          // Check stock
+        if (aLivrer.length > 0) {
+          // Lignes de stock verrouillées en une passe, dans l'ordre des produits.
           const { rows: splRows } = await client.query(
-            `SELECT COALESCE(quantite, 0) as quantite, COALESCE(cmp, 0) as cmp
-             FROM stock_par_location 
-             WHERE produit_id = $1 AND location_id = $2 
+            `SELECT produit_id, COALESCE(quantite, 0) AS quantite, COALESCE(cmp, 0) AS cmp
+             FROM stock_par_location
+             WHERE produit_id = ANY($1::int[]) AND location_id = $2
+             ORDER BY produit_id
              FOR UPDATE`,
-            [ligne.produit_id, effectiveLocationId]
+            [[...new Set(aLivrer.map((l: { produitId: number }) => l.produitId))], effectiveLocationId]
           );
-
           // Lot 10-A : pas de ligne à cet emplacement = 0 en stock (plus de repli sur produits.stock).
-          const currentStock = splRows.length > 0 ? parseInt(splRows[0].quantite, 10) : 0;
+          const stock = new Map<number, number>(splRows.map((r: any) => [Number(r.produit_id), parseInt(r.quantite, 10)]));
+          const cmps = new Map<number, number>(splRows.map((r: any) => [Number(r.produit_id), Number(r.cmp)]));
 
-          if (currentStock < qtyToDeduct) {
-            const { rows: nomRows } = await client.query('SELECT nom FROM produits WHERE id = $1', [ligne.produit_id]);
-            const nom = nomRows[0]?.nom ?? `n° ${ligne.produit_id}`;
-            throw businessError(409, `Stock insuffisant pour « ${nom} » : ${currentStock} disponible(s), ${qtyToDeduct} à livrer.`);
+          // Contrôle dans l'ordre des lignes, sur un solde courant : même premier refus
+          // qu'avant ; le nom du produit n'est lu qu'en cas de refus.
+          const sorties = new Map<number, number>();
+          const avants: number[] = [];
+          for (const ligne of aLivrer) {
+            const currentStock = stock.get(ligne.produitId) ?? 0;
+            if (currentStock < ligne.quantite) {
+              const { rows: nomRows } = await client.query('SELECT nom FROM produits WHERE id = $1', [ligne.produitId]);
+              const nom = nomRows[0]?.nom ?? `n° ${ligne.produitId}`;
+              throw businessError(409, `Stock insuffisant pour « ${nom} » : ${currentStock} disponible(s), ${ligne.quantite} à livrer.`);
+            }
+            avants.push(currentStock);
+            stock.set(ligne.produitId, currentStock - ligne.quantite);
+            sorties.set(ligne.produitId, (sorties.get(ligne.produitId) ?? 0) + ligne.quantite);
           }
 
           // Lot 15-B : le bon garde le coût du jour de sa livraison — le coût
@@ -536,89 +558,107 @@ export class BonLivraisonService {
           // 15-C) ; à défaut de coût à ce site, le prix d'achat de la fiche. La
           // facture du bon le recopie : une réception arrivée entre la livraison
           // et la facture ne change plus la marge.
-          let coutLivraison = Number(splRows[0]?.cmp ?? 0);
-          if (!(coutLivraison > 0)) {
+          const sansCout = [...sorties.keys()].filter((produitId) => !((cmps.get(produitId) ?? 0) > 0));
+          const prixAchat = new Map<number, number>();
+          if (sansCout.length > 0) {
             const { rows: ficheRows } = await client.query(
-              'SELECT COALESCE(prix_achat, 0) AS prix_achat FROM produits WHERE id = $1',
-              [ligne.produit_id]
+              'SELECT id, COALESCE(prix_achat, 0) AS prix_achat FROM produits WHERE id = ANY($1::int[])',
+              [sansCout]
             );
-            coutLivraison = Number(ficheRows[0]?.prix_achat ?? 0);
+            for (const r of ficheRows) prixAchat.set(Number(r.id), Number(r.prix_achat));
           }
-          await client.query('UPDATE document_lignes SET prix_achat_unitaire = $1 WHERE id = $2', [
-            coutLivraison,
-            ligne.id,
-          ]);
-
-          // Deduct
+          const coutDe = (produitId: number) => {
+            const cmp = cmps.get(produitId) ?? 0;
+            return cmp > 0 ? cmp : prixAchat.get(produitId) ?? 0;
+          };
           await client.query(
-            'UPDATE stock_par_location SET quantite = quantite - $1 WHERE produit_id = $2 AND location_id = $3',
-            [qtyToDeduct, ligne.produit_id, effectiveLocationId]
+            `UPDATE document_lignes dl SET prix_achat_unitaire = v.cout
+               FROM unnest($1::int[], $2::numeric[]) AS v(id, cout)
+              WHERE dl.id = v.id`,
+            [aLivrer.map((l: { id: number }) => l.id), aLivrer.map((l: { produitId: number }) => coutDe(l.produitId))]
           );
 
-          // Log stock movement
+          // Le stock d'abord, les mouvements ensuite (valeur du mouvement, 15-C).
+          await client.query(
+            `UPDATE stock_par_location spl SET quantite = spl.quantite - v.qte
+               FROM unnest($1::int[], $2::int[]) AS v(pid, qte)
+              WHERE spl.produit_id = v.pid AND spl.location_id = $3`,
+            [[...sorties.keys()], [...sorties.values()], effectiveLocationId]
+          );
           await client.query(
             `INSERT INTO mouvements_stock 
                (produit_id, type_mouvement, quantite, stock_avant, stock_apres, raison, reference_liee, location_id) 
-             VALUES ($1, 'vente', $2, $3, $4, $5, $6, $7)`,
+             SELECT v.produit_id, 'vente', v.quantite, v.avant, v.apres, $5, $6, $7
+               FROM unnest($1::int[], $2::int[], $3::int[], $4::int[]) WITH ORDINALITY AS v(produit_id, quantite, avant, apres, rang)
+              ORDER BY v.rang`,
             [
-              ligne.produit_id,
-              -qtyToDeduct,
-              currentStock,
-              currentStock - qtyToDeduct,
+              aLivrer.map((l: { produitId: number }) => l.produitId),
+              aLivrer.map((l: { quantite: number }) => -l.quantite),
+              avants,
+              aLivrer.map((l: { quantite: number }, i: number) => avants[i] - l.quantite),
               `Livraison — BL ${bl.numero_bl}`,
               bl.numero_bl,
-              effectiveLocationId
+              effectiveLocationId,
             ]
           );
         }
       }
 
-      // 2. Stock restoration when status changes from 'livre' to 'annule'
+      // 2. Retour en stock quand un bon livré est annulé : l'entrée valorisée
+      //    reste ligne par ligne (costedStockIn), ses mouvements partent en une
+      //    requête après elle.
       if (normalizedStatut === 'annule' && oldStatut === 'livre') {
         const { rows: lignesRows } = await client.query(
           `SELECT produit_id, quantite_livree, quantite as quantite_commandee 
            FROM document_lignes 
-           WHERE document_type = 'bl' AND document_id = $1`,
+           WHERE document_type = 'bl' AND document_id = $1
+           ORDER BY id`,
           [id]
         );
+        const aRendre = lignesRows
+          .filter((ligne: any) => ligne.produit_id)
+          .map((ligne: any) => ({
+            produitId: Number(ligne.produit_id),
+            quantite: Number(ligne.quantite_livree ?? ligne.quantite_commandee ?? 0),
+          }))
+          .filter((ligne: { quantite: number }) => ligne.quantite > 0);
 
-        for (const ligne of lignesRows) {
-          if (!ligne.produit_id) continue;
-
-          const qtyToRestore = Number(ligne.quantite_livree ?? ligne.quantite_commandee ?? 0);
-          if (qtyToRestore <= 0) continue;
-
-          const { rows: splRows } = await client.query(
-            `SELECT COALESCE(quantite, 0) as quantite 
-             FROM stock_par_location 
-             WHERE produit_id = $1 AND location_id = $2 
-             FOR UPDATE`,
-            [ligne.produit_id, effectiveLocationId]
+        if (aRendre.length > 0) {
+          // Lignes existantes verrouillées d'abord, dans l'ordre des produits : pas d'interblocage.
+          await client.query(
+            `SELECT 1 FROM stock_par_location
+              WHERE produit_id = ANY($1::int[]) AND location_id = $2
+              ORDER BY produit_id
+              FOR UPDATE`,
+            [[...new Set(aRendre.map((l: { produitId: number }) => l.produitId))], effectiveLocationId]
           );
-
-          // Lot 10-A : pas de ligne à cet emplacement = 0 en stock (plus de repli sur produits.stock).
-          const currentStock = splRows.length > 0 ? parseInt(splRows[0].quantite, 10) : 0;
-
-          // Remise en stock au coût moyen de l'emplacement (ligne créée au besoin).
-          await costedStockIn(client, {
-            produitId: ligne.produit_id,
-            locationId: effectiveLocationId,
-            quantite: qtyToRestore,
-            unitCost: null,
-          });
-
+          const avants: number[] = [];
+          const apres: number[] = [];
+          for (const ligne of aRendre) {
+            // Remise en stock au coût moyen de l'emplacement (ligne créée au besoin).
+            const entree = await costedStockIn(client, {
+              produitId: ligne.produitId,
+              locationId: effectiveLocationId,
+              quantite: ligne.quantite,
+              unitCost: null,
+            });
+            avants.push(entree.stockAvant);
+            apres.push(entree.stockApres);
+          }
           await client.query(
             `INSERT INTO mouvements_stock 
                (produit_id, type_mouvement, quantite, stock_avant, stock_apres, raison, reference_liee, location_id) 
-             VALUES ($1, 'vente', $2, $3, $4, $5, $6, $7)`,
+             SELECT v.produit_id, 'vente', v.quantite, v.avant, v.apres, $5, $6, $7
+               FROM unnest($1::int[], $2::int[], $3::int[], $4::int[]) WITH ORDINALITY AS v(produit_id, quantite, avant, apres, rang)
+              ORDER BY v.rang`,
             [
-              ligne.produit_id,
-              qtyToRestore,
-              currentStock,
-              currentStock + qtyToRestore,
+              aRendre.map((l: { produitId: number }) => l.produitId),
+              aRendre.map((l: { quantite: number }) => l.quantite),
+              avants,
+              apres,
               `Annulation livraison — BL ${bl.numero_bl}`,
               bl.numero_bl,
-              effectiveLocationId
+              effectiveLocationId,
             ]
           );
         }
@@ -629,23 +669,23 @@ export class BonLivraisonService {
         [normalizedStatut, id]
       );
 
-      await client.query('COMMIT');
-
-      // Audit log (outside transaction)
+      // Trace dans la transaction : un bon livré ou annulé sans trace ne passe pas.
       if (req?.user?.id) {
-        try {
-          await AuditService.noter({
-            userId: req.user.id,
-            action: 'update',
-            table: 'bons_livraison',
-            recordId: id,
-            req,
-            apres: { statut: normalizedStatut },
-          });
-        } catch (auditErr) {
-          logger.error({ err: auditErr }, 'Failed to log audit for updateStatut');
-        }
+        await AuditService.trace(client, {
+          userId: req.user.id,
+          action: 'update',
+          table: 'bons_livraison',
+          recordId: id,
+          documentNumero: bl.numero_bl,
+          montant: Number(bl.total),
+          magasinId: await magasinDeLocation(client, effectiveLocationId),
+          req,
+          avant: { statut: oldStatut },
+          apres: { statut: normalizedStatut },
+        });
       }
+
+      await client.query('COMMIT');
 
       logger.info({ blId: id, statut: normalizedStatut }, 'Delivery note statut updated');
     } catch (error) {
@@ -789,19 +829,23 @@ export class BonLivraisonService {
         acomptePoolCap: await ClientAllocationService.countedAcompteMoney(tiersId, client),
       });
 
-      await client.query('COMMIT');
-
-      // Audit log
+      // Trace dans la transaction : le bon, sa facture et son montant.
       if (userId) {
-        await AuditService.noter({
+        await AuditService.trace(client, {
           userId: userId,
           action: 'update',
           table: 'bons_livraison',
           recordId: id,
+          documentNumero: bl.numero_bl,
+          montant: Number(total),
+          magasinId: await magasinDeLocation(client, bl.location_id),
           req,
-          apres: { facture_id: factureId },
+          avant: { statut: bl.statut },
+          apres: { statut: 'facture', facture_id: factureId, numero_facture: numeroFacture },
         });
       }
+
+      await client.query('COMMIT');
 
       logger.info({ blId: id, factureId }, 'Delivery note converted to invoice');
       return { facture_id: factureId, numero_facture: numeroFacture };
@@ -823,7 +867,7 @@ export class BonLivraisonService {
       await client.query('BEGIN');
 
       const { rows: blRows } = await client.query(
-        'SELECT id, statut, location_id, numero_bl FROM bons_livraison WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
+        'SELECT id, statut, location_id, numero_bl, total FROM bons_livraison WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
         [id]
       );
       if (blRows.length === 0) {
@@ -849,22 +893,22 @@ export class BonLivraisonService {
         [id]
       );
 
-      await client.query('COMMIT');
-
-      // Audit log (outside transaction)
+      // Trace dans la transaction : ce qu'était le bon supprimé.
       if (req?.user?.id) {
-        try {
-          await AuditService.noter({
-            userId: req.user.id,
-            action: 'delete',
-            table: 'bons_livraison',
-            recordId: id,
-            req,
-          });
-        } catch (auditErr) {
-          logger.error({ err: auditErr }, 'Failed to log audit for delete BL');
-        }
+        await AuditService.trace(client, {
+          userId: req.user.id,
+          action: 'delete',
+          table: 'bons_livraison',
+          recordId: id,
+          documentNumero: blRows[0].numero_bl,
+          montant: Number(blRows[0].total),
+          magasinId: await magasinDeLocation(client, blRows[0].location_id),
+          req,
+          avant: { numero_bl: blRows[0].numero_bl, statut: blRows[0].statut, total: blRows[0].total },
+        });
       }
+
+      await client.query('COMMIT');
 
       logger.info({ blId: id }, 'Delivery note soft-deleted');
     } catch (error) {

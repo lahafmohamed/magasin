@@ -155,36 +155,42 @@ export async function convertBlToFactureInTx(
 
   const factureId = factureRows[0].id;
 
-  for (const [index, ligne] of delivered.entries()) {
-    await client.query(
-      `INSERT INTO document_lignes (
-        document_type,
-        document_id,
-        produit_id,
-        description,
-        quantite,
-        prix_unitaire,
-        remise_pct,
-        remise_montant,
-        total_ligne,
-        parent_ligne_id,
-        prix_achat_unitaire
-      ) VALUES ('facture', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      [
-        factureId,
-        ligne.produit_id,
-        ligne.description || null,
-        ligne.quantite,
-        ligne.prix_unitaire,
-        // Lot 03-B : la remise du bon suit sur la facture (prix, remise, net).
-        Number(ligne.remise_pct || 0),
-        Number(ligne.remise_montant || 0),
-        totalLignes[index],
-        ligne.id,
-        ligne.prix_achat_unitaire,
-      ]
-    );
-  }
+  // Les lignes de la facture en une requête, dans l'ordre des lignes du bon.
+  await client.query(
+    `INSERT INTO document_lignes (
+      document_type,
+      document_id,
+      produit_id,
+      description,
+      quantite,
+      prix_unitaire,
+      remise_pct,
+      remise_montant,
+      total_ligne,
+      parent_ligne_id,
+      prix_achat_unitaire
+    )
+    SELECT 'facture', $1, v.produit_id, v.description, v.quantite, v.prix_unitaire,
+           v.remise_pct, v.remise_montant, v.total_ligne, v.parent_ligne_id, v.prix_achat_unitaire
+      FROM unnest($2::int[], $3::text[], $4::int[], $5::numeric[], $6::numeric[], $7::numeric[],
+                  $8::numeric[], $9::int[], $10::numeric[])
+           WITH ORDINALITY AS v(produit_id, description, quantite, prix_unitaire, remise_pct, remise_montant,
+                                total_ligne, parent_ligne_id, prix_achat_unitaire, rang)
+     ORDER BY v.rang`,
+    [
+      factureId,
+      delivered.map((l: any) => l.produit_id ?? null),
+      delivered.map((l: any) => l.description || null),
+      delivered.map((l: any) => l.quantite),
+      delivered.map((l: any) => l.prix_unitaire),
+      // Lot 03-B : la remise du bon suit sur la facture (prix, remise, net).
+      delivered.map((l: any) => Number(l.remise_pct || 0)),
+      delivered.map((l: any) => Number(l.remise_montant || 0)),
+      totalLignes,
+      delivered.map((l: any) => l.id),
+      delivered.map((l: any) => l.prix_achat_unitaire),
+    ]
+  );
 
   await client.query(
     "UPDATE bons_livraison SET statut = 'facture', facture_id = $1 WHERE id = $2",

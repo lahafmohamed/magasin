@@ -456,4 +456,134 @@ describe('BonLivraisonService (intégration)', () => {
     // La sortie a eu lieu à la livraison ; la facturation ne doit pas la refaire.
     expect(await stockAt(produitId)).toBe(6);
   });
+  /** Un devis à deux lignes du même produit (2 et 3 à 1 000), et son bon qui livre les deux. */
+  async function blDeuxLignes(produitId: number): Promise<number> {
+    const devisId = await makeDevis(produitId, 2);
+    await pool.query(
+      `INSERT INTO document_lignes (document_type, document_id, produit_id, quantite, prix_unitaire, total_ligne)
+       VALUES ('devis', $1, $2, 3, 1000, 3000)`,
+      [devisId, produitId]
+    );
+    await pool.query('UPDATE devis SET sous_total = 5000, total = 5000 WHERE id = $1', [devisId]);
+    const { rows: lignesDevis } = await pool.query(
+      `SELECT id, quantite FROM document_lignes WHERE document_type = 'devis' AND document_id = $1 ORDER BY id`,
+      [devisId]
+    );
+    const bl = await bonLivraisonService.create({
+      tiers_id: tiersId,
+      devis_id: devisId,
+      location_id: locationId,
+      lignes: lignesDevis.map((l) => ({
+        produit_id: produitId,
+        quantite_commandee: Number(l.quantite),
+        quantite_livree: Number(l.quantite),
+        prix_unitaire: 1000,
+        devis_ligne_id: Number(l.id),
+      })),
+    });
+    createdBlIds.push(bl.id);
+    return bl.id;
+  }
+
+  it('W2 : même produit sur deux lignes — sortie groupée, solde courant, valeur et trace dans la transaction', async () => {
+    const adminId = Number((await pool.query(`SELECT id FROM utilisateurs WHERE username = 'admin'`)).rows[0].id);
+    const req = { user: { id: adminId }, get: () => undefined };
+    const produitId = await stockedProduct(10);
+    const blId = await blDeuxLignes(produitId);
+    const { rows: [bl] } = await pool.query('SELECT numero_bl FROM bons_livraison WHERE id = $1', [blId]);
+
+    await bonLivraisonService.updateStatut(blId, 'livre', req);
+    expect(await stockAt(produitId)).toBe(5);
+    const mouvements = async () =>
+      (
+        await pool.query(
+          `SELECT quantite, stock_avant, stock_apres, valeur::float AS valeur
+             FROM mouvements_stock WHERE produit_id = $1 AND reference_liee = $2 ORDER BY id`,
+          [produitId, bl.numero_bl]
+        )
+      ).rows;
+    // Chaque ligne voit le stock laissé par la précédente ; chaque mouvement a sa part de valeur.
+    expect(await mouvements()).toEqual([
+      { quantite: -2, stock_avant: 10, stock_apres: 8, valeur: -1200 },
+      { quantite: -3, stock_avant: 8, stock_apres: 5, valeur: -1800 },
+    ]);
+    const { rows: couts } = await pool.query(
+      `SELECT prix_achat_unitaire::float AS cout FROM document_lignes WHERE document_type = 'bl' AND document_id = $1 ORDER BY id`,
+      [blId]
+    );
+    expect(couts).toEqual([{ cout: 600 }, { cout: 600 }]);
+
+    await bonLivraisonService.updateStatut(blId, 'annule', req);
+    expect(await stockAt(produitId)).toBe(10);
+    expect((await mouvements()).slice(2)).toEqual([
+      { quantite: 2, stock_avant: 5, stock_apres: 7, valeur: 1200 },
+      { quantite: 3, stock_avant: 7, stock_apres: 10, valeur: 1800 },
+    ]);
+
+    const { rows: traces } = await pool.query(
+      `SELECT document_numero, montant::float AS montant, old_values->>'statut' AS avant, new_values->>'statut' AS apres
+         FROM audit_log WHERE table_name = 'bons_livraison' AND record_id = $1 ORDER BY id`,
+      [blId]
+    );
+    expect(traces).toEqual([
+      { document_numero: bl.numero_bl, montant: 5000, avant: 'valide', apres: 'livre' },
+      { document_numero: bl.numero_bl, montant: 5000, avant: 'livre', apres: 'annule' },
+    ]);
+  });
+
+  it('W2 : créer, modifier, facturer et supprimer un bon laissent leur trace avec numéro et montant', async () => {
+    const adminId = Number((await pool.query(`SELECT id FROM utilisateurs WHERE username = 'admin'`)).rows[0].id);
+    const req = { user: { id: adminId }, get: () => undefined } as any;
+    const traces = async (blId: number) =>
+      (
+        await pool.query(
+          `SELECT action, document_numero, montant::float AS montant
+             FROM audit_log WHERE table_name = 'bons_livraison' AND record_id = $1 ORDER BY id`,
+          [blId]
+        )
+      ).rows;
+    const numero = async (blId: number) =>
+      (await pool.query('SELECT numero_bl FROM bons_livraison WHERE id = $1', [blId])).rows[0].numero_bl;
+
+    // Créer, modifier les notes, supprimer.
+    const produitA = await stockedProduct(10);
+    const devisA = await makeDevis(produitA, 3);
+    const a = await bonLivraisonService.create({
+      tiers_id: tiersId,
+      devis_id: devisA,
+      location_id: locationId,
+      cree_par: adminId,
+      req,
+      lignes: [{ produit_id: produitA, quantite_commandee: 3, quantite_livree: 3, prix_unitaire: 1000 }],
+    });
+    createdBlIds.push(a.id);
+    await bonLivraisonService.update(a.id, { notes: 'Livrer avant midi' }, req);
+    await bonLivraisonService.delete(a.id, req);
+    const numA = await numero(a.id);
+    expect(await traces(a.id)).toEqual([
+      { action: 'create', document_numero: numA, montant: 3000 },
+      { action: 'update', document_numero: numA, montant: 3000 },
+      { action: 'delete', document_numero: numA, montant: 3000 },
+    ]);
+
+    // Livrer puis facturer.
+    const produitB = await stockedProduct(10);
+    const b = await makeBl(produitB, 2);
+    await bonLivraisonService.updateStatut(b, 'livre', req);
+    const facture = await bonLivraisonService.convertToFacture(b, adminId, req);
+    createdFactureIds.push(facture.facture_id);
+    const numB = await numero(b);
+    expect((await traces(b)).slice(-1)).toEqual([{ action: 'update', document_numero: numB, montant: 2000 }]);
+  });
+
+  it('W2 : même produit sur deux lignes au-delà du stock — refus de la deuxième ligne sur le solde courant, rien ne sort', async () => {
+    const produitId = await stockedProduct(4);
+    const blId = await blDeuxLignes(produitId);
+    await expect(bonLivraisonService.updateStatut(blId, 'livre')).rejects.toThrow(
+      /Stock insuffisant pour « .+ » : 2 disponible\(s\), 3 à livrer\./
+    );
+    expect(await stockAt(produitId)).toBe(4);
+    const { rows } = await pool.query('SELECT statut FROM bons_livraison WHERE id = $1', [blId]);
+    expect(rows[0].statut).toBe('valide');
+  });
 });
