@@ -1,4 +1,4 @@
--- nolyx-derniere-migration: 146_correction_caisse.sql
+-- nolyx-derniere-migration: 147_index_mesures.sql
 -- (lot 28-E) Dernière migration contenue dans ce fichier. ci-db-setup.mjs ne marque
 -- faites que les migrations jusqu'à celle-ci et joue les suivantes. À mettre à jour
 -- à chaque régénération (pg_dump --schema-only) ou ajout à la main.
@@ -9757,6 +9757,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_receptions_cle_saisie ON public.receptions 
 
 ALTER TABLE ONLY public.receptions
     ADD CONSTRAINT receptions_commande_id_fkey FOREIGN KEY (commande_id) REFERENCES public.commandes_fournisseur(id) ON DELETE RESTRICT;
+
+
+--
+-- Travail de nuit W3 (migration 147) : index mesurés par EXPLAIN — détail et
+-- mesures dans 147_index_mesures.sql.
+--
+
+CREATE INDEX IF NOT EXISTS idx_ff_lignes_facture ON public.facture_fournisseur_lignes (facture_id);
+CREATE INDEX IF NOT EXISTS idx_bl_devis ON public.bons_livraison (devis_id) WHERE devis_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_bl_facture ON public.bons_livraison (facture_id) WHERE facture_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_devis_facture ON public.devis (facture_id) WHERE facture_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_avoir_retour ON public.factures_avoir (retour_id) WHERE retour_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_mouvements_stock_reference ON public.mouvements_stock (reference_liee) WHERE reference_liee IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_factures_jour ON public.factures (((date_facture)::date)) WHERE deleted_at IS NULL;
 
 
 --
