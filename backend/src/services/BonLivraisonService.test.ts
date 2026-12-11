@@ -531,6 +531,51 @@ describe('BonLivraisonService (intégration)', () => {
     ]);
   });
 
+  it('W2 : créer, modifier, facturer et supprimer un bon laissent leur trace avec numéro et montant', async () => {
+    const adminId = Number((await pool.query(`SELECT id FROM utilisateurs WHERE username = 'admin'`)).rows[0].id);
+    const req = { user: { id: adminId }, get: () => undefined } as any;
+    const traces = async (blId: number) =>
+      (
+        await pool.query(
+          `SELECT action, document_numero, montant::float AS montant
+             FROM audit_log WHERE table_name = 'bons_livraison' AND record_id = $1 ORDER BY id`,
+          [blId]
+        )
+      ).rows;
+    const numero = async (blId: number) =>
+      (await pool.query('SELECT numero_bl FROM bons_livraison WHERE id = $1', [blId])).rows[0].numero_bl;
+
+    // Créer, modifier les notes, supprimer.
+    const produitA = await stockedProduct(10);
+    const devisA = await makeDevis(produitA, 3);
+    const a = await bonLivraisonService.create({
+      tiers_id: tiersId,
+      devis_id: devisA,
+      location_id: locationId,
+      cree_par: adminId,
+      req,
+      lignes: [{ produit_id: produitA, quantite_commandee: 3, quantite_livree: 3, prix_unitaire: 1000 }],
+    });
+    createdBlIds.push(a.id);
+    await bonLivraisonService.update(a.id, { notes: 'Livrer avant midi' }, req);
+    await bonLivraisonService.delete(a.id, req);
+    const numA = await numero(a.id);
+    expect(await traces(a.id)).toEqual([
+      { action: 'create', document_numero: numA, montant: 3000 },
+      { action: 'update', document_numero: numA, montant: 3000 },
+      { action: 'delete', document_numero: numA, montant: 3000 },
+    ]);
+
+    // Livrer puis facturer.
+    const produitB = await stockedProduct(10);
+    const b = await makeBl(produitB, 2);
+    await bonLivraisonService.updateStatut(b, 'livre', req);
+    const facture = await bonLivraisonService.convertToFacture(b, adminId, req);
+    createdFactureIds.push(facture.facture_id);
+    const numB = await numero(b);
+    expect((await traces(b)).slice(-1)).toEqual([{ action: 'update', document_numero: numB, montant: 2000 }]);
+  });
+
   it('W2 : même produit sur deux lignes au-delà du stock — refus de la deuxième ligne sur le solde courant, rien ne sort', async () => {
     const produitId = await stockedProduct(4);
     const blId = await blDeuxLignes(produitId);

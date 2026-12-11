@@ -115,6 +115,8 @@ describe('Requêtes par geste (W2) : 1, 5 et 20 lignes', () => {
       await pool.query('UPDATE employes SET actif = false WHERE matricule LIKE $1', [`RPG-${suffix}-%`]);
       // Les factures du test ne restent pas dues : un autre fichier compte les débiteurs.
       await TestDB.deleteInvoicesByIds(factures);
+      // Les suites suivantes comptent les emplacements actifs.
+      await pool.query('UPDATE stock_locations SET actif = false WHERE id = ANY($1::int[])', [[depotA, depotB]]);
     } finally {
       await pool.end();
     }
@@ -190,7 +192,8 @@ describe('Requêtes par geste (W2) : 1, 5 et 20 lignes', () => {
           tiers_id: tiersId,
           numero_facture_fournisseur: `FF-RPG-${n}-${suffix}`,
           date_facture: new Date().toISOString().slice(0, 10),
-          lignes: [{ description: 'Prestation mesure', quantite: 1, prix_unitaire: 100000 }],
+          // Soldée par la compensation : rien ne reste dû au fournisseur.
+          lignes: [{ description: 'Prestation mesure', quantite: 1, prix_unitaire: n * 1000 }],
         });
       expect(ff.status, JSON.stringify(ff.body)).toBe(201);
       const m = await compterRequetes(() =>
@@ -204,6 +207,7 @@ describe('Requêtes par geste (W2) : 1, 5 et 20 lignes', () => {
         })
       );
       noter('compensation', n, m.requetes);
+      if (process.env.W2_DETAIL) process.stdout.write(`\n--- compensation ${n}\n${m.detail.join('\n')}\n`);
     }
     // Par facture : son paiement et son application (triggers par ligne), plus
     // la mise à jour de la facture par ClientAllocationService (hors de ce lot).
