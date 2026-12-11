@@ -576,7 +576,7 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
 
       // Le décaissement, avec la référence ; espèces au-delà du tiroir : 422.
       const { rows: [infos] } = await client.query(
-        `SELECT ff.numero_facture_fournisseur, ${tiersNomSql('t')} AS fournisseur
+        `SELECT ff.numero_facture_fournisseur, ff.numero_facture_interne, ${tiersNomSql('t')} AS fournisseur
            FROM factures_fournisseur ff LEFT JOIN tiers t ON t.id = ff.tiers_id
           WHERE ff.id = $1`,
         [factureId]
@@ -616,7 +616,11 @@ export class FactureFournisseurService extends BaseService<FactureFournisseurRec
         action: 'create',
         table: 'paiements_fournisseur',
         recordId: factureId,
-        documentNumero: infos?.numero_facture_fournisseur ?? null,
+        // Numéro interne (≤ 50, comme à la création) : le numéro du fournisseur
+        // peut faire 100 caractères et `audit_log.document_numero` n'en prend
+        // que 50 — la trace, désormais dans la transaction, bloquerait le
+        // paiement.
+        documentNumero: infos?.numero_facture_interne ?? null,
         montant: montantPaiement,
         magasinId: sortie.magasinId != null ? Number(sortie.magasinId) : null,
         req,

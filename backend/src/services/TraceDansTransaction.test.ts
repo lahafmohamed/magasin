@@ -362,7 +362,7 @@ describe('Traces d’argent et de stock dans leur transaction (W5)', () => {
     const { ligne: lPaiement } = await verifierGeste({
       table: 'paiements_fournisseur', action: 'create', geste: payer, statutOk: 200,
     });
-    expect(lPaiement.document_numero).toBe(`FW5-${suffix}`);
+    expect(lPaiement.document_numero).toBe(res.body.data.numero_facture_interne);
     expect(Number(lPaiement.montant)).toBe(3000);
     expect(lPaiement.magasin_id).toBe(magasinId);
 

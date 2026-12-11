@@ -272,11 +272,19 @@ export default function VenteComptoir() {
       refuser(`Code « ${code} » non ajouté : encaissement en cours. Scannez-le de nouveau une fois la vente terminée.`);
       return;
     }
+    const cleAvant = idempotencyKey.current;
     let rows: SalesSearchProduct[];
     try {
       rows = await searchProducts(code);
     } catch (err) {
       refuser(getErrorMessage(err, `La recherche du code « ${code} » a échoué : rien n’a été ajouté. Scannez de nouveau.`));
+      focusScan();
+      return;
+    }
+    // La vente a pu partir pendant la recherche : l'article n'entre pas
+    // dans le panier suivant sans un nouveau scan.
+    if (figeRef.current || idempotencyKey.current !== cleAvant) {
+      refuser(`Code « ${code} » non ajouté : la vente est partie pendant la recherche. Scannez-le de nouveau.`);
       focusScan();
       return;
     }
@@ -453,6 +461,9 @@ export default function VenteComptoir() {
           description: `Espèces reçues : ${formatCurrency(recuNum)} pour un total de ${formatCurrency(total)}. Monnaie à rendre : ${formatCurrency(monnaie)}. Vérifiez le montant avant d’encaisser.`,
           confirmLabel: `Encaisser et rendre ${formatCurrency(monnaie)}`,
           cancelLabel: 'Corriger le montant reçu',
+          // Focus sur « Corriger » : l'Entrée d'un scan suivant ne doit pas
+          // valider un montant reçu absurde.
+          destructive: true,
         });
       } finally {
         confirmEnCours.current = false;
